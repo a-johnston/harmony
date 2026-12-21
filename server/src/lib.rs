@@ -9,7 +9,7 @@
 pub mod connection;
 pub mod db;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,7 @@ use anyhow::Result;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
-use harmony_protocol::{Event, Frame, UserId};
+use harmony_protocol::{ChannelId, Event, Frame, UserId};
 
 /// Capacity of each connection's signaling channel. Signaling is bursty (an SDP
 /// plus a trickle of ICE candidates); the bound is generous and, if ever hit,
@@ -92,15 +92,82 @@ impl Signals {
     }
 }
 
+/// Registry of live voice-channel memberships.
+///
+/// Voice presence is ephemeral — a user is "in" a voice channel only while
+/// connected — so this lives in memory like [`Signals`] rather than in the
+/// database. It answers "who is here" for `Frame::VoiceMembers` and lets a
+/// disconnect clean up so no ghost members remain.
+#[derive(Clone, Default)]
+pub struct VoiceChannels {
+    inner: Arc<Mutex<HashMap<ChannelId, HashSet<UserId>>>>,
+}
+
+impl VoiceChannels {
+    /// Add `user_id` to `channel_id`. Returns true if this was a new membership
+    /// (false if the user was already present), so the caller can skip a
+    /// duplicate join broadcast.
+    pub fn join(&self, channel_id: ChannelId, user_id: UserId) -> bool {
+        self.lock().entry(channel_id).or_default().insert(user_id)
+    }
+
+    /// Remove `user_id` from `channel_id`. Returns true if they were present.
+    pub fn leave(&self, channel_id: ChannelId, user_id: UserId) -> bool {
+        let mut inner = self.lock();
+        let removed = match inner.get_mut(&channel_id) {
+            Some(members) => members.remove(&user_id),
+            None => false,
+        };
+        if let Some(members) = inner.get(&channel_id) {
+            if members.is_empty() {
+                inner.remove(&channel_id);
+            }
+        }
+        removed
+    }
+
+    /// The current members of `channel_id`, sorted so the wire order is stable.
+    pub fn members(&self, channel_id: ChannelId) -> Vec<UserId> {
+        let mut members: Vec<UserId> = self
+            .lock()
+            .get(&channel_id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        members.sort_unstable();
+        members
+    }
+
+    /// Remove `user_id` from every channel, returning the channels they were in so
+    /// the caller can broadcast a leave for each. Used when a connection drops.
+    pub fn remove_user(&self, user_id: UserId) -> Vec<ChannelId> {
+        let mut removed = Vec::new();
+        self.lock().retain(|&channel_id, members| {
+            let was_member = members.remove(&user_id);
+            if was_member {
+                removed.push(channel_id);
+            }
+            !members.is_empty()
+        });
+        removed
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ChannelId, HashSet<UserId>>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// State shared across all connections.
 #[derive(Clone)]
 pub struct AppState {
     pub db: db::Db,
-    /// Broadcast channel for event-stream pushes (new/edited/deleted messages).
-    /// Each connection subscribes; `send` fans out to every subscriber.
+    /// Broadcast channel for event-stream pushes (new/edited/deleted messages and
+    /// voice membership). Each connection subscribes; `send` fans out to every
+    /// subscriber.
     pub events: broadcast::Sender<Event>,
     /// Registry of live connections for targeted WebRTC signaling relay.
     pub signals: Signals,
+    /// Registry of live voice-channel memberships.
+    pub voice: VoiceChannels,
 }
 
 impl AppState {
@@ -110,6 +177,7 @@ impl AppState {
             db,
             events,
             signals: Signals::default(),
+            voice: VoiceChannels::default(),
         }
     }
 }
@@ -175,5 +243,40 @@ mod tests {
         // Unregistering with the current id does remove it.
         signals.unregister(7, new_id);
         assert!(!signals.send(7, ack(2)));
+    }
+
+    #[test]
+    fn voice_join_is_idempotent_and_leave_reports_presence() {
+        let voice = VoiceChannels::default();
+        assert!(voice.join(1, 7), "first join is new");
+        assert!(!voice.join(1, 7), "re-join is not new");
+        assert_eq!(voice.members(1), vec![7]);
+        assert!(voice.leave(1, 7), "leave reports the member");
+        assert!(!voice.leave(1, 7), "leaving again reports absent");
+        assert!(voice.members(1).is_empty());
+    }
+
+    #[test]
+    fn voice_members_are_sorted_and_per_channel() {
+        let voice = VoiceChannels::default();
+        voice.join(2, 9);
+        voice.join(1, 5);
+        voice.join(1, 3);
+        assert_eq!(voice.members(1), vec![3, 5], "sorted within a channel");
+        assert_eq!(voice.members(2), vec![9]);
+        assert!(voice.members(99).is_empty(), "unknown channel is empty");
+    }
+
+    #[test]
+    fn remove_user_clears_every_channel_and_reports_them() {
+        let voice = VoiceChannels::default();
+        voice.join(1, 7);
+        voice.join(2, 7);
+        voice.join(1, 8);
+        let mut removed = voice.remove_user(7);
+        removed.sort_unstable();
+        assert_eq!(removed, vec![1, 2], "reports every channel user 7 was in");
+        assert_eq!(voice.members(1), vec![8], "other members remain");
+        assert!(voice.members(2).is_empty(), "emptied channel is dropped");
     }
 }

@@ -7,11 +7,12 @@ use futures_util::{
     SinkExt, StreamExt,
 };
 use tokio::net::TcpStream;
+use tokio::sync::broadcast;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use harmony_protocol::{decode, encode, Event, Frame, RequestId, UserId, PROTOCOL_VERSION};
 
-use crate::{AppState, Signals};
+use crate::{AppState, Signals, VoiceChannels};
 
 type Ws = WebSocketStream<TcpStream>;
 type Sink = SplitSink<Ws, Message>;
@@ -55,6 +56,27 @@ impl Drop for SignalRegistration<'_> {
     }
 }
 
+/// Removes the connection's user from every voice channel when it goes out of
+/// scope, so a disconnect does not leave a ghost member. Both the registry
+/// mutation and the event broadcast are synchronous, so this runs cleanly from
+/// `Drop` on every exit path — normal close, error, or a superseded connection.
+struct VoiceRegistration<'a> {
+    voice: &'a VoiceChannels,
+    events: &'a broadcast::Sender<Event>,
+    user_id: UserId,
+}
+
+impl Drop for VoiceRegistration<'_> {
+    fn drop(&mut self) {
+        for channel_id in self.voice.remove_user(self.user_id) {
+            let _ = self.events.send(Event::VoiceMemberLeft {
+                user_id: self.user_id,
+                channel_id,
+            });
+        }
+    }
+}
+
 /// Handle one connection: authenticate, then serve RPCs and push events.
 pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     let (mut sink, mut stream) = socket.split();
@@ -78,6 +100,12 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
         signals: &state.signals,
         user_id,
         id: signal_id,
+    };
+    // Clean up voice membership on every exit path (see VoiceRegistration).
+    let _voice_registration = VoiceRegistration {
+        voice: &state.voice,
+        events: &state.events,
+        user_id,
     };
     sink.send(bin(&Frame::AuthOk {
         user_id,
@@ -285,6 +313,36 @@ async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppSta
             if !delivered {
                 tracing::debug!(target_user = target, "signal dropped: target not connected");
             }
+        }
+        Frame::VoiceJoin { channel_id, .. } => {
+            // Speak/membership gating is a stub until M5: any connected user may
+            // join. The membership broadcast — not a response — is what confirms
+            // the join, so a client renders the member only when this arrives.
+            if state.voice.join(channel_id, user_id) {
+                let _ = state.events.send(Event::VoiceMemberJoined {
+                    user_id,
+                    channel_id,
+                });
+            }
+        }
+        Frame::VoiceLeave { channel_id, .. } => {
+            if state.voice.leave(channel_id, user_id) {
+                let _ = state.events.send(Event::VoiceMemberLeft {
+                    user_id,
+                    channel_id,
+                });
+            }
+        }
+        Frame::VoiceMembers {
+            request_id,
+            channel_id,
+        } => {
+            let members = state.voice.members(channel_id);
+            sink.send(bin(&Frame::VoiceMembersOk {
+                request_id,
+                members,
+            }))
+            .await?;
         }
         other => {
             sink.send(bin(&Frame::Error {

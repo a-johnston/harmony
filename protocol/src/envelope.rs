@@ -61,6 +61,27 @@ pub enum Frame {
         position_seq: PositionSeq,
     },
 
+    // ---- client -> server: voice channel membership ----
+    /// Join a voice channel. Speak/membership gating is a stub until M5, so this
+    /// currently succeeds for any channel id; the server records membership and
+    /// broadcasts `Event::VoiceMemberJoined`. The joiner is confirmed by that
+    /// broadcast (true state), not by a separate response; a failure is rejected
+    /// with `Error{request_id}`.
+    VoiceJoin {
+        request_id: RequestId,
+        channel_id: ChannelId,
+    },
+    /// Leave a voice channel; the server broadcasts `Event::VoiceMemberLeft`.
+    VoiceLeave {
+        request_id: RequestId,
+        channel_id: ChannelId,
+    },
+    /// List the current members of a voice channel (read-only).
+    VoiceMembers {
+        request_id: RequestId,
+        channel_id: ChannelId,
+    },
+
     // ---- client -> server: WebRTC signaling ----
     /// WebRTC signaling (SDP/ICE) destined for a peer in a channel. The server
     /// stamps the sender's authenticated user id and relays to `target`; it
@@ -92,6 +113,11 @@ pub enum Frame {
     /// Ack for an RPC with no payload (e.g. `ReportRead`).
     Ack {
         request_id: RequestId,
+    },
+    /// The current members of a voice channel.
+    VoiceMembersOk {
+        request_id: RequestId,
+        members: Vec<UserId>,
     },
     /// Error for an RPC, or a connection-level failure.
     Error {
@@ -207,5 +233,48 @@ mod tests {
             },
         };
         assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+    }
+
+    #[test]
+    fn voice_membership_frames_round_trip() {
+        // Client -> server voice RPCs.
+        for frame in [
+            Frame::VoiceJoin {
+                request_id: 1,
+                channel_id: 2,
+            },
+            Frame::VoiceLeave {
+                request_id: 3,
+                channel_id: 2,
+            },
+            Frame::VoiceMembers {
+                request_id: 4,
+                channel_id: 2,
+            },
+        ] {
+            assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+        }
+
+        // Server -> client member list.
+        let frame = Frame::VoiceMembersOk {
+            request_id: 5,
+            members: vec![7, 8, 9],
+        };
+        assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+
+        // Membership events ride the event stream.
+        for event in [
+            Event::VoiceMemberJoined {
+                user_id: 7,
+                channel_id: 2,
+            },
+            Event::VoiceMemberLeft {
+                user_id: 7,
+                channel_id: 2,
+            },
+        ] {
+            let frame = Frame::Event(event);
+            assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+        }
     }
 }

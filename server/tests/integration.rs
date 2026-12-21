@@ -434,3 +434,210 @@ async fn a_mismatched_protocol_version_is_rejected_at_the_handshake() {
         "a mismatched protocol version must be rejected"
     );
 }
+
+#[tokio::test]
+async fn voice_members_join_leave_and_members_query() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+    let channel_id = db
+        .create_channel("voice", "standup")
+        .await
+        .expect("create channel");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db, 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+
+    // A joins. True state: the membership broadcast — not a response — confirms
+    // the join, so A is confirmed by seeing its own VoiceMemberJoined.
+    a.send(&Frame::VoiceJoin {
+        request_id: 1,
+        channel_id,
+    })
+    .await
+    .expect("send");
+    match a
+        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+        .await
+        .expect("recv join")
+    {
+        Frame::Event(Event::VoiceMemberJoined {
+            user_id,
+            channel_id: cid,
+        }) => {
+            assert_eq!(user_id, a.user_id);
+            assert_eq!(cid, channel_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // B observes A's join too.
+    match b
+        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+        .await
+        .expect("recv join")
+    {
+        Frame::Event(Event::VoiceMemberJoined { user_id, .. }) => {
+            assert_eq!(user_id, a.user_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // B joins; A observes it.
+    b.send(&Frame::VoiceJoin {
+        request_id: 2,
+        channel_id,
+    })
+    .await
+    .expect("send");
+    match a
+        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+        .await
+        .expect("recv join")
+    {
+        Frame::Event(Event::VoiceMemberJoined { user_id, .. }) => {
+            assert_eq!(user_id, b.user_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // A queries the members: both are present.
+    a.send(&Frame::VoiceMembers {
+        request_id: 3,
+        channel_id,
+    })
+    .await
+    .expect("send");
+    match a
+        .recv_until(|f| matches!(f, Frame::VoiceMembersOk { request_id: 3, .. }))
+        .await
+        .expect("recv members")
+    {
+        Frame::VoiceMembersOk { members, .. } => {
+            let mut expected = vec![a.user_id, b.user_id];
+            expected.sort_unstable();
+            let mut got = members;
+            got.sort_unstable();
+            assert_eq!(got, expected, "both members are listed");
+        }
+        _ => unreachable!(),
+    }
+
+    // B leaves; A observes the leave.
+    b.send(&Frame::VoiceLeave {
+        request_id: 4,
+        channel_id,
+    })
+    .await
+    .expect("send");
+    match a
+        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberLeft { .. })))
+        .await
+        .expect("recv leave")
+    {
+        Frame::Event(Event::VoiceMemberLeft { user_id, .. }) => {
+            assert_eq!(user_id, b.user_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // After the leave, only A remains.
+    a.send(&Frame::VoiceMembers {
+        request_id: 5,
+        channel_id,
+    })
+    .await
+    .expect("send");
+    match a
+        .recv_until(|f| matches!(f, Frame::VoiceMembersOk { request_id: 5, .. }))
+        .await
+        .expect("recv members")
+    {
+        Frame::VoiceMembersOk { members, .. } => {
+            assert_eq!(members, vec![a.user_id], "only A remains");
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_voice_member_is_removed_when_their_connection_drops() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+    let channel_id = db
+        .create_channel("voice", "standup")
+        .await
+        .expect("create channel");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db, 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+    let b_id = b.user_id;
+
+    // Both join. A consumes its own join, then B's, so the server has definitely
+    // recorded B before B disconnects.
+    a.send(&Frame::VoiceJoin {
+        request_id: 1,
+        channel_id,
+    })
+    .await
+    .expect("send");
+    b.send(&Frame::VoiceJoin {
+        request_id: 2,
+        channel_id,
+    })
+    .await
+    .expect("send");
+    a.recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+        .await
+        .expect("A's own join");
+    let b_join = a
+        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+        .await
+        .expect("B's join");
+    assert!(
+        matches!(
+            b_join,
+            Frame::Event(Event::VoiceMemberJoined { user_id, .. }) if user_id == b_id
+        ),
+        "the second join is B's"
+    );
+
+    // B's connection drops. The server must remove B from the voice channel and
+    // tell A, so no ghost member remains. Bounded so a missed detection fails
+    // loudly instead of hanging the suite.
+    drop(b);
+    let result = timeout(
+        Duration::from_secs(5),
+        a.recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberLeft { .. }))),
+    )
+    .await;
+    match result {
+        Ok(Ok(Frame::Event(Event::VoiceMemberLeft { user_id, .. }))) => {
+            assert_eq!(user_id, b_id, "the removal is for B");
+        }
+        Ok(Ok(other)) => panic!("expected a voice leave, got {other:?}"),
+        Ok(Err(e)) => panic!("recv failed: {e}"),
+        Err(_) => panic!("server did not report B's removal within the timeout"),
+    }
+}

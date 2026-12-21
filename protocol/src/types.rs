@@ -68,6 +68,18 @@ pub enum Event {
         position_seq: PositionSeq,
         revision_seq: RevisionSeq,
     },
+    /// A user joined a voice channel. This broadcast — not the join request — is
+    /// what tells clients (including the joiner) the membership is real, so a
+    /// client renders the member only once this arrives (true state).
+    VoiceMemberJoined {
+        user_id: UserId,
+        channel_id: ChannelId,
+    },
+    /// A user left a voice channel (voluntarily or by disconnecting).
+    VoiceMemberLeft {
+        user_id: UserId,
+        channel_id: ChannelId,
+    },
 }
 
 /// The role an SDP plays in offer/answer negotiation.
