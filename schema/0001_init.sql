@@ -9,13 +9,13 @@
 
 -- Devices: each device's ML-DSA public key. In M1 a device maps to one user;
 -- the pairing chain arrives in M4.
-CREATE TABLE devices (
+CREATE TABLE IF NOT EXISTS devices (
     public_key    BLOB PRIMARY KEY,        -- 1312 bytes (ML-DSA-44)
     registered_at INTEGER NOT NULL         -- unix millis
 );
 
 -- Users: per-server identity. The root device is the one that registered.
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
     id               INTEGER PRIMARY KEY,
     root_device_key  BLOB NOT NULL REFERENCES devices(public_key),
     created_at       INTEGER NOT NULL
@@ -23,7 +23,7 @@ CREATE TABLE users (
 
 -- Channels: text channels in M1 (voice/dm kinds arrive later). next_position_seq
 -- and next_revision_seq are the per-channel monotonic sources for the two seqs.
-CREATE TABLE channels (
+CREATE TABLE IF NOT EXISTS channels (
     id                INTEGER PRIMARY KEY,
     kind              TEXT NOT NULL,       -- 'text'
     name              TEXT,
@@ -35,7 +35,7 @@ CREATE TABLE channels (
 -- Messages: current state, one row per message (no version rows). Edits update
 -- in place and bump revision_seq; deletes set deleted_at (tombstone) so gap-fill
 -- can replay them. content is plaintext for channels, ciphertext for DMs (M6).
-CREATE TABLE messages (
+CREATE TABLE IF NOT EXISTS messages (
     id           INTEGER PRIMARY KEY,
     channel_id   INTEGER NOT NULL REFERENCES channels(id),
     author       INTEGER NOT NULL REFERENCES users(id),
@@ -49,14 +49,14 @@ CREATE TABLE messages (
 );
 
 -- History read path: current messages in a channel, ordered by position.
-CREATE INDEX idx_messages_channel_position ON messages (channel_id, position_seq);
+CREATE INDEX IF NOT EXISTS idx_messages_channel_position ON messages (channel_id, position_seq);
 
 -- Gap-fill read path: messages changed since a revision cursor.
-CREATE INDEX idx_messages_channel_revision ON messages (channel_id, revision_seq);
+CREATE INDEX IF NOT EXISTS idx_messages_channel_revision ON messages (channel_id, revision_seq);
 
 -- Last-read: per user per channel, the last position_seq read. Server-owned so
 -- every device agrees (DESIGN.md -> Protocol / Sync).
-CREATE TABLE last_read (
+CREATE TABLE IF NOT EXISTS last_read (
     user_id      INTEGER NOT NULL REFERENCES users(id),
     channel_id   INTEGER NOT NULL REFERENCES channels(id),
     position_seq INTEGER NOT NULL,
