@@ -6,7 +6,7 @@ Concrete v1 build sequencing derived from `DESIGN.md`. The design (identity mode
 
 - **v1 scope:** the messaging foundation, plus E2EE DMs, roles, basic admin, and voice/video.
 - **Workspace:** Cargo workspace splitting `server`, `client`, `protocol` (shared wire types + bincode envelope), and `crypto`/`identity` (device keys, pairing, E2EE).
-- **Core crates:** tokio + tokio-tungstenite (WebSocket), sqlx (async SQLite behind the data-op interface), serde + bincode (envelope), ed25519 (device keys), libsodium/ring (E2EE DM asymmetry), WebRTC (`webrtc`) for voice/video.
+- **Core crates:** tokio + tokio-tungstenite (WebSocket), sqlx (async SQLite behind the data-op interface), serde + bincode (envelope), ML-DSA via `ml-dsa` (device-key signatures), ML-KEM + a symmetric cipher (E2EE DMs), WebRTC (`webrtc`) for voice/video.
 - **UI:** dioxus (desktop + web/WASM), sharing one codebase.
 
 ## Milestones
@@ -69,7 +69,8 @@ Roles, channel types, permissions, invites, waiting room, admin, audit. Big, but
 Private DMs the operator can't read.
 
 - Keyserver (`dm_keys`), fetch/serve public keys; paired-device shared secret (from M4).
-- Encrypt DM text + attachments to the recipient; blob storage; DM = direct channel (reuses sync/last-read).
+- Post-quantum, asymmetric-at-setup / symmetric-per-message: establish the DM's shared secret with **ML-KEM** (authenticated by the device's **ML-DSA** key), then encrypt text + attachments with a fast **symmetric cipher** (ChaCha20-Poly1305 / AES-GCM), optionally ratcheted for forward secrecy. Keeps per-message crypto cheap — asymmetric-per-message e2ee is what made past DMs slow.
+- DM = direct channel (reuses sync/last-read); attachments as blobs.
 
 *Accept:* DMs are ciphertext at rest, every recipient device decrypts, operator can't read content.
 

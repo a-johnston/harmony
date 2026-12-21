@@ -7,10 +7,10 @@
 -- transaction that writes the message, so position_seq / revision_seq stay
 -- monotonic per channel.
 
--- Devices: each device's Ed25519 public key. In M1 a device maps to one user;
+-- Devices: each device's ML-DSA public key. In M1 a device maps to one user;
 -- the pairing chain arrives in M4.
 CREATE TABLE devices (
-    public_key    BLOB PRIMARY KEY,        -- 32 bytes
+    public_key    BLOB PRIMARY KEY,        -- 1312 bytes (ML-DSA-44)
     registered_at INTEGER NOT NULL         -- unix millis
 );
 

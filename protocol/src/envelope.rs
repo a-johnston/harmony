@@ -108,7 +108,7 @@ mod tests {
         Message {
             id: 1,
             channel_id: 2,
-            author: [7u8; 32],
+            author: vec![7u8; 1312],
             position_seq: 3,
             revision_seq: 4,
             content: "hello".into(),
