@@ -38,7 +38,7 @@ CREATE TABLE channels (
 CREATE TABLE messages (
     id           INTEGER PRIMARY KEY,
     channel_id   INTEGER NOT NULL REFERENCES channels(id),
-    author       BLOB NOT NULL REFERENCES devices(public_key),
+    author       INTEGER NOT NULL REFERENCES users(id),
     position_seq INTEGER NOT NULL,         -- set at creation, never changes
     revision_seq INTEGER NOT NULL,         -- bumped on create/edit/delete
     content      TEXT,

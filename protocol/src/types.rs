@@ -34,7 +34,7 @@ pub type DevicePublicKey = Vec<u8>;
 pub struct Message {
     pub id: MessageId,
     pub channel_id: ChannelId,
-    pub author: DevicePublicKey,
+    pub author: UserId,
     pub position_seq: PositionSeq,
     pub revision_seq: RevisionSeq,
     pub content: String,
