@@ -9,5 +9,5 @@ pub mod types;
 pub use envelope::{decode, encode, Frame};
 pub use types::{
     Change, ChannelId, DevicePublicKey, Event, Message, MessageId, PositionSeq, RequestId,
-    RevisionSeq, UserId,
+    RevisionSeq, SdpKind, SignalPayload, UserId,
 };

@@ -69,3 +69,28 @@ pub enum Event {
         revision_seq: RevisionSeq,
     },
 }
+
+/// The role an SDP plays in offer/answer negotiation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SdpKind {
+    Offer,
+    Answer,
+}
+
+/// A WebRTC signaling payload relayed between peers (M2 voice/video).
+///
+/// The server treats this as opaque — it routes signaling but never inspects it.
+/// The shape is typed here so the wire contract is self-documenting and stays
+/// independent of any one WebRTC implementation's session/candidate types; the
+/// client converts to and from whatever the media stack uses.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SignalPayload {
+    /// A session description (offer or answer).
+    Sdp { kind: SdpKind, sdp: String },
+    /// A trickle-ICE candidate, tagged with the media section it belongs to.
+    IceCandidate {
+        candidate: String,
+        sdp_mid: String,
+        sdp_mline_index: u32,
+    },
+}

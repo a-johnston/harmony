@@ -2,13 +2,15 @@
 //! and ordering, history, gap-fill, and read-state are verified.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
-use harmony_protocol::{decode, encode, Change, Event, Frame};
+use harmony_protocol::{decode, encode, Change, Event, Frame, SdpKind, SignalPayload};
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 use tokio_tungstenite::{
     connect_async, tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream,
 };
@@ -98,6 +100,32 @@ async fn next_frame(stream: &mut futures_util::stream::SplitStream<WsStream>) ->
             None => panic!("connection closed unexpectedly"),
         }
     }
+}
+
+/// Spin up a fresh server (temp DB + one seeded text channel) on an ephemeral
+/// port. Returns the tempdir — bind it for the test's lifetime so the DB file
+/// stays alive — plus the server address and the channel id.
+async fn spawn_server() -> (tempfile::TempDir, SocketAddr, u64) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+    let channel_id = db
+        .create_channel("text", "general")
+        .await
+        .expect("create channel");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db, 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    (tmp, addr, channel_id)
 }
 
 #[tokio::test]
@@ -262,5 +290,113 @@ async fn two_devices_exchange_messages_with_ordering_history_and_read_state() {
             .await
             .expect("get last read"),
         None
+    );
+}
+
+#[tokio::test]
+async fn signaling_is_relayed_between_peers_with_server_stamped_sender() {
+    let (_tmp, addr, channel_id) = spawn_server().await;
+    let mut a = Client::connect(addr).await;
+    let mut b = Client::connect(addr).await;
+
+    // A -> B: an offer. The server relays it to B, stamping A's id as `from`.
+    let offer = SignalPayload::Sdp {
+        kind: SdpKind::Offer,
+        sdp: "v=0\r\no=offer\r\n".to_owned(),
+    };
+    a.send(&Frame::Signal {
+        channel_id,
+        target: b.user_id,
+        payload: offer.clone(),
+    })
+    .await;
+    match b
+        .recv_until(|f| matches!(f, Frame::SignalFrom { .. }))
+        .await
+    {
+        Frame::SignalFrom {
+            from,
+            channel_id: cid,
+            payload,
+        } => {
+            assert_eq!(from, a.user_id, "server stamps the sender's id");
+            assert_eq!(cid, channel_id);
+            assert_eq!(payload, offer);
+        }
+        _ => unreachable!(),
+    }
+
+    // B -> A: an answer, relayed the same way in the other direction.
+    let answer = SignalPayload::Sdp {
+        kind: SdpKind::Answer,
+        sdp: "v=0\r\no=answer\r\n".to_owned(),
+    };
+    b.send(&Frame::Signal {
+        channel_id,
+        target: a.user_id,
+        payload: answer.clone(),
+    })
+    .await;
+    match a
+        .recv_until(|f| matches!(f, Frame::SignalFrom { .. }))
+        .await
+    {
+        Frame::SignalFrom { from, payload, .. } => {
+            assert_eq!(from, b.user_id);
+            assert_eq!(payload, answer);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn signal_reaches_only_the_target_and_tolerates_a_missing_peer() {
+    let (_tmp, addr, channel_id) = spawn_server().await;
+    let mut a = Client::connect(addr).await;
+    let mut b = Client::connect(addr).await;
+    let mut c = Client::connect(addr).await;
+
+    // A signals a user with no live connection. The signal is dropped and the
+    // server keeps serving — the relay below still working proves that.
+    let absent_user = 999_999;
+    a.send(&Frame::Signal {
+        channel_id,
+        target: absent_user,
+        payload: SignalPayload::Sdp {
+            kind: SdpKind::Offer,
+            sdp: "v=0\r\n".to_owned(),
+        },
+    })
+    .await;
+
+    // A signals B only. B receives it; C — connected, but not the target —
+    // must not, because signaling is targeted rather than broadcast.
+    a.send(&Frame::Signal {
+        channel_id,
+        target: b.user_id,
+        payload: SignalPayload::Sdp {
+            kind: SdpKind::Offer,
+            sdp: "v=0\r\no=targeted\r\n".to_owned(),
+        },
+    })
+    .await;
+    match b
+        .recv_until(|f| matches!(f, Frame::SignalFrom { .. }))
+        .await
+    {
+        Frame::SignalFrom { from, payload, .. } => {
+            assert_eq!(from, a.user_id);
+            assert!(matches!(payload, SignalPayload::Sdp { .. }));
+        }
+        _ => unreachable!(),
+    }
+
+    // C receives nothing. Delivery to B is already synchronized above, so a
+    // broadcast would have reached C by now; a short grace period confirms it
+    // did not.
+    let c_received = timeout(Duration::from_millis(300), c.recv()).await;
+    assert!(
+        c_received.is_err(),
+        "signaling was broadcast to a non-target peer"
     );
 }

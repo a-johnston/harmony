@@ -59,6 +59,17 @@ pub enum Frame {
         position_seq: PositionSeq,
     },
 
+    // ---- client -> server: WebRTC signaling ----
+    /// WebRTC signaling (SDP/ICE) destined for a peer in a channel. The server
+    /// stamps the sender's authenticated user id and relays to `target`; it
+    /// never inspects the payload. Fire-and-forget: there is no ack, and a
+    /// signal for a peer who is not connected is dropped.
+    Signal {
+        channel_id: ChannelId,
+        target: UserId,
+        payload: SignalPayload,
+    },
+
     // ---- server -> client: RPC responses ----
     SendOk {
         request_id: RequestId,
@@ -84,6 +95,15 @@ pub enum Frame {
     Error {
         request_id: Option<RequestId>,
         message: String,
+    },
+
+    // ---- server -> client: relayed WebRTC signaling ----
+    /// Signaling relayed from another peer. `from` is stamped by the server from
+    /// the sender's authenticated identity, so a client cannot spoof it.
+    SignalFrom {
+        from: UserId,
+        channel_id: ChannelId,
+        payload: SignalPayload,
     },
 
     // ---- server -> client: event stream ----
@@ -151,5 +171,39 @@ mod tests {
         };
         let decoded = decode(&encode(&frame)).unwrap();
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn signaling_frames_round_trip() {
+        // Client -> server signal, with each payload variant.
+        for payload in [
+            SignalPayload::Sdp {
+                kind: SdpKind::Offer,
+                sdp: "v=0\r\n...".into(),
+            },
+            SignalPayload::IceCandidate {
+                candidate: "candidate:1 1 udp 233...".into(),
+                sdp_mid: "0".into(),
+                sdp_mline_index: 0,
+            },
+        ] {
+            let frame = Frame::Signal {
+                channel_id: 2,
+                target: 3,
+                payload: payload.clone(),
+            };
+            assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+        }
+
+        // Server -> client relayed signal carries the server-stamped sender.
+        let frame = Frame::SignalFrom {
+            from: 7,
+            channel_id: 2,
+            payload: SignalPayload::Sdp {
+                kind: SdpKind::Answer,
+                sdp: "v=0\r\n...".into(),
+            },
+        };
+        assert_eq!(decode(&encode(&frame)).unwrap(), frame);
     }
 }

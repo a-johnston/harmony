@@ -11,7 +11,7 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use harmony_protocol::{decode, encode, Event, Frame, UserId};
 
-use crate::AppState;
+use crate::{AppState, Signals};
 
 type Ws = WebSocketStream<TcpStream>;
 type Sink = SplitSink<Ws, Message>;
@@ -21,6 +21,21 @@ type Stream = SplitStream<Ws>;
 /// tungstenite side).
 fn bin(frame: &Frame) -> Message {
     Message::Binary(encode(frame).into())
+}
+
+/// Unregisters a connection from the signaling registry when it goes out of
+/// scope, so the slot is cleaned up even if the message loop exits via an error
+/// rather than a normal disconnect.
+struct SignalRegistration<'a> {
+    signals: &'a Signals,
+    user_id: UserId,
+    id: u64,
+}
+
+impl Drop for SignalRegistration<'_> {
+    fn drop(&mut self) {
+        self.signals.unregister(self.user_id, self.id);
+    }
 }
 
 /// Handle one connection: authenticate, then serve RPCs and push events.
@@ -37,9 +52,16 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
 
     let (user_id, public_key) = handshake(&mut stream, &mut sink, &nonce, &state).await?;
 
-    // Subscribe only after the device is authenticated, but before AuthOk goes
-    // out, so nothing broadcast during the handshake is missed.
+    // Subscribe to events and register for signaling only after the device is
+    // authenticated, but before AuthOk goes out, so nothing pushed during the
+    // handshake is missed.
     let mut events = state.events.subscribe();
+    let (signal_id, mut signal_rx) = state.signals.register(user_id);
+    let _registration = SignalRegistration {
+        signals: &state.signals,
+        user_id,
+        id: signal_id,
+    };
     sink.send(bin(&Frame::AuthOk {
         user_id,
         public_key,
@@ -71,6 +93,17 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
                         tracing::debug!(skipped, "event stream lagged");
                     }
                     Err(RecvError::Closed) => break,
+                }
+            }
+            signal = signal_rx.recv() => {
+                match signal {
+                    Some(frame) => {
+                        sink.send(bin(&frame)).await?;
+                    }
+                    // The registry dropped this connection's slot because a
+                    // newer connection for the same user replaced it. Yield the
+                    // socket rather than spinning on a closed channel.
+                    None => break,
                 }
             }
         }
@@ -176,6 +209,27 @@ async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppSta
                 .update_last_read(user_id, channel_id, position_seq)
                 .await?;
             sink.send(bin(&Frame::Ack { request_id })).await?;
+        }
+        Frame::Signal {
+            channel_id,
+            target,
+            payload,
+        } => {
+            // Relay to the target's current connection. The server stamps
+            // `from` with the sender's authenticated id; the client cannot
+            // spoof it. Signaling is fire-and-forget: if the target is not
+            // connected (or the channel is full), the signal is dropped.
+            let delivered = state.signals.send(
+                target,
+                Frame::SignalFrom {
+                    from: user_id,
+                    channel_id,
+                    payload,
+                },
+            );
+            if !delivered {
+                tracing::debug!(target_user = target, "signal dropped: target not connected");
+            }
         }
         other => {
             sink.send(bin(&Frame::Error {
