@@ -1,5 +1,5 @@
 [workspace]
-members = ["protocol", "crypto", "server", "media"]
+members = ["protocol", "crypto", "server", "media", "testing"]
 resolver = "2"
 
 [workspace.package]

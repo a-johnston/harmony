@@ -1,0 +1,25 @@
+[package]
+name = "harmony-testing"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+# Shared test infrastructure: a WebSocket test client (`ws`) and WebRTC
+# peer-setup helpers (`webrtc`), reused by the server, media, and end-to-end
+# tests. Kept out of the production crates so neither gains a test-only API.
+
+[dependencies]
+harmony-crypto = { path = "../crypto" }
+harmony-protocol = { path = "../protocol" }
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+rtc = { version = "0.21.4", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-tungstenite = "0.30"
+webrtc = { version = "0.21", features = ["runtime-tokio"] }
+
+[dev-dependencies]
+harmony-server = { path = "../server" }
+tempfile = "3"

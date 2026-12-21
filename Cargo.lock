@@ -808,6 +808,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-testing"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "harmony-crypto",
+ "harmony-protocol",
+ "harmony-server",
+ "rtc",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "webrtc",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
