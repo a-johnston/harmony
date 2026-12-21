@@ -209,9 +209,26 @@ Sync has two read paths. History pages return folded message content — current
 
 The server stores a **last-read seq per user per channel** so new-message indicators are correct and consistent across a user's devices. Clients ACK reads to the server as the user views them (eg when a channel is opened and scrolled to the bottom; the exact trigger is an open detail) rather than batching or deferring them, so unread state converges promptly — avoiding the common failure where read receipts never reach the backend and channels stay marked new until manually cleared. Because last-read is server-owned, every device reads the same value. On (re)connect the server sends a **summary**: the latest seq per visible channel plus the user's last-read seq per channel. The client does not immediately hydrate recent history for every channel; it loads the most recent page or two lazily, when the channel is selected or once higher-priority loads are done. Gaps are fetched explicitly: a client fetches the messages changed since its cursor (by `revision_seq`) for a channel, and pages history (folded message content) with a `position_seq < N, limit K` request.
 
+#### Requests, approvals, and true state
+
+The server is the single source of truth and clients render only server-confirmed state — they
+never assume a request succeeded. Every state-mutating action (send a message, join a voice
+channel, edit, delete) is a **request** the server validates. On success the server **broadcasts
+the canonical state** — the message with its assigned `position_seq`, the voice member list, and
+so on — to every affected connection; a client moves from a de-emphasized *pending* rendering to
+the confirmed one only when that broadcast arrives. On failure the server returns an **error
+correlated by the same request id**, and the client reverts its pending change. The reject is one
+common path most actions share (undo the pending change, surface the reason), with per-action
+customization: a failed message stays visible and marked failed rather than vanishing, so its
+content is not lost, while a failed voice join drops the spinner and shows why. Read-only requests
+(history, gap-fill) simply return data or an error.
+
 #### Voice and video
 
-WebRTC signaling (SDP/ICE) rides the same connection. Voice is bridged via the server; video/screen sharing is p2p where the platform allows (see Application). Peer-topology relay selection, if adopted, is also driven over this connection.
+WebRTC signaling (SDP/ICE) rides the same connection. Voice and video/screen sharing are both p2p
+via WebRTC for v1 (see Application): the server relays signaling but does not relay media.
+Server-bridged voice is the fallback to revisit if a voice channel outgrows what a peer mesh
+handles. Peer-topology relay selection, if adopted, is also driven over this connection.
 
 ### Deployment
 
