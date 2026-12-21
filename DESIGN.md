@@ -150,6 +150,36 @@ If all devices are lost, the options are:
 
 This all is assuming the user chooses to unpair the device - an old phone sitting in a drawer doesn't technically need to be unpaired or migrated off of, even if it might be desirable in some cases.
 
+### Protocol
+
+The wire protocol is a single long-lived WebSocket connection per device carrying a compact binary envelope (leaning bincode; the exact format is open but should stay simple and versioned). One connection multiplexes two directions:
+
+- **Event stream (server -> client):** new messages, edits/deletes, membership changes, presence, typing, and sync summaries. The server pushes; clients never poll.
+- **RPC (client -> server):** send/edit/delete, upload, fetch history, report-read, and voice/video join. Requests and responses are correlated by a request id.
+
+#### Connection and auth handshake
+
+On connect the device proves possession of its keypair (challenge-response) and presents its **full pairing chain**. The chain is presented on every connect, not only by non-root devices: it also carries un-pair/revocation entries, so presenting it is how a device propagates its current revocation state to the server (see Revocation and precedence). The server validates the chain against the device keys it has tracked for that user and replies with the device's identity (root plus paired devices), the users it may act as, and a resume token. The protocol version is negotiated here.
+
+#### Messages and ordering
+
+Messages are an append-only log per channel, ordered by a **server-assigned monotonic sequence id**. The server is authoritative for ordering and clients never assign message ids, which keeps ordering, history, and catch-up consistent across devices with no conflict resolution. When a client sends a message, the server assigns its seq and acks the RPC with that seq, so the sender can display and cursor-advance on their own message without polling for it.
+
+#### Sync
+
+The server stores a **last-read seq per user per channel** so new-message indicators are correct across a user's devices; clients report reads (eg when a channel is opened and scrolled to the bottom), with the exact trigger an open detail. On (re)connect the server sends a **summary**: the latest seq per visible channel plus the user's last-read seq per channel. The client does not immediately hydrate recent history for every channel; it loads the most recent page or two lazily, when the channel is selected or once higher-priority loads are done. Gaps are fetched explicitly: a client asks for messages in `(cursor, latest]` for a channel and pages history with a `seq < N, limit K` request.
+
+#### Voice and video
+
+WebRTC signaling (SDP/ICE) rides the same connection. Voice is bridged via the server; video/screen sharing is p2p where the platform allows (see Application). Peer-topology relay selection, if adopted, is also driven over this connection.
+
+#### Open protocol details
+
+- Edit/delete semantics: whether an edit is a new revision or an appended event, and whether delete is a tombstone event in the append-only log (so the log stays the single source of truth).
+- DMs: whether a DM is a seq'd conversation like a channel (DM = direct channel) or a separate mechanism.
+- Resume: whether a dropped connection resumes via the resume token without full re-auth, or always does a full reconnect + summary.
+- The exact binary envelope and its field set, which overlaps the data model.
+
 ### Deployment
 
 - Single binary with an embedded SQLite database; can be run via docker.
@@ -158,7 +188,7 @@ This all is assuming the user chooses to unpair the device - an old phone sittin
 
 ### TODO
 
-- Protocol design (next): the device-key handshake, message sync and ordering, offline catch-up, history pagination, client/server versioning, and voice/video signaling are all undefined. This is the largest open piece.
-- Specific data model.
+- Specific data model (overlaps the protocol envelope; define the two together).
+- Protocol open details (see Protocol -> Open protocol details): edit/delete semantics, DM representation, resume behavior, and the binary envelope.
 - Backup/restore and server upgrade story.
 - UI stack choice (tauri vs dioxus).
