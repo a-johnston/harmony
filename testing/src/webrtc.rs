@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::media_engine::MIME_TYPE_VP8;
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
@@ -184,6 +184,55 @@ pub fn video_track(
             "harmony-test-track".to_owned(),
             "harmony-test-label".to_owned(),
             RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: codec.rtp_codec.clone(),
+                ..Default::default()
+            }],
+        ),
+    )?))
+}
+
+/// An Opus codec definition (payload type 111, 48 kHz stereo) for tests that push
+/// synthetic audio. As with [`vp8_codec`], the payload type is a test convention;
+/// [`negotiated_payload_type`] resolves what the sender actually uses.
+pub fn opus_codec() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: vec![],
+        },
+        payload_type: 111,
+    }
+}
+
+/// A media engine with only Opus registered.
+pub fn opus_media_engine(codec: &RTCRtpCodecParameters) -> Result<MediaEngine> {
+    let mut media = MediaEngine::default();
+    media.register_codec(codec.clone(), RtpCodecKind::Audio)?;
+    Ok(media)
+}
+
+/// Create a synthetic audio track (Opus) with the given SSRC. The track is local:
+/// the test adds it to a peer connection and writes samples to it. The frames are
+/// synthetic on purpose — this validates the transport, not codec correctness.
+pub fn audio_track(
+    ssrc: u32,
+    codec: &RTCRtpCodecParameters,
+) -> Result<Arc<TrackLocalStaticSample>> {
+    Ok(Arc::new(TrackLocalStaticSample::new(
+        Instant::now(),
+        MediaStreamTrack::new(
+            "harmony-test-audio-stream".to_owned(),
+            "harmony-test-audio-track".to_owned(),
+            "harmony-test-audio-label".to_owned(),
+            RtpCodecKind::Audio,
             vec![RTCRtpEncodingParameters {
                 rtp_coding_parameters: RTCRtpCodingParameters {
                     ssrc: Some(ssrc),

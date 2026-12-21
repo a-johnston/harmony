@@ -1,13 +1,14 @@
-//! End-to-end WebRTC test: two real `PeerConnection`s establish a p2p video
-//! connection whose SDP is exchanged **through the Harmony server's signaling
-//! relay** — not the in-process shortcut the media PoC uses. This is the test
-//! that closes M2's acceptance criterion: the protocol signaling frame, the
-//! server relay, and the WebRTC media path all working together.
+//! End-to-end WebRTC tests: real `PeerConnection`s establish p2p connections
+//! whose SDP is exchanged **through the Harmony server's signaling relay** — not
+//! the in-process shortcut the media PoC uses. Together they prove the protocol
+//! signaling frame, the server relay, and the WebRTC media path work together:
+//! the video test closes M2's acceptance criterion, and the audio test covers
+//! M3's bidirectional voice path.
 //!
-//! The flow mirrors a real client: A creates an offer and sends it as a
-//! `Signal` frame; the server relays it to B as `SignalFrom`; B answers; the
-//! server relays the answer back to A. Once the peers are connected, A pushes
-//! synthetic video samples and B must receive RTP.
+//! The flow mirrors a real client: the offerer creates an offer and sends it as a
+//! `Signal` frame; the server relays it to the answerer as `SignalFrom`; the
+//! answerer replies; the server relays the answer back. Once the peers are
+//! connected, senders push synthetic samples and the peer must receive RTP.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,8 +18,8 @@ use bytes::Bytes;
 use harmony_protocol::{Frame, SdpKind, SignalPayload};
 use harmony_server::{db::Db, AppState};
 use harmony_testing::webrtc::{
-    build_peer, drive, negotiated_payload_type, video_track, vp8_codec, vp8_media_engine,
-    PeerHandler,
+    audio_track, build_peer, drive, negotiated_payload_type, opus_codec, opus_media_engine,
+    video_track, vp8_codec, vp8_media_engine, PeerHandler,
 };
 use harmony_testing::ws::TestClient;
 use rtc::media::Sample;
@@ -40,6 +41,12 @@ const SSRC: u32 = 0x0bad_c0de;
 /// Signaling travels on a channel id. The server relays `Signal` without
 /// validating the channel (membership is M5), so any id works here.
 const CHANNEL_ID: u64 = 1;
+/// How many synthetic audio samples each voice peer pushes.
+const AUDIO_SAMPLE_COUNT: u8 = 8;
+/// Distinct SSRCs for the two bidirectional audio streams, so each peer's RTP is
+/// distinguishable from the other's on the shared audio m-line.
+const SSRC_A: u32 = 0x0aaa_1111;
+const SSRC_B: u32 = 0x0bbb_2222;
 
 #[test]
 fn video_flows_over_server_relayed_signaling() {
@@ -231,6 +238,210 @@ fn video_flows_over_server_relayed_signaling() {
                 }
                 Some(_) => {}
                 None => bail!("track event stream ended before any RTP packet"),
+            }
+        }
+
+        pc_a.close().await?;
+        pc_b.close().await?;
+        Ok(())
+    });
+}
+
+/// End-to-end **voice** test: two real `PeerConnection`s each push a synthetic
+/// Opus track and each must receive the other's RTP, with the SDP exchanged
+/// through the Harmony server's signaling relay. This is the bidirectional case
+/// voice needs (both peers talk), as opposed to the one-way video test above.
+#[test]
+fn audio_flows_bidirectionally_over_server_relayed_signaling() {
+    drive(async {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("e2e_audio.db");
+        let db = Db::connect(&format!("sqlite://{}", db_path.display())).await?;
+        let state = AppState::new(db, 256);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(harmony_server::serve(listener, state));
+
+        let mut a = TestClient::connect(addr).await?;
+        let mut b = TestClient::connect(addr).await?;
+
+        let runtime: Arc<dyn Runtime> =
+            webrtc::runtime::default_runtime().context("webrtc runtime")?;
+        let codec = opus_codec();
+
+        // --- peer A: offers, and both sends and receives audio ---
+        let (a_gathered_tx, mut a_gathered_rx) = channel::<()>(1);
+        let (a_connected_tx, mut a_connected_rx) = channel::<()>(1);
+        let (a_recv_tx, mut a_recv_rx) = channel::<Arc<dyn TrackRemote>>(1);
+        let pc_a = build_peer(
+            runtime.clone(),
+            opus_media_engine(&codec)?,
+            PeerHandler {
+                gathered: a_gathered_tx,
+                connected: Some(a_connected_tx),
+                data_channel: None,
+                track: Some(a_recv_tx),
+            },
+        )
+        .await?;
+        let track_a = audio_track(SSRC_A, &codec)?;
+        let sender_a = pc_a
+            .add_track(Arc::clone(&track_a) as Arc<dyn TrackLocal>)
+            .await?;
+
+        // --- peer B: answers, and both sends and receives audio ---
+        let (b_gathered_tx, mut b_gathered_rx) = channel::<()>(1);
+        let (b_connected_tx, mut b_connected_rx) = channel::<()>(1);
+        let (b_recv_tx, mut b_recv_rx) = channel::<Arc<dyn TrackRemote>>(1);
+        let pc_b = build_peer(
+            runtime.clone(),
+            opus_media_engine(&codec)?,
+            PeerHandler {
+                gathered: b_gathered_tx,
+                connected: Some(b_connected_tx),
+                data_channel: None,
+                track: Some(b_recv_tx),
+            },
+        )
+        .await?;
+        let track_b = audio_track(SSRC_B, &codec)?;
+        let sender_b = pc_b
+            .add_track(Arc::clone(&track_b) as Arc<dyn TrackLocal>)
+            .await?;
+
+        // --- SDP exchange through the relay: A offers, B answers ---
+        let offer = pc_a.create_offer(None).await?;
+        pc_a.set_local_description(offer).await?;
+        a_gathered_rx.recv().await.context("A ICE gathering")?;
+        let offer_sdp = pc_a
+            .local_description()
+            .await
+            .context("A local description")?;
+        a.send(&Frame::Signal {
+            channel_id: CHANNEL_ID,
+            target: b.user_id,
+            payload: SignalPayload::Sdp {
+                kind: SdpKind::Offer,
+                sdp: offer_sdp.sdp.clone(),
+            },
+        })
+        .await?;
+
+        let frame = b
+            .recv_until(|f| matches!(f, Frame::SignalFrom { .. }))
+            .await?;
+        let Frame::SignalFrom { payload, .. } = frame else {
+            bail!("expected a SignalFrom frame");
+        };
+        let SignalPayload::Sdp { sdp, .. } = payload else {
+            bail!("expected an SDP payload");
+        };
+        pc_b.set_remote_description(RTCSessionDescription::offer(sdp)?)
+            .await?;
+
+        let answer = pc_b.create_answer(None).await?;
+        pc_b.set_local_description(answer).await?;
+        b_gathered_rx.recv().await.context("B ICE gathering")?;
+        let answer_sdp = pc_b
+            .local_description()
+            .await
+            .context("B local description")?;
+        b.send(&Frame::Signal {
+            channel_id: CHANNEL_ID,
+            target: a.user_id,
+            payload: SignalPayload::Sdp {
+                kind: SdpKind::Answer,
+                sdp: answer_sdp.sdp.clone(),
+            },
+        })
+        .await?;
+
+        let frame = a
+            .recv_until(|f| matches!(f, Frame::SignalFrom { .. }))
+            .await?;
+        let Frame::SignalFrom { payload, .. } = frame else {
+            bail!("expected a SignalFrom frame");
+        };
+        let SignalPayload::Sdp { sdp, .. } = payload else {
+            bail!("expected an SDP payload");
+        };
+        pc_a.set_remote_description(RTCSessionDescription::answer(sdp)?)
+            .await?;
+
+        // --- both peers push synthetic audio once the connection is up ---
+        // Each sender runs independently and gates on its own `connected` signal;
+        // neither can wait for the other's track before sending, because a remote
+        // track only opens when the first RTP packet arrives (that would deadlock).
+        let payload_type_a = negotiated_payload_type(&sender_a).await?;
+        let payload_type_b = negotiated_payload_type(&sender_b).await?;
+        {
+            let task_runtime = Arc::clone(&runtime);
+            runtime.spawn(Box::pin(async move {
+                if a_connected_rx.recv().await.is_none() {
+                    return;
+                }
+                for i in 0..AUDIO_SAMPLE_COUNT {
+                    if track_a
+                        .sample_writer(SSRC_A, payload_type_a)
+                        .write_sample(&Sample {
+                            data: Bytes::from(vec![i; 64]),
+                            duration: Duration::from_millis(20),
+                            ..Sample::new(Instant::now())
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    task_runtime.sleep(Duration::from_millis(20)).await;
+                }
+            }));
+        }
+        {
+            let task_runtime = Arc::clone(&runtime);
+            runtime.spawn(Box::pin(async move {
+                if b_connected_rx.recv().await.is_none() {
+                    return;
+                }
+                for i in 0..AUDIO_SAMPLE_COUNT {
+                    if track_b
+                        .sample_writer(SSRC_B, payload_type_b)
+                        .write_sample(&Sample {
+                            data: Bytes::from(vec![i; 64]),
+                            duration: Duration::from_millis(20),
+                            ..Sample::new(Instant::now())
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    task_runtime.sleep(Duration::from_millis(20)).await;
+                }
+            }));
+        }
+
+        // --- A receives B's audio, then B receives A's ---
+        let a_track = a_recv_rx.recv().await.context("A received B's track")?;
+        loop {
+            match a_track.poll().await {
+                Some(TrackRemoteEvent::OnRtpPacket(_)) => break,
+                Some(TrackRemoteEvent::OnEnded) => {
+                    bail!("A's track ended before any RTP packet arrived");
+                }
+                Some(_) => {}
+                None => bail!("A's track event stream ended before any RTP packet"),
+            }
+        }
+        let b_track = b_recv_rx.recv().await.context("B received A's track")?;
+        loop {
+            match b_track.poll().await {
+                Some(TrackRemoteEvent::OnRtpPacket(_)) => break,
+                Some(TrackRemoteEvent::OnEnded) => {
+                    bail!("B's track ended before any RTP packet arrived");
+                }
+                Some(_) => {}
+                None => bail!("B's track event stream ended before any RTP packet"),
             }
         }
 
