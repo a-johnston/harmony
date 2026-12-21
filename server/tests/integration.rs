@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use harmony_protocol::{Change, Event, Frame, SdpKind, SignalPayload};
+use harmony_protocol::{Change, Event, Frame, SdpKind, SignalPayload, PROTOCOL_VERSION};
 use harmony_server::{db::Db, AppState};
 use harmony_testing::ws::TestClient;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -332,5 +332,105 @@ async fn signal_reaches_only_the_target_and_tolerates_a_missing_peer() {
     assert!(
         c_received.is_err(),
         "signaling was broadcast to a non-target peer"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_rpc_is_rejected_and_the_connection_survives() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+    let channel_id = db
+        .create_channel("text", "general")
+        .await
+        .expect("create channel");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db, 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    let mut c = TestClient::connect(addr).await.expect("connect");
+
+    // Send to a channel that does not exist. The true-state contract says the
+    // server rejects with an Error correlated by the request id instead of
+    // dropping the connection, so the client can revert its pending message.
+    c.send(&Frame::Send {
+        request_id: 1,
+        channel_id: 999_999,
+        content: "into the void".into(),
+    })
+    .await
+    .expect("send");
+    match c
+        .recv_until(|f| {
+            matches!(
+                f,
+                Frame::Error {
+                    request_id: Some(1),
+                    ..
+                }
+            )
+        })
+        .await
+        .expect("recv Error")
+    {
+        Frame::Error { message, .. } => {
+            assert!(!message.is_empty(), "the reject should carry a reason");
+        }
+        _ => unreachable!(),
+    }
+
+    // The connection is still usable: a valid send on the real channel is acked,
+    // proving the reject did not tear the socket down.
+    c.send(&Frame::Send {
+        request_id: 2,
+        channel_id,
+        content: "still here".into(),
+    })
+    .await
+    .expect("send");
+    match c
+        .recv_until(|f| matches!(f, Frame::SendOk { request_id: 2, .. }))
+        .await
+        .expect("recv SendOk")
+    {
+        Frame::SendOk { position_seq, .. } => assert_eq!(position_seq, 1),
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_mismatched_protocol_version_is_rejected_at_the_handshake() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db, 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    // Sanity: the current version connects, so a rejection below is the version
+    // mismatch and not a dead server.
+    let _ok = TestClient::connect(addr)
+        .await
+        .expect("current version connects");
+
+    // A client declaring a different wire version is rejected during the handshake.
+    let wrong = TestClient::connect_with_version(addr, PROTOCOL_VERSION + 1).await;
+    assert!(
+        wrong.is_err(),
+        "a mismatched protocol version must be rejected"
     );
 }

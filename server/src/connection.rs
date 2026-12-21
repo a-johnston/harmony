@@ -9,7 +9,7 @@ use futures_util::{
 use tokio::net::TcpStream;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
-use harmony_protocol::{decode, encode, Event, Frame, UserId};
+use harmony_protocol::{decode, encode, Event, Frame, RequestId, UserId, PROTOCOL_VERSION};
 
 use crate::{AppState, Signals};
 
@@ -21,6 +21,23 @@ type Stream = SplitStream<Ws>;
 /// tungstenite side).
 fn bin(frame: &Frame) -> Message {
     Message::Binary(encode(frame).into())
+}
+
+/// Reject a request with an error correlated by its request id — the common reject
+/// path (DESIGN.md -> Protocol -> Requests, approvals, and true state). The client
+/// reverts its pending change and surfaces the reason. A failure to *send* the
+/// reject propagates: the socket is already dead, so there is nothing to recover.
+async fn reject(
+    sink: &mut Sink,
+    request_id: RequestId,
+    reason: impl std::fmt::Display,
+) -> Result<()> {
+    sink.send(bin(&Frame::Error {
+        request_id: Some(request_id),
+        message: reason.to_string(),
+    }))
+    .await?;
+    Ok(())
 }
 
 /// Unregisters a connection from the signaling registry when it goes out of
@@ -124,9 +141,30 @@ async fn handshake(
             Some(Ok(Message::Binary(bytes))) => {
                 match decode(&bytes).context("decode auth frame")? {
                     Frame::Auth {
+                        version,
                         public_key,
                         signature,
-                    } if harmony_crypto::verify(&public_key, nonce, &signature) => {
+                    } => {
+                        if version != PROTOCOL_VERSION {
+                            sink.send(bin(&Frame::Error {
+                                request_id: None,
+                                message: format!(
+                                    "unsupported protocol version {version}; server speaks {PROTOCOL_VERSION}"
+                                ),
+                            }))
+                            .await?;
+                            return Err(anyhow!(
+                                "protocol version mismatch: client {version}, server {PROTOCOL_VERSION}"
+                            ));
+                        }
+                        if !harmony_crypto::verify(&public_key, nonce, &signature) {
+                            sink.send(bin(&Frame::Error {
+                                request_id: None,
+                                message: "authentication failed".into(),
+                            }))
+                            .await?;
+                            return Err(anyhow!("authentication failed"));
+                        }
                         let user_id = state.db.authenticate_device(&public_key).await?;
                         Ok((user_id, public_key))
                     }
@@ -146,7 +184,9 @@ async fn handshake(
     }
 }
 
-/// Serve one client RPC. `Send` also fans the new message out to subscribers.
+/// Serve one client RPC. A failed RPC is rejected with an `Error` correlated by
+/// its request id rather than dropping the connection; `Send` also fans the new
+/// message out to subscribers on success.
 async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppState) -> Result<()> {
     match frame {
         Frame::Send {
@@ -154,20 +194,24 @@ async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppSta
             channel_id,
             content,
         } => {
-            let message = state
-                .db
-                .create_message(channel_id, user_id, &content)
-                .await?;
-            sink.send(bin(&Frame::SendOk {
-                request_id,
-                message_id: message.id,
-                position_seq: message.position_seq,
-                revision_seq: message.revision_seq,
-            }))
-            .await?;
-            // Fan out to every subscriber. The sender's own connection receives
-            // it too and dedupes by message id (it already has the SendOk ack).
-            let _ = state.events.send(Event::NewMessage(Box::new(message)));
+            // A failed send is rejected, not fatal: the client keeps its pending
+            // message and shows the reason (DESIGN.md -> true state).
+            match state.db.create_message(channel_id, user_id, &content).await {
+                Ok(message) => {
+                    sink.send(bin(&Frame::SendOk {
+                        request_id,
+                        message_id: message.id,
+                        position_seq: message.position_seq,
+                        revision_seq: message.revision_seq,
+                    }))
+                    .await?;
+                    // Fan out to every subscriber. The sender's own connection
+                    // receives it too and dedupes by message id (it already has
+                    // the SendOk ack).
+                    let _ = state.events.send(Event::NewMessage(Box::new(message)));
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
         }
         Frame::History {
             request_id,
@@ -175,40 +219,51 @@ async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppSta
             before_position,
             limit,
         } => {
-            let messages = state
+            match state
                 .db
                 .get_history(channel_id, before_position, limit)
-                .await?;
-            sink.send(bin(&Frame::HistoryOk {
-                request_id,
-                messages,
-            }))
-            .await?;
+                .await
+            {
+                Ok(messages) => {
+                    sink.send(bin(&Frame::HistoryOk {
+                        request_id,
+                        messages,
+                    }))
+                    .await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
         }
         Frame::GapFill {
             request_id,
             channel_id,
             after_revision,
-        } => {
-            let (changes, latest_revision) =
-                state.db.get_gapfill(channel_id, after_revision).await?;
-            sink.send(bin(&Frame::GapFillOk {
-                request_id,
-                changes,
-                latest_revision,
-            }))
-            .await?;
-        }
+        } => match state.db.get_gapfill(channel_id, after_revision).await {
+            Ok((changes, latest_revision)) => {
+                sink.send(bin(&Frame::GapFillOk {
+                    request_id,
+                    changes,
+                    latest_revision,
+                }))
+                .await?;
+            }
+            Err(e) => reject(sink, request_id, e).await?,
+        },
         Frame::ReportRead {
             request_id,
             channel_id,
             position_seq,
         } => {
-            state
+            match state
                 .db
                 .update_last_read(user_id, channel_id, position_seq)
-                .await?;
-            sink.send(bin(&Frame::Ack { request_id })).await?;
+                .await
+            {
+                Ok(()) => {
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
         }
         Frame::Signal {
             channel_id,

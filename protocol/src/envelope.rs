@@ -25,10 +25,12 @@ pub enum Frame {
     },
 
     // ---- client -> server: RPC requests ----
-    /// Prove possession of a device key. For a new device this registers the
-    /// user (single-device identity in M1). The signature is over the nonce from
-    /// the preceding `Challenge`.
+    /// Prove possession of a device key and declare the wire protocol version.
+    /// For a new device this registers the user (single-device identity in M1).
+    /// The signature is over the nonce from the preceding `Challenge`; the version
+    /// lets the server reject an incompatible peer before doing any work.
     Auth {
+        version: u32,
         public_key: DevicePublicKey,
         signature: Vec<u8>,
     },

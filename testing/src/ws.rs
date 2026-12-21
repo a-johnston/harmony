@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
-use harmony_protocol::{decode, encode, Frame};
+use harmony_protocol::{decode, encode, Frame, PROTOCOL_VERSION};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
@@ -29,9 +29,16 @@ pub struct TestClient {
 }
 
 impl TestClient {
-    /// Connect to `addr` and complete the challenge-response auth handshake,
-    /// returning the authenticated client.
+    /// Connect to `addr` speaking the current [`PROTOCOL_VERSION`].
     pub async fn connect(addr: SocketAddr) -> Result<TestClient> {
+        Self::connect_with_version(addr, PROTOCOL_VERSION).await
+    }
+
+    /// Connect to `addr` declaring `version` as the wire protocol version. The
+    /// handshake is identical to [`connect`](Self::connect) but the declared
+    /// version differs, so a test can exercise version negotiation: a mismatched
+    /// version is rejected by the server and this returns `Err`.
+    pub async fn connect_with_version(addr: SocketAddr, version: u32) -> Result<TestClient> {
         let (ws, _) = connect_async(format!("ws://{addr}"))
             .await
             .context("connect websocket")?;
@@ -49,6 +56,7 @@ impl TestClient {
         let signature = sign(&signing_key, &nonce);
         sink.send(Message::Binary(
             encode(&Frame::Auth {
+                version,
                 public_key,
                 signature,
             })
