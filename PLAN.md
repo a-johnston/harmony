@@ -22,19 +22,26 @@ The base everything else builds on — not a throwaway skeleton. Proves the core
 
 *Accept:* two registered devices exchange messages in a channel with consistent ordering, history, and unread.
 
-### M2 — Voice + video (WebRTC)
+### M2 — Video / screen share (p2p WebRTC)
 
-Tackle the core, risky tech early while the foundation is fresh, to validate latency/quality and the WebRTC approach before committing to the rest.
+Tackle the core, risky tech first while the foundation is fresh, to validate latency/quality and the p2p WebRTC approach before committing to the rest. Video is the higher-bandwidth half, so it lands first.
 
-- Voice: server-bridged audio relay; WebRTC signaling over the protocol; voice join/leave/speak.
-- Video/screen: WebRTC p2p (relay fallback); platform-capability gating (no iOS Safari screen capture); latency/quality options.
-- Permission gating (speak) stubbed here, wired up properly in M4.
+- WebRTC p2p for webcam/screen sharing (relay fallback for hard-NAT peers); platform-capability gating (no iOS Safari screen capture); latency/quality options.
+- Signaling over the protocol; view/speak gating stubbed here, wired up properly in M5.
 
-*Accept:* users talk in a voice channel via the server bridge at acceptable latency; high-bitrate screen/webcam share on supported platforms.
+*Accept:* high-bitrate screen/webcam share in a channel on supported platforms, at acceptable latency.
 
-This is the biggest and riskiest milestone. If it's too large, split into voice (server-bridged, simpler) then video (p2p).
+### M3 — Voice (p2p WebRTC)
 
-### M3 — Identity, pairing, multi-device
+Follow-up to video, on the same p2p WebRTC path. Voice channels stay small in practice, so a peer mesh's scaling limits and the host-uplink concern don't bind, and p2p avoids running an audio relay.
+
+- p2p WebRTC voice; join/leave/speak; NAT traversal via STUN (TURN fallback for hard-NAT peers).
+- Speak gating stubbed here, wired up in M5.
+- Server-bridged voice stays the fallback to revisit if voice channels outgrow what a mesh handles.
+
+*Accept:* users talk in a voice channel peer-to-peer at acceptable latency.
+
+### M4 — Identity, pairing, multi-device
 
 Complete the security model.
 
@@ -45,7 +52,7 @@ Complete the security model.
 
 *Accept:* add a second device via pairing; both see the same channels/messages/unread; un-pair and root migration work.
 
-### M4 — Access control, channels, admin
+### M5 — Access control, channels, admin
 
 Roles, channel types, permissions, invites, waiting room, admin, audit. Big, but agreed.
 
@@ -53,15 +60,15 @@ Roles, channel types, permissions, invites, waiting room, admin, audit. Big, but
 - `channels` with type discriminator (text/voice/dm); server-wide + per-channel permission gating; channel CRUD; invites.
 - Waiting room + per-user approval; single admin + moderator roles; admin page (password+OTP) + break-glass CLI (list/approve/promote).
 - `events` audit log (chat mutations + non-chat) + moderation view; kick/ban/mute, message deletion, rate limits, reporting.
-- Wire voice/video speak gating (from M2) into the permission model.
+- Wire voice/video speak gating (from M2/M3) into the permission model.
 
 *Accept:* admin creates roles/channels, assigns mods, approves the waitlist; moderation actions are permission-gated and logged.
 
-### M5 — E2EE DMs
+### M6 — E2EE DMs
 
 Private DMs the operator can't read.
 
-- Keyserver (`dm_keys`), fetch/serve public keys; paired-device shared secret (from M3).
+- Keyserver (`dm_keys`), fetch/serve public keys; paired-device shared secret (from M4).
 - Encrypt DM text + attachments to the recipient; blob storage; DM = direct channel (reuses sync/last-read).
 
 *Accept:* DMs are ciphertext at rest, every recipient device decrypts, operator can't read content.
@@ -70,5 +77,6 @@ Private DMs the operator can't read.
 
 - The concrete schema + bincode envelope land in M1 (minimal) and grow per milestone; portable SQL / no engine-specific types throughout.
 - Each milestone carries its own tests: protocol round-trips, sync/`last_read` invariants, permission gating, E2EE round-trip.
-- M2 moving ahead of identity/multi-device means early voice/video is single-device and ungated; that's an accepted trade to validate the risky WebRTC path early.
-- E2EE DMs (M5) depend on the pairing/shared secret (M3), so M3 stays ahead of M5.
+- M2/M3 moving ahead of identity/multi-device means early voice/video is single-device and ungated; that's an accepted trade to validate the risky WebRTC path early.
+- p2p voice brings back NAT traversal (STUN, TURN fallback) that a bridged relay would have sidestepped; acceptable since voice channels stay small.
+- E2EE DMs (M6) depend on the pairing/shared secret (M4), so M4 stays ahead of M6.

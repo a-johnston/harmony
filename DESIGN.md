@@ -59,14 +59,14 @@ Considered and deferred, not prioritized: per-message signing with the device ke
   - content is server-readable (see Trust model)
 - Voice channels
   - focus on high-quality audio
-  - primarily bridged via the server. The host is expected to have reliable uplink (voice runs ~50-100 kbps per participant), and a single relay path sidesteps both NAT traversal (no STUN/TURN to deploy) and the scaling limits of a peer mesh.
-  - p2p remains an option where lower latency matters; the host's uplink, not the average peer's, is the resource to plan around.
+  - p2p via WebRTC for v1. Voice channels stay small in practice, so a peer mesh's scaling limits and the host-uplink concern don't bind, and p2p avoids running an audio relay. This does bring back NAT traversal (STUN, with TURN as a fallback for hard-NAT peers) that a bridged relay would have sidestepped.
+  - server-bridged voice remains the best option for larger channels — one relay path scales better than a mesh and concentrates load on the host's reliable uplink — and is the fallback to revisit if voice channels outgrow what a mesh handles.
   - possible later optimization: peer-assisted relaying, where peers poll each other's topology and route through the best-connected peer (two machines on one LAN could stream once over wire rather than twice over wifi). An open idea, not v1.
   - local noise suppression
     - ideally modular for easy experimentation between different models (https://github.com/rikorose/deepfilternet seems good)
 - webcam video/screen sharing
   - focus on high-bitrate video with options to balance latency and quality as needed
-  - p2p from the start where the platform allows: video is more latency-sensitive than voice, and relaying every viewer off the host is the scaling concern the voice path avoids
+  - p2p from the start where the platform allows: video is more latency-sensitive than voice, and relaying every viewer's stream off the host doesn't scale
   - offered only on platforms that support the needed capabilities (screen capture, eg, is unavailable in iOS Safari) and not offered otherwise
 - File sharing
   - uploading and max filesize are gated by role
