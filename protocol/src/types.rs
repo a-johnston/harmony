@@ -1,0 +1,69 @@
+//! Core wire types shared by server and client.
+//!
+//! These are the identities and sequence numbers that the sync model is built
+//! on (see DESIGN.md -> Data model / Protocol). IDs and sequence numbers are
+//! assigned by the server; clients never mint them.
+
+/// Per-server user identity.
+pub type UserId = u64;
+
+/// A channel (text / voice / dm). A DM is a `dm`-kind channel.
+pub type ChannelId = u64;
+
+/// Stable message identity, invariant across edits.
+pub type MessageId = u64;
+
+/// Per-channel, set at creation, never changes: the message's chronological
+/// slot. History is ordered by this.
+pub type PositionSeq = u64;
+
+/// Per-channel, bumped on every create/edit/delete: the gap-fill change marker.
+pub type RevisionSeq = u64;
+
+/// Correlates an RPC with its response.
+pub type RequestId = u64;
+
+/// An Ed25519 device public key (device identity), 32 raw bytes.
+pub type DevicePublicKey = [u8; 32];
+
+/// A message in its current (folded) state. `content` is plaintext for channel
+/// messages and ciphertext for DM messages (E2EE, M6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub channel_id: ChannelId,
+    pub author: DevicePublicKey,
+    pub position_seq: PositionSeq,
+    pub revision_seq: RevisionSeq,
+    pub content: String,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+}
+
+/// A change since a revision cursor, returned by gap-fill. The client applies
+/// each to its local view keyed by message id; applying is idempotent and
+/// order-independent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Change {
+    /// A message that was created or edited; carries current state.
+    Upserted(Box<Message>),
+    /// A message that was deleted (tombstone).
+    Deleted {
+        message_id: MessageId,
+        position_seq: PositionSeq,
+        revision_seq: RevisionSeq,
+    },
+}
+
+/// An event-stream push (server -> client). Membership / presence / typing are
+/// added in later milestones.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Event {
+    NewMessage(Box<Message>),
+    Edited(Box<Message>),
+    Deleted {
+        message_id: MessageId,
+        position_seq: PositionSeq,
+        revision_seq: RevisionSeq,
+    },
+}
