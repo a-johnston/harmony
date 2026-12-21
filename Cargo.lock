@@ -777,6 +777,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "rtc",
  "tokio",
  "webrtc",
 ]
