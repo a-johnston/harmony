@@ -1,0 +1,20 @@
+[package]
+name = "harmony-server"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[dependencies]
+harmony-protocol = { path = "../protocol" }
+harmony-crypto = { path = "../crypto" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }
+tokio-tungstenite = "0.30"
+futures-util = { version = "0.3", features = ["sink"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
+anyhow = "1"
+getrandom = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
