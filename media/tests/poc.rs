@@ -10,36 +10,29 @@
 //!   proving the media path. Frames are synthetic on purpose: this validates
 //!   the transport we control, not codec correctness (capture/encode/render is
 //!   client-side work that comes with the UI).
+//!
+//! Peer setup, the event handler, VP8 wiring, and the runtime harness live in
+//! [`harmony_testing::webrtc`] so the end-to-end signaling test reuses them.
+//! Only the in-process SDP exchange (`connect`) and the data-channel open wait
+//! (`wait_open`) stay here, because they are specific to this PoC's topology.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use rtc::media::Sample;
-use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::media_engine::MIME_TYPE_VP8;
-use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RtpCodecKind,
-};
-use rtc::rtp_transceiver::PayloadType;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::media_stream::Track;
-use webrtc::peer_connection::{
-    register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
-    PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceGatheringState,
-    RTCPeerConnectionState, Registry,
-};
-use webrtc::rtp_transceiver::RtpSender;
+use webrtc::peer_connection::{MediaEngine, PeerConnection};
 use webrtc::runtime::{channel, Runtime};
 
-/// How long either PoC may take before we call it hung.
-const POC_TIMEOUT: Duration = Duration::from_secs(30);
+use harmony_testing::webrtc::{
+    build_peer, drive, negotiated_payload_type, video_track, vp8_codec, vp8_media_engine,
+    PeerHandler,
+};
 
 /// How many synthetic samples the video sender pushes. More than one on
 /// purpose: webrtc opens a received track on the *first* RTP packet, and that
@@ -47,73 +40,10 @@ const POC_TIMEOUT: Duration = Duration::from_secs(30);
 /// so a single-sample test could pass negotiation yet never surface a packet.
 const VIDEO_SAMPLE_COUNT: u8 = 8;
 
-/// Peer-connection event handler: signals when ICE gathering finishes and the
-/// connection is up, and forwards a remotely-created data channel or media
-/// track to the test flow.
-struct PocHandler {
-    gathered: webrtc::runtime::Sender<()>,
-    /// Signalled once when the peer connection reaches `Connected`. The video
-    /// sender waits on this before writing samples so the first packets are not
-    /// dropped into a transport that is not up yet.
-    connected: Option<webrtc::runtime::Sender<()>>,
-    data_channel: Option<webrtc::runtime::Sender<Arc<dyn DataChannel>>>,
-    track: Option<webrtc::runtime::Sender<Arc<dyn TrackRemote>>>,
-}
-
-#[async_trait]
-impl PeerConnectionEventHandler for PocHandler {
-    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-        if state == RTCIceGatheringState::Complete {
-            // try_send: the handler runs on webrtc's driver; never block it.
-            let _ = self.gathered.try_send(());
-        }
-    }
-
-    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if state == RTCPeerConnectionState::Connected {
-            if let Some(tx) = &self.connected {
-                let _ = tx.try_send(());
-            }
-        }
-    }
-
-    async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
-        if let Some(tx) = &self.data_channel {
-            let _ = tx.try_send(dc);
-        }
-    }
-
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if let Some(tx) = &self.track {
-            let _ = tx.try_send(track);
-        }
-    }
-}
-
-/// Build a peer connection over the given media engine. Both PoCs bind host
-/// candidates on loopback (the peers are in one process).
-async fn build_peer(
-    runtime: Arc<dyn Runtime>,
-    mut media: MediaEngine,
-    handler: PocHandler,
-) -> Result<impl PeerConnection> {
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-
-    let pc = PeerConnectionBuilder::new()
-        .with_configuration(RTCConfigurationBuilder::new().build())
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .with_handler(Arc::new(handler))
-        .with_runtime(runtime)
-        .with_udp_addrs(vec!["127.0.0.1:0".to_owned()])
-        .build()
-        .await
-        .context("build peer connection")?;
-    Ok(pc)
-}
-
 /// Offer/answer exchange + ICE gathering, shared by both PoCs. The offerer
 /// creates the offer; the answerer replies; the offerer accepts the answer.
+/// Unlike the end-to-end test, the SDP never leaves this process — it is passed
+/// peer-to-peer directly, standing in for the server's signaling relay.
 async fn connect(
     offerer: &impl PeerConnection,
     answerer: &impl PeerConnection,
@@ -161,39 +91,6 @@ async fn wait_open(dc: &Arc<dyn DataChannel>) -> Result<()> {
     }
 }
 
-/// Resolve the payload type negotiated for the sender's codec. `write_sample`
-/// stamps this on every packet, and it must match a negotiated sender codec.
-async fn negotiated_payload_type(sender: &Arc<dyn RtpSender>) -> Result<PayloadType> {
-    sender
-        .get_parameters()
-        .await?
-        .rtp_parameters
-        .codecs
-        .first()
-        .map(|codec| codec.payload_type)
-        .ok_or_else(|| anyhow::anyhow!("sender has no negotiated codec"))
-}
-
-/// A media engine with VP8 registered (payload type 96, 90 kHz clock).
-fn vp8_codec() -> RTCRtpCodecParameters {
-    RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: MIME_TYPE_VP8.to_owned(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: String::new(),
-            rtcp_feedback: vec![],
-        },
-        payload_type: 96,
-    }
-}
-
-fn vp8_media_engine(codec: &RTCRtpCodecParameters) -> Result<MediaEngine> {
-    let mut media = MediaEngine::default();
-    media.register_codec(codec.clone(), RtpCodecKind::Video)?;
-    Ok(media)
-}
-
 // ── data channel PoC ──────────────────────────────────────────────────────────
 
 async fn run_data_channel_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
@@ -204,7 +101,7 @@ async fn run_data_channel_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
     let offerer = build_peer(
         runtime.clone(),
         media,
-        PocHandler {
+        PeerHandler {
             gathered: offer_gathered_tx,
             connected: None,
             data_channel: None,
@@ -222,7 +119,7 @@ async fn run_data_channel_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
     let answerer = build_peer(
         runtime.clone(),
         answerer_media,
-        PocHandler {
+        PeerHandler {
             gathered: answer_gathered_tx,
             connected: None,
             data_channel: Some(received_dc_tx),
@@ -275,7 +172,7 @@ async fn run_data_channel_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
         }));
     }
 
-    // The outer webrtc timeout (in the test harness) bounds this wait.
+    // The outer webrtc timeout (in `drive`) bounds this wait.
     let got = got_rx.recv().await.context("message channel closed")?;
     assert_eq!(
         got, "hello over p2p webrtc",
@@ -298,7 +195,7 @@ async fn run_video_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
     let offerer = build_peer(
         runtime.clone(),
         vp8_media_engine(&codec)?,
-        PocHandler {
+        PeerHandler {
             gathered: offer_gathered_tx,
             connected: Some(offer_connected_tx),
             data_channel: None,
@@ -308,23 +205,7 @@ async fn run_video_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
     .await?;
 
     let ssrc: u32 = 0x0bad_c0de;
-    let video_track: Arc<TrackLocalStaticSample> = Arc::new(TrackLocalStaticSample::new(
-        Instant::now(),
-        MediaStreamTrack::new(
-            "poc-stream".to_owned(),
-            "poc-track".to_owned(),
-            "poc-label".to_owned(),
-            RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    ..Default::default()
-                },
-                codec: codec.rtp_codec.clone(),
-                ..Default::default()
-            }],
-        ),
-    )?);
+    let video_track = video_track(ssrc, &codec)?;
     let sender = offerer
         .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal>)
         .await?;
@@ -335,7 +216,7 @@ async fn run_video_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
     let answerer = build_peer(
         runtime.clone(),
         vp8_media_engine(&codec)?,
-        PocHandler {
+        PeerHandler {
             gathered: answer_gathered_tx,
             connected: None,
             data_channel: None,
@@ -409,35 +290,14 @@ async fn run_video_poc(runtime: Arc<dyn Runtime>) -> Result<()> {
     Ok(())
 }
 
-/// Drive a PoC on webrtc's runtime. A hung connection fails via the timeout
-/// rather than blocking the test forever.
-fn drive_poc(future: impl std::future::Future<Output = Result<()>> + Send + 'static) {
-    let runtime =
-        webrtc::runtime::default_runtime().expect("webrtc runtime (runtime-tokio feature)");
-
-    let mut outcome = None;
-    {
-        let slot = &mut outcome;
-        let rt = runtime.clone();
-        runtime.block_on(Box::pin(async move {
-            *slot = Some(webrtc::runtime::timeout(&*rt, POC_TIMEOUT, future).await);
-        }));
-    }
-
-    match outcome.expect("PoC future did not run") {
-        Ok(res) => res.expect("PoC failed"),
-        Err(_) => panic!("PoC timed out after {:?}", POC_TIMEOUT),
-    }
-}
-
 #[test]
 fn p2p_data_channel_exchanges_message() {
-    drive_poc(run_data_channel_poc(
+    drive(run_data_channel_poc(
         webrtc::runtime::default_runtime().unwrap(),
     ));
 }
 
 #[test]
 fn p2p_video_track_delivers_media() {
-    drive_poc(run_video_poc(webrtc::runtime::default_runtime().unwrap()));
+    drive(run_video_poc(webrtc::runtime::default_runtime().unwrap()));
 }
