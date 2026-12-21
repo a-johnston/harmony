@@ -16,17 +16,21 @@ Throughout this doc, a "server" means a single deployment: one community, one ad
 ### Non-goals
 
 - **Federation and cross-server communication.** One server is one community, and there is no messaging or shared identity across servers. Existing federated protocols (Matrix, atproto, ...) don't fit the account model here, and a home server hosting a friend community doesn't need them.
-- **End-to-end encryption.** Content is server-readable by default so the operator can moderate it. See Trust model.
+- **End-to-end encryption for channels.** Channels stay server-readable so the operator can moderate them. DMs are the deliberate exception and are always E2EE — see Trust model.
 - **Cross-server identity.** A user on two servers is two unrelated identities, with nothing tying them together.
 - **Native mobile apps.** Mobile is served by the web client.
 
 ### Trust model
 
-The server operator can read all content: every channel, every DM, every file. This is a deliberate default, putting moderation above user privacy. A home server should not be the host for encrypted chats sharing terrible things or coordinating harassment, and people who want encrypted conversations have other tools for that.
+The operator's reach is deliberately split. **Channels and their media are server-readable** — the operator can read every channel message and see every channel attachment. This puts moderation above user privacy for community spaces: a home server should not be the host for channels sharing terrible things or coordinating harassment, and mods need to be able to read what they moderate.
 
-E2EE is deliberately not offered as a setup-time option either. Supporting both plaintext and E2EE flows means supporting two products: key distribution, rekeying on member join/leave, search and moderation that work in only one mode, and a dual support burden. One mode, chosen for the mission, is the honest scope.
+**DMs are the exception, and they are always end-to-end encrypted** — a rule, not an opt-in. DM text and DM attachments are encrypted to the recipient before they reach storage, so the operator can route and store DMs but cannot read them. That is what lets friends stop worrying about snooping: it is a *can't*, not a *hard to*. The trade is that DM content cannot be moderated — mods cannot read a reported DM, so users block or report the *person*, not the message.
 
-The consequence is that a malicious operator can read everything and impersonate the server to clients. The design assumes the operator is a trusted friend/community host; if that assumption doesn't hold, E2EE would be required, which is out of scope here.
+Why not E2EE channels too? Channel membership changes over time, and encrypting channel content would mean new members cannot access old messages and attachments, since they were not part of the key agreement when those were written. Preserving history across joins and leaves while keeping content encrypted is a large complexity cost that does not fully close the moderation hole. Channels stay readable; DMs stay private.
+
+How DM E2EE works, at a sketch level: the server doubles as a **trusted keyserver**, storing and serving each user's public key. Paired devices establish a shared secret at pairing time, and each holds the key material needed to decrypt, so every one of a user's devices can read their DMs — not just the device a message was addressed to — and losing one device does not lose DM history. A sender fetches the recipient's public key from the keyserver and encrypts to it.
+
+Two honest caveats. First, **keyserver trust is the soft spot**: the operator controls key *distribution*, so a malicious one could substitute keys and man-in-the-middle a conversation. E2EE defeats casual snooping of stored DMs, not an active key-substitution attack; defeating that would mean verifying key fingerprints out-of-band or through the device pairing. Second, a malicious operator can still read all channel content and impersonate the server to clients. The design assumes the operator is a trusted friend/community host; E2EE DMs reduce but do not eliminate the trust required.
 
 Considered and deferred, not prioritized: per-message signing with the device key (non-repudiation, plus replay protection via sequence numbers) and on-disk encryption. If on-disk encryption is ever added, its key must not be derived from the admin password, so the admin CLI break-glass path stays simple.
 
@@ -66,8 +70,9 @@ Considered and deferred, not prioritized: per-message signing with the device ke
   - offered only on platforms that support the needed capabilities (screen capture, eg, is unavailable in iOS Safari) and not offered otherwise
 - File sharing
   - uploading and max filesize are gated by role
+  - attachments are stored as opaque binary blobs regardless of encryption; DM attachments are encrypted before storage, channel attachments are server-readable (see Trust model)
   - no automated retention. The admin page lists stored files (sortable by size or age) plus total disk usage, with options to clean up old/large files or old message history. Deployments are expected to run on externally-limited disk; the app does not quota, it reports usage and fails uploads gracefully when the disk is full.
-- DMs are local to the server and server-readable. A DM is a seq'd conversation like a channel (a direct channel), reusing the same ordering, sync, and last-read machinery. It is separate from channels only as a UI/organization distinction, not as a second mechanism.
+- DMs are local to the server and end-to-end encrypted (see Trust model). A DM is a seq'd conversation like a channel (a direct channel), reusing the same ordering, sync, and last-read machinery. It is separate from channels only as a UI/organization distinction, not as a second mechanism.
 
 #### Administration
 
@@ -150,6 +155,37 @@ If all devices are lost, the options are:
 
 This all is assuming the user chooses to unpair the device - an old phone sitting in a drawer doesn't technically need to be unpaired or migrated off of, even if it might be desirable in some cases.
 
+### Data model
+
+Storage is SQLite behind the data-op interface (see Deployment), kept portable with no engine-specific types. Two tables carry the message load and serve different jobs; the rest support identity, access, and the audit trail.
+
+**Chat state and the audit log**
+
+- `messages` — current state of each message, one row per message. Key fields: `channel_id`, `author` (device key / user), `position_seq` (per-channel, set at creation, never changes — the message's chronological slot), `revision_seq` (per-channel, bumped on every create/edit/delete — the gap-fill change marker), `content` (plaintext for channels, ciphertext for DMs), `edited_at`, and `deleted_at` (deletes are tombstones so gap-fill can replay them). History filters `deleted_at IS NULL` and orders by `position_seq`; gap-fill reads `revision_seq > cursor`. Edits update the row in place — no version rows — so a perpetually-edited message is just one row whose `revision_seq` climbs.
+- `events` — the server's append-only audit/moderation log: one global monotonic sequence, retained in full. Every notable action appends a row — chat mutations (lightweight references to the `messages` row: who sent/edited/deleted what) plus non-chat events (moderation actions, membership and role changes, channel CRUD, invites, admin actions). This is the single complete stream the moderation log reads, and it is deliberately not pruned.
+
+The split is the point: `messages` is optimized for the chat read path (fast, per-channel, folded content), while `events` is the durable "everything that happened" trail. They overlap only in that a chat action appears in both, for different reasons.
+
+**Identity**
+
+- `devices` — each device's public key and the user/server it is associated with.
+- `users` — the per-server identity: the root device and the set of currently authorized devices.
+- `pairing_chain` — the raw, append-only record of signed pairing / un-pair / root-transfer entries, stored as immutable signed blobs with a version field (old entries are never re-encoded). A derived projection (current root + authorized device set) is cached so validation and the admin "pick a prior device" query do not re-fold the chain on every connect. The chain is the source of truth; the projection is a cache.
+- `dm_keys` (keyserver) — each user's public DM key, served to other users so they can encrypt DMs to them. The matching private key material lives on the user's devices (shared via pairing), never on the server.
+
+**Access and structure**
+
+- `channels` — one table with a type discriminator (text / voice / dm) plus per-type config and visibility. A DM is a `dm`-type channel.
+- `roles` — server roles with a linear position and a permission set; `user_roles` maps users to roles. Permissions accumulate across a user's roles and the admin permission overrides all checks (see Administration).
+- `last_read` — per user per channel, the last `position_seq` the user has read. Server-owned so every device agrees (see Sync).
+- `attachments` — attachment metadata (owner, size, filename) plus a reference into blob storage. Blobs are opaque binary regardless of encryption: DM attachments are encrypted before storage, channel attachments are not.
+- `invites` — invite codes, creator, and validity/invalidation state.
+- `pending_users` — waiting-room users awaiting per-user approval (see Administration).
+
+**Envelope payload**
+
+The binary envelope (see Protocol) serializes these rows: each event-stream frame and RPC payload carries the relevant identifiers and fields — `channel_id`, message `id`, `position_seq` / `revision_seq`, author, and content or ciphertext — with RPCs correlated by a request id. The exact field set is an implementation detail of the bincode encoding; the shape above is what it serializes.
+
 ### Protocol
 
 The wire protocol is a single long-lived WebSocket connection per device carrying a compact binary envelope (leaning bincode; simple and versioned). Each frame is a type tag, a length, and a payload; the payload field set is defined together with the data model. One connection multiplexes two directions:
@@ -163,11 +199,13 @@ On connect the device proves possession of its keypair (challenge-response) and 
 
 #### Messages and ordering
 
-A channel is an append-only **event log** ordered by a **server-assigned monotonic sequence id**. Every mutation is an event — `NewMessage`, `Edit`, or `Delete` — and clients fold events into current message state, so the log is the single source of truth and replaying events since a cursor reconstructs it exactly. History pages return folded message content; gap-fill since a cursor replays raw events. The server is authoritative for ordering and clients never assign ids, so ordering, history, and catch-up stay consistent across devices with no conflict resolution. When a client sends a message, the server assigns its seq and acks the RPC with that seq, so the sender can display and cursor-advance on their own message without polling for it.
+Message state is tracked per channel and ordered by a **server-assigned monotonic `position_seq`**; every create/edit/delete also bumps a per-channel **`revision_seq`** that marks the change (concrete layout in Data model). The server is authoritative for ordering and clients never assign ids, so ordering, history, and catch-up stay consistent across devices with no conflict resolution. When a client sends a message, the server assigns its seq and acks the RPC with that seq, so the sender can display and cursor-advance on their own message without polling for it.
+
+Sync has two read paths. History pages return folded message content — current state ordered by `position_seq`. Gap-fill returns the messages whose `revision_seq` is past the client's cursor — new, edited, and deleted (tombstoned) alike — which the client applies to its local view by message id. Because the server hands back changed state rather than individual mutations, applying a change by id is idempotent and order-independent, and there is nothing to reconcile.
 
 #### Sync
 
-The server stores a **last-read seq per user per channel** so new-message indicators are correct and consistent across a user's devices. Clients ACK reads to the server as the user views them (eg when a channel is opened and scrolled to the bottom; the exact trigger is an open detail) rather than batching or deferring them, so unread state converges promptly — avoiding the common failure where read receipts never reach the backend and channels stay marked new until manually cleared. Because last-read is server-owned, every device reads the same value. On (re)connect the server sends a **summary**: the latest seq per visible channel plus the user's last-read seq per channel. The client does not immediately hydrate recent history for every channel; it loads the most recent page or two lazily, when the channel is selected or once higher-priority loads are done. Gaps are fetched explicitly: a client asks for events in `(cursor, latest]` for a channel and pages history (folded message content) with a `seq < N, limit K` request.
+The server stores a **last-read seq per user per channel** so new-message indicators are correct and consistent across a user's devices. Clients ACK reads to the server as the user views them (eg when a channel is opened and scrolled to the bottom; the exact trigger is an open detail) rather than batching or deferring them, so unread state converges promptly — avoiding the common failure where read receipts never reach the backend and channels stay marked new until manually cleared. Because last-read is server-owned, every device reads the same value. On (re)connect the server sends a **summary**: the latest seq per visible channel plus the user's last-read seq per channel. The client does not immediately hydrate recent history for every channel; it loads the most recent page or two lazily, when the channel is selected or once higher-priority loads are done. Gaps are fetched explicitly: a client fetches the messages changed since its cursor (by `revision_seq`) for a channel, and pages history (folded message content) with a `position_seq < N, limit K` request.
 
 #### Voice and video
 
@@ -181,6 +219,7 @@ WebRTC signaling (SDP/ICE) rides the same connection. Voice is bridged via the s
 
 ### TODO
 
-- Specific data model, including the protocol envelope's payload field set (the two are coupled; define together).
+- Concrete schema and bincode envelope encoding (the data-model structure and envelope shape above are settled; exact columns/types are an implementation task).
+- E2EE DM mechanics: how the paired-device shared secret is established and distributed, and whether the DM key is per-user or per-conversation.
 - Backup/restore and server upgrade story.
 - UI stack choice (tauri vs dioxus).
