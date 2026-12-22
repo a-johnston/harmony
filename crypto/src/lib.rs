@@ -12,8 +12,10 @@
 //! level. The server only ever sees public keys and signatures; private key
 //! material stays on the device (see DESIGN.md -> Device secret).
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use ml_dsa::{
-    EncodedVerifyingKey, Generate, Keypair, MlDsa44, Signature, Signer, Verifier, VerifyingKey,
+    EncodedVerifyingKey, Generate, Keypair, MlDsa44, Seed, Signature, Signer, Verifier,
+    VerifyingKey,
 };
 
 /// Device signing key (ML-DSA-44).
@@ -56,6 +58,52 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     verifying_key.verify(message, &sig).is_ok()
 }
 
+/// Argon2id parameters for transfer-key derivation.
+///
+/// Memory-hard on purpose: the device secret is user-entered and may be low
+/// entropy, so the KDF must make brute-forcing it expensive. These match the
+/// OWASP Argon2id baseline. They are part of the derivation, so changing them
+/// changes every derived transfer key (and therefore its genesis commitment).
+/// Safe to tune only while nothing is deployed.
+const TRANSFER_KDF_M_COST: u32 = 19 * 1024; // memory, KiB (19 MiB)
+const TRANSFER_KDF_T_COST: u32 = 2; // iterations
+const TRANSFER_KDF_P_COST: u32 = 1; // parallelism
+/// An ML-DSA seed is 32 bytes across all parameter sets (FIPS 204); the KDF
+/// output feeds it directly.
+const TRANSFER_SEED_LEN: usize = 32;
+
+/// Deterministically derive a signing key from a 32-byte ML-DSA seed.
+///
+/// The low-level primitive behind [`transfer_key_from_secret`]. Prefer that for
+/// device transfer keys so the seed comes from a memory-hard KDF over the
+/// user's secret rather than an arbitrary value.
+pub fn signing_key_from_seed(seed: &[u8; TRANSFER_SEED_LEN]) -> DeviceSigningKey {
+    DeviceSigningKey::from_seed(&Seed::from(*seed))
+}
+
+/// Derive a device's transfer signing key from its secret and device key.
+///
+/// `transfer_seed = Argon2id(secret, salt = device_key)`, then an ML-DSA-44
+/// keypair is generated deterministically from that seed. The device commits the
+/// resulting public key in its genesis (`transfer_commitment`); the secret is
+/// never stored or transmitted. Binding the salt to the device key means one
+/// secret reused across devices still yields a distinct transfer key per device.
+pub fn transfer_key_from_secret(secret: &[u8], device_key: &[u8]) -> DeviceSigningKey {
+    let params = Params::new(
+        TRANSFER_KDF_M_COST,
+        TRANSFER_KDF_T_COST,
+        TRANSFER_KDF_P_COST,
+        Some(TRANSFER_SEED_LEN),
+    )
+    .expect("transfer-key KDF parameters are in range");
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut seed = [0u8; TRANSFER_SEED_LEN];
+    argon2
+        .hash_password_into(secret, device_key, &mut seed)
+        .expect("Argon2id into a fixed 32-byte buffer cannot fail");
+    signing_key_from_seed(&seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +140,52 @@ mod tests {
         let signing_key = generate_signing_key();
         let signature = sign(&signing_key, b"message");
         assert!(!verify(&[0u8; 10], b"message", &signature));
+    }
+
+    #[test]
+    fn transfer_key_derivation_is_deterministic() {
+        let secret = b"a per-device secret";
+        let device_key = vec![7u8; PUBLIC_KEY_LEN];
+        let k1 = transfer_key_from_secret(secret, &device_key);
+        let k2 = transfer_key_from_secret(secret, &device_key);
+        assert_eq!(
+            public_key_bytes(&k1),
+            public_key_bytes(&k2),
+            "same secret + device key => same transfer key"
+        );
+    }
+
+    #[test]
+    fn transfer_key_is_bound_to_the_device_key() {
+        let secret = b"a per-device secret";
+        let d1 = vec![7u8; PUBLIC_KEY_LEN];
+        let d2 = vec![8u8; PUBLIC_KEY_LEN];
+        assert_ne!(
+            public_key_bytes(&transfer_key_from_secret(secret, &d1)),
+            public_key_bytes(&transfer_key_from_secret(secret, &d2)),
+            "same secret, different device key => different transfer key"
+        );
+    }
+
+    #[test]
+    fn transfer_key_signs_and_verifies() {
+        let secret = b"a per-device secret";
+        let device_key = vec![7u8; PUBLIC_KEY_LEN];
+        let transfer = transfer_key_from_secret(secret, &device_key);
+        let public = public_key_bytes(&transfer);
+        let msg = b"pairing signing bytes";
+        let sig = sign(&transfer, msg);
+        assert!(verify(&public, msg, &sig));
+        assert!(!verify(&public, b"tampered", &sig));
+    }
+
+    #[test]
+    fn signing_key_from_seed_is_deterministic() {
+        let seed = [42u8; TRANSFER_SEED_LEN];
+        let sk = signing_key_from_seed(&seed);
+        assert_eq!(sk.to_seed(), Seed::from(seed));
+        let msg = b"hello";
+        let sig = sign(&sk, msg);
+        assert!(verify(&public_key_bytes(&sk), msg, &sig));
     }
 }
