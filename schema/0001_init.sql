@@ -151,3 +151,21 @@ CREATE TABLE IF NOT EXISTS events (
     detail     TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+
+-- bans (M5): users banned from the server. A ban blocks reconnection at the
+-- handshake until it is lifted (DESIGN.md -> Administration).
+CREATE TABLE IF NOT EXISTS bans (
+    user_id   INTEGER PRIMARY KEY REFERENCES users(id),
+    banned_by INTEGER NOT NULL REFERENCES users(id),
+    banned_at INTEGER NOT NULL,
+    reason    TEXT NOT NULL DEFAULT ''
+);
+
+-- mutes (M5): server-wide mutes. A muted user's `Send` RPCs are refused
+-- until the mute expires (NULL expires_at = indefinite).
+CREATE TABLE IF NOT EXISTS mutes (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id),
+    muted_by   INTEGER NOT NULL REFERENCES users(id),
+    muted_at   INTEGER NOT NULL,
+    expires_at INTEGER
+);

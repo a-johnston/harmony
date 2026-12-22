@@ -87,6 +87,16 @@ impl Signals {
         tx.try_send(frame).is_ok()
     }
 
+    /// Drop `user_id`'s connection slot whatever its id — used to kick a user:
+    /// the connection loop treats a dropped slot as "exit" (the `signal_rx`
+    /// branch in `connection::handle_socket`), so the socket closes and voice
+    /// membership cleans up via its registration's `Drop`. A no-op if the user
+    /// is not connected.
+    pub fn disconnect(&self, user_id: UserId) {
+        let mut inner = self.lock();
+        inner.remove(&user_id);
+    }
+
     /// Lock the registry, recovering from a poisoned lock: a panic elsewhere
     /// must not take signaling down for everyone.
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, Slot>> {
@@ -227,6 +237,17 @@ mod tests {
     fn send_to_an_unregistered_user_fails() {
         let signals = Signals::default();
         assert!(!signals.send(7, ack(1)));
+    }
+
+    #[test]
+    fn disconnect_drops_the_current_slot() {
+        let signals = Signals::default();
+        let (_id, _rx) = signals.register(7);
+        signals.disconnect(7);
+        assert!(
+            !signals.send(7, ack(1)),
+            "the slot is gone, so delivery fails"
+        );
     }
 
     #[test]

@@ -14,8 +14,8 @@ use sqlx::Row;
 
 use harmony_permissions::{perms, Permissions};
 use harmony_protocol::{
-    AuditEvent, Change, ChannelId, ChannelInfo, ChannelSummary, InviteInfo, Message, PendingUser,
-    PositionSeq, RevisionSeq, RoleId, RoleInfo, UserId,
+    AuditEvent, BanInfo, Change, ChannelId, ChannelInfo, ChannelSummary, InviteInfo, Message,
+    MessageId, PendingUser, PositionSeq, RevisionSeq, RoleId, RoleInfo, UserId,
 };
 
 /// The canonical schema, re-applied on every connect (all `IF NOT EXISTS`).
@@ -372,6 +372,163 @@ impl Db {
         Ok(())
     }
 
+    /// A message by id, if it exists and is not deleted.
+    pub async fn get_message(&self, message_id: MessageId) -> Result<Option<Message>> {
+        let row = sqlx::query(
+            "SELECT id, channel_id, author, position_seq, revision_seq, content, created_at, edited_at \
+             FROM messages WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(message_id as i64)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(row_to_message))
+    }
+
+    /// Tombstone a message (M5 deletion): stamp `deleted_at`, assign the
+    /// channel's next revision to the row so gap-fill replays the deletion,
+    /// and bump the channel counter — all in one transaction. Returns the
+    /// message as it was, with the revision the deletion was assigned.
+    pub async fn delete_message(&self, message_id: MessageId) -> Result<Message> {
+        let now = now_millis();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT id, channel_id, author, position_seq, revision_seq, content, created_at, edited_at \
+             FROM messages WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(message_id as i64)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("message not found")?;
+        let mut message = row_to_message(&row);
+        let next: i64 = sqlx::query("SELECT next_revision_seq FROM channels WHERE id = ?")
+            .bind(message.channel_id as i64)
+            .fetch_one(&mut *tx)
+            .await?
+            .get("next_revision_seq");
+        sqlx::query("UPDATE messages SET deleted_at = ?, revision_seq = ? WHERE id = ?")
+            .bind(now)
+            .bind(next)
+            .bind(message_id as i64)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE channels SET next_revision_seq = ? WHERE id = ?")
+            .bind(next + 1)
+            .bind(message.channel_id as i64)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        message.revision_seq = next as u64;
+        Ok(message)
+    }
+
+    /// Whether `user_id` is banned (M5).
+    pub async fn is_banned(&self, user_id: UserId) -> Result<bool> {
+        let n: i64 = sqlx::query("SELECT COUNT(*) AS n FROM bans WHERE user_id = ?")
+            .bind(user_id as i64)
+            .fetch_one(&self.pool)
+            .await?
+            .get("n");
+        Ok(n > 0)
+    }
+
+    /// Ban `user_id` (a re-ban updates the reason).
+    pub async fn ban_user(&self, user_id: UserId, banned_by: UserId, reason: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO bans (user_id, banned_by, banned_at, reason) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(user_id) DO UPDATE SET \
+               banned_by = excluded.banned_by, \
+               banned_at = excluded.banned_at, \
+               reason = excluded.reason",
+        )
+        .bind(user_id as i64)
+        .bind(banned_by as i64)
+        .bind(now_millis())
+        .bind(reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Lift a ban. Returns false if the user was not banned.
+    pub async fn unban_user(&self, user_id: UserId) -> Result<bool> {
+        let updated = sqlx::query("DELETE FROM bans WHERE user_id = ?")
+            .bind(user_id as i64)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(updated > 0)
+    }
+
+    /// The active bans, newest first.
+    pub async fn list_bans(&self) -> Result<Vec<BanInfo>> {
+        let rows = sqlx::query(
+            "SELECT user_id, banned_by, banned_at, reason FROM bans ORDER BY banned_at DESC, user_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| BanInfo {
+                user_id: row.get::<i64, _>("user_id") as u64,
+                banned_by: row.get::<i64, _>("banned_by") as u64,
+                banned_at: row.get("banned_at"),
+                reason: row.get("reason"),
+            })
+            .collect())
+    }
+
+    /// Whether `user_id` is muted right now: a missing row means no mute; a
+    /// row with no expiry mutes indefinitely; an expired mute does not count
+    /// (the stale row is harmless and is overwritten by the next mute).
+    pub async fn is_muted(&self, user_id: UserId) -> Result<bool> {
+        let row = sqlx::query("SELECT expires_at FROM mutes WHERE user_id = ?")
+            .bind(user_id as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            None => false,
+            Some(r) => r
+                .get::<Option<i64>, _>("expires_at")
+                .is_none_or(|e| e > now_millis()),
+        })
+    }
+
+    /// Mute `user_id` server-wide (a re-mute restarts the window).
+    /// `duration_ms` of `None` mutes indefinitely.
+    pub async fn mute_user(
+        &self,
+        user_id: UserId,
+        muted_by: UserId,
+        duration_ms: Option<i64>,
+    ) -> Result<()> {
+        let now = now_millis();
+        let expires_at = duration_ms.map(|d| now + d);
+        sqlx::query(
+            "INSERT INTO mutes (user_id, muted_by, muted_at, expires_at) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(user_id) DO UPDATE SET \
+               muted_by = excluded.muted_by, \
+               muted_at = excluded.muted_at, \
+               expires_at = excluded.expires_at",
+        )
+        .bind(user_id as i64)
+        .bind(muted_by as i64)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Lift a mute. Returns false if the user was not muted.
+    pub async fn unmute_user(&self, user_id: UserId) -> Result<bool> {
+        let updated = sqlx::query("DELETE FROM mutes WHERE user_id = ?")
+            .bind(user_id as i64)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(updated > 0)
+    }
+
     /// Append one row to the audit log (M5). Best-effort by contract: callers
     /// treat a failed write as non-fatal, because the action being recorded
     /// already happened.
@@ -668,5 +825,48 @@ fn row_to_invite(row: &SqliteRow) -> InviteInfo {
         expires_at: row.get("expires_at"),
         max_uses: row.get::<Option<i64>, _>("max_uses").map(|m| m as u32),
         uses: row.get::<i64, _>("uses") as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_db() -> (tempfile::TempDir, Db) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::connect(&format!("sqlite://{}", tmp.path().join("t.db").display()))
+            .await
+            .unwrap();
+        (tmp, db)
+    }
+
+    #[tokio::test]
+    async fn is_muted_on_a_fresh_db_is_false() {
+        let (_tmp, db) = test_db().await;
+        assert!(!db.is_muted(1).await.unwrap(), "fresh db: nobody is muted");
+    }
+
+    #[tokio::test]
+    async fn is_muted_after_a_mute_is_true() {
+        let (_tmp, db) = test_db().await;
+        // FKs are enforced, so the muter and the mutees must be real users
+        // (each rooted at a real device row).
+        for id in [1i64, 7] {
+            let key = vec![id as u8; 4];
+            sqlx::query("INSERT INTO devices (public_key, registered_at) VALUES (?, 0)")
+                .bind(&key)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO users (id, root_device_key, created_at) VALUES (?, ?, 0)")
+                .bind(id)
+                .bind(&key)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        db.mute_user(7, 1, Some(60_000)).await.unwrap();
+        assert!(db.is_muted(7).await.unwrap(), "muted user is muted");
+        assert!(!db.is_muted(8).await.unwrap(), "other user is not");
     }
 }

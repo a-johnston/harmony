@@ -27,6 +27,41 @@ fn bin(frame: &Frame) -> Message {
     Message::Binary(encode(frame).into())
 }
 
+/// Per-connection send rate limit (M5): at most [`RATE_LIMIT_MAX`] sends per
+/// [`RATE_LIMIT_WINDOW`]. Deliberately per-connection rather than per-user: a
+/// spammer who reconnects pays a fresh ML-DSA handshake every time, which is
+/// the natural cross-connection throttle.
+const RATE_LIMIT_MAX: u32 = 5;
+const RATE_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct RateLimiter {
+    window_start: std::time::Instant,
+    count: u32,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            count: 0,
+        }
+    }
+
+    /// Consume one send slot; false if the window is exhausted.
+    fn allow(&mut self) -> bool {
+        if self.window_start.elapsed() >= RATE_LIMIT_WINDOW {
+            self.window_start = std::time::Instant::now();
+            self.count = 0;
+        }
+        if self.count >= RATE_LIMIT_MAX {
+            false
+        } else {
+            self.count += 1;
+            true
+        }
+    }
+}
+
 /// Reject a request with an error correlated by its request id — the common reject
 /// path (DESIGN.md -> Protocol -> Requests, approvals, and true state). The client
 /// reverts its pending change and surfaces the reason. A failure to *send* the
@@ -72,6 +107,15 @@ fn correlatable_id(frame: &Frame) -> Option<RequestId> {
         | Frame::RejectUser { request_id, .. }
         | Frame::SetWaitingRoom { request_id, .. }
         | Frame::RedeemInvite { request_id, .. }
+        | Frame::DeleteMessage { request_id, .. }
+        | Frame::KickUser { request_id, .. }
+        | Frame::BanUser { request_id, .. }
+        | Frame::UnbanUser { request_id, .. }
+        | Frame::ListBans { request_id, .. }
+        | Frame::MuteUser { request_id, .. }
+        | Frame::UnmuteUser { request_id, .. }
+        | Frame::ReportUser { request_id, .. }
+        | Frame::ListAuditEvents { request_id, .. }
         | Frame::VoiceJoin { request_id, .. }
         | Frame::VoiceLeave { request_id, .. }
         | Frame::VoiceMembers { request_id, .. } => Some(*request_id),
@@ -199,6 +243,11 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     .await?;
 
     let (user_id, public_key, identity) = handshake(&mut stream, &mut sink, &nonce, &state).await?;
+    // A banned user is refused at the handshake (M5): before AuthOk goes out,
+    // so the socket never becomes usable.
+    if state.db.is_banned(user_id).await? {
+        return Err(fail_handshake(&mut sink, "you are banned from this server").await);
+    }
     // The user's effective permissions for this connection (union across their
     // roles). Loaded once; a role change takes effect on the next connect.
     let permissions = state.db.permissions_for(user_id).await?;
@@ -252,13 +301,15 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     .await?;
 
     // ---- message loop ----
+    let mut rate = RateLimiter::new();
     loop {
         tokio::select! {
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(bytes))) => {
                         let frame = decode(&bytes).context("decode client frame")?;
-                        dispatch(frame, user_id, permissions, &mut sink, &state).await?;
+                        dispatch(frame, user_id, permissions, &mut rate, &mut sink, &state)
+                            .await?;
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => {} // ignore ping/pong/text during the loop
@@ -283,9 +334,10 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
                     Some(frame) => {
                         sink.send(bin(&frame)).await?;
                     }
-                    // The registry dropped this connection's slot because a
-                    // newer connection for the same user replaced it. Yield the
-                    // socket rather than spinning on a closed channel.
+                    // The registry dropped this connection's slot: a newer
+                    // connection for the same user replaced it, or the user was
+                    // kicked (see `Signals::disconnect`). Yield the socket
+                    // rather than spinning on a closed channel.
                     None => break,
                 }
             }
@@ -379,6 +431,37 @@ async fn fail_handshake(sink: &mut Sink, message: impl Into<String>) -> anyhow::
     anyhow!(message)
 }
 
+/// Shared guards for the moderation RPCs (kick/ban/mute): the actor holds
+/// MODERATE, the target exists, the target is not the actor themself, and the
+/// target does not hold ADMIN (the single admin cannot be moderated). Returns
+/// `Ok(true)` when the action may proceed.
+async fn moderation_guard(
+    sink: &mut Sink,
+    request_id: RequestId,
+    actor: UserId,
+    target: UserId,
+    permissions: Permissions,
+    state: &AppState,
+) -> Result<bool> {
+    if !allows(permissions, perms::MODERATE) {
+        reject(sink, request_id, "missing permission to moderate users").await?;
+        return Ok(false);
+    }
+    if target == actor {
+        reject(sink, request_id, "you cannot moderate yourself").await?;
+        return Ok(false);
+    }
+    if !state.db.user_exists(target).await? {
+        reject(sink, request_id, "no such user").await?;
+        return Ok(false);
+    }
+    if state.db.permissions_for(target).await?.has(perms::ADMIN) {
+        reject(sink, request_id, "the admin cannot be moderated").await?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Serve one client RPC. A failed RPC is rejected with an `Error` correlated by
 /// its request id rather than dropping the connection; `Send` also fans the new
 /// message out to subscribers on success.
@@ -386,6 +469,7 @@ async fn dispatch(
     frame: Frame,
     user_id: UserId,
     permissions: Permissions,
+    rate: &mut RateLimiter,
     sink: &mut Sink,
     state: &AppState,
 ) -> Result<()> {
@@ -470,6 +554,17 @@ async fn dispatch(
         } => {
             if !allows(permissions, perms::SEND_MESSAGES) {
                 reject(sink, request_id, "missing permission to send messages").await?;
+                return Ok(());
+            }
+            // A muted user's sends are refused (M5). Checked per frame, so
+            // lifting a mute takes effect at once.
+            if state.db.is_muted(user_id).await? {
+                reject(sink, request_id, "you are muted").await?;
+                return Ok(());
+            }
+            // Rate limit (M5): excess sends in the window are thrown.
+            if !rate.allow() {
+                reject(sink, request_id, "you are sending too quickly").await?;
                 return Ok(());
             }
             // A failed send is rejected, not fatal: the client keeps its pending
@@ -769,6 +864,229 @@ async fn dispatch(
                             if enabled { "on" } else { "off" },
                         )
                         .await;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        // ---- moderation (M5) ----
+        Frame::DeleteMessage {
+            request_id,
+            message_id,
+        } => {
+            // The author may delete their own message; MODERATE may delete
+            // anyone's (DESIGN.md -> moderation controls).
+            match state.db.get_message(message_id).await {
+                Ok(Some(message)) => {
+                    if message.author != user_id && !allows(permissions, perms::MODERATE) {
+                        reject(
+                            sink,
+                            request_id,
+                            "missing permission to delete this message",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    match state.db.delete_message(message_id).await {
+                        Ok(deleted) => {
+                            sink.send(bin(&Frame::Ack { request_id })).await?;
+                            // True state: every subscriber sees the tombstone;
+                            // gap-fill replays it for clients that were away.
+                            let _ = state.events.send(Event::Deleted {
+                                message_id: deleted.id,
+                                position_seq: deleted.position_seq,
+                                revision_seq: deleted.revision_seq,
+                            });
+                            // Audit (best-effort): the action already happened.
+                            let _ = state
+                                .db
+                                .record_event(
+                                    "message.deleted",
+                                    Some(user_id),
+                                    Some(message_id),
+                                    &format!(
+                                        "message {} by user {} in channel {}",
+                                        deleted.id, deleted.author, deleted.channel_id
+                                    ),
+                                )
+                                .await;
+                        }
+                        Err(e) => reject(sink, request_id, e).await?,
+                    }
+                }
+                Ok(None) => reject(sink, request_id, "message not found").await?,
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::KickUser {
+            request_id,
+            user_id: target,
+        } => {
+            if !moderation_guard(sink, request_id, user_id, target, permissions, state).await? {
+                return Ok(());
+            }
+            // True state: tell the target why, then drop their connection slot
+            // — the connection loop exits on a dropped slot and the socket
+            // closes. A kick is not a ban: the user may reconnect.
+            let _ = state.signals.send(
+                target,
+                Frame::Error {
+                    request_id: None,
+                    message: "you have been kicked from this server".to_string(),
+                },
+            );
+            state.signals.disconnect(target);
+            sink.send(bin(&Frame::Ack { request_id })).await?;
+            // Audit (best-effort): the action already happened.
+            let _ = state
+                .db
+                .record_event("user.kicked", Some(user_id), Some(target), "")
+                .await;
+        }
+        Frame::BanUser {
+            request_id,
+            user_id: target,
+            reason,
+        } => {
+            if !moderation_guard(sink, request_id, user_id, target, permissions, state).await? {
+                return Ok(());
+            }
+            match state.db.ban_user(target, user_id, &reason).await {
+                Ok(()) => {
+                    // A ban implies a kick: the live connection drops now, and
+                    // the handshake refuses the user until the ban is lifted.
+                    let _ = state.signals.send(
+                        target,
+                        Frame::Error {
+                            request_id: None,
+                            message: "you have been banned from this server".to_string(),
+                        },
+                    );
+                    state.signals.disconnect(target);
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("user.banned", Some(user_id), Some(target), &reason)
+                        .await;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::UnbanUser {
+            request_id,
+            user_id: target,
+        } => {
+            if !allows(permissions, perms::ADMIN) {
+                reject(sink, request_id, "missing permission to unban users").await?;
+                return Ok(());
+            }
+            match state.db.unban_user(target).await {
+                Ok(true) => {
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("user.unbanned", Some(user_id), Some(target), "")
+                        .await;
+                }
+                Ok(false) => reject(sink, request_id, "user is not banned").await?,
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::ListBans { request_id } => {
+            if !allows(permissions, perms::ADMIN) {
+                reject(sink, request_id, "missing permission to list bans").await?;
+                return Ok(());
+            }
+            match state.db.list_bans().await {
+                Ok(bans) => {
+                    sink.send(bin(&Frame::BansOk { request_id, bans })).await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::MuteUser {
+            request_id,
+            user_id: target,
+            duration_ms,
+        } => {
+            if !moderation_guard(sink, request_id, user_id, target, permissions, state).await? {
+                return Ok(());
+            }
+            match state.db.mute_user(target, user_id, duration_ms).await {
+                Ok(()) => {
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let detail = duration_ms
+                        .map(|d| format!("{d}ms"))
+                        .unwrap_or_else(|| "indefinite".to_string());
+                    let _ = state
+                        .db
+                        .record_event("user.muted", Some(user_id), Some(target), &detail)
+                        .await;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::UnmuteUser {
+            request_id,
+            user_id: target,
+        } => {
+            if !allows(permissions, perms::ADMIN) {
+                reject(sink, request_id, "missing permission to unmute users").await?;
+                return Ok(());
+            }
+            match state.db.unmute_user(target).await {
+                Ok(true) => {
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("user.unmuted", Some(user_id), Some(target), "")
+                        .await;
+                }
+                Ok(false) => reject(sink, request_id, "user is not muted").await?,
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::ReportUser {
+            request_id,
+            user_id: target,
+            reason,
+        } => {
+            if target == user_id {
+                reject(sink, request_id, "you cannot report yourself").await?;
+                return Ok(());
+            }
+            match state.db.user_exists(target).await {
+                Ok(false) => {
+                    reject(sink, request_id, "no such user").await?;
+                    return Ok(());
+                }
+                Ok(true) => {}
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+            // A report is evidence, not enforcement: it lands in the audit log
+            // for the moderation view (DESIGN.md -> user reporting).
+            sink.send(bin(&Frame::Ack { request_id })).await?;
+            let _ = state
+                .db
+                .record_event("user.reported", Some(user_id), Some(target), &reason)
+                .await;
+        }
+        Frame::ListAuditEvents {
+            request_id,
+            before_id,
+            limit,
+        } => {
+            if !allows(permissions, perms::MODERATE) {
+                reject(sink, request_id, "missing permission to view the audit log").await?;
+                return Ok(());
+            }
+            match state.db.list_events(before_id, limit).await {
+                Ok(events) => {
+                    sink.send(bin(&Frame::AuditEventsOk { request_id, events }))
+                        .await?;
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }
