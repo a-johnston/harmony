@@ -58,6 +58,30 @@ pub enum FoldError {
     MissingGenesis,
 }
 
+impl std::fmt::Display for FoldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownParent { index } => {
+                write!(
+                    f,
+                    "event {index} references a parent hash not in the history"
+                )
+            }
+            Self::BadSignature { index } => write!(f, "event {index} has an invalid signature"),
+            Self::Unauthorized { index } => {
+                write!(
+                    f,
+                    "event {index} is signed by a device that is not authorized"
+                )
+            }
+            Self::UnpairRoot { index } => write!(f, "event {index} attempts to un-pair the root"),
+            Self::MissingGenesis => write!(f, "the history contains no genesis event"),
+        }
+    }
+}
+
+impl std::error::Error for FoldError {}
+
 /// The mutable state the fold builds: the authorization graph, the current root,
 /// each device's committed transfer key, and the set of event hashes seen so far
 /// (for chain-integrity checks).

@@ -1,24 +1,48 @@
--- M1 minimal schema: single-device identity, text channels, the message log,
--- and last-read. Pairing chains (M4), roles/admin/audit (M5), and E2EE DM keys
--- (M6) extend this; nothing here forecloses them.
+-- M1 minimal schema extended by M4: multi-device identity via hash-chained
+-- pairing chains and transfer keys. Roles/admin/audit (M5) and E2EE DM keys
+-- (M6) extend this further; nothing here forecloses them.
 --
 -- Portable SQL, no engine-specific types (DESIGN.md -> Deployment). The two
 -- per-channel sequence counters live on `channels` and are advanced in the same
 -- transaction that writes the message, so position_seq / revision_seq stay
 -- monotonic per channel.
 
--- Devices: each device's ML-DSA public key. In M1 a device maps to one user;
--- the pairing chain arrives in M4.
+-- Devices: each device's ML-DSA public key, the user it is authorized for, and
+-- its committed transfer-key public half. `user_id` is the cached projection of
+-- device authorization (the raw source of truth is `pairing_chain`);
+-- `transfer_key` proves knowledge of the device secret for pairing/transfer
+-- (DESIGN.md -> Device secret). M1 mapped a device to a user via
+-- `users.root_device_key` alone; M4 adds paired devices.
 CREATE TABLE IF NOT EXISTS devices (
     public_key    BLOB PRIMARY KEY,        -- 1312 bytes (ML-DSA-44)
+    user_id       INTEGER REFERENCES users(id),
+    transfer_key  BLOB,                    -- committed transfer-key public half
     registered_at INTEGER NOT NULL         -- unix millis
 );
 
--- Users: per-server identity. The root device is the one that registered.
+-- Users: per-server identity. `root_device_key` is the cached projection of the
+-- folded chain's root (genesis plus any transfers); the chain remains the
+-- source of truth, this is a cache for fast lookup and the admin query.
 CREATE TABLE IF NOT EXISTS users (
     id               INTEGER PRIMARY KEY,
     root_device_key  BLOB NOT NULL REFERENCES devices(public_key),
     created_at       INTEGER NOT NULL
+);
+
+-- pairing_chain: the raw, append-only event log of a user's device
+-- authorization — the source of truth. One row per content-addressed event
+-- (genesis, pairing merge-commit, un-pair, root-transfer), stored as its
+-- canonical blob plus its hash. `event_hash` is unique so the same event
+-- presented by multiple devices is stored once. The fold replays a user's
+-- events in acceptance (`id`) order; the current root and authorized set are
+-- cached in `users.root_device_key` / `devices.user_id`.
+CREATE TABLE IF NOT EXISTS pairing_chain (
+    id          INTEGER PRIMARY KEY,
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    event_hash  BLOB NOT NULL UNIQUE,      -- content-addressed identity
+    event       BLOB NOT NULL,             -- canonical IdentityEvent blob
+    version     INTEGER NOT NULL,          -- event format version
+    accepted_at INTEGER NOT NULL           -- unix millis
 );
 
 -- Channels: text channels in M1 (voice/dm kinds arrive later). next_position_seq

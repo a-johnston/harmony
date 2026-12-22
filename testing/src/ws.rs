@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
-use harmony_protocol::{decode, encode, Frame, PROTOCOL_VERSION};
+use harmony_protocol::{decode, encode, Frame, IdentityEvent, PROTOCOL_VERSION};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
@@ -50,14 +50,14 @@ impl TestClient {
             other => bail!("expected Challenge, got {other:?}"),
         };
 
-        // client -> Auth (signed with a fresh device key), server -> AuthOk
+        // client -> Auth (signed with a fresh device key)
         let signing_key = generate_signing_key();
         let public_key = public_key_bytes(&signing_key);
         let signature = sign(&signing_key, &nonce);
         sink.send(Message::Binary(
             encode(&Frame::Auth {
                 version,
-                public_key,
+                public_key: public_key.clone(),
                 signature,
             })
             .into(),
@@ -65,9 +65,31 @@ impl TestClient {
         .await
         .context("send auth")?;
 
+        // client -> IdentityChain: a lone genesis for the test device. A real
+        // client presents its full history; these tests are single-device, so
+        // the genesis is the whole chain. The transfer commitment is a dummy —
+        // the server stores it but nothing verifies a transfer signature here.
+        let genesis = IdentityEvent::Genesis {
+            device_key: public_key,
+            transfer_commitment: vec![0; 32],
+        };
+        sink.send(Message::Binary(
+            encode(&Frame::IdentityChain {
+                events: vec![genesis],
+            })
+            .into(),
+        ))
+        .await
+        .context("send identity chain")?;
+
+        // server -> AuthOk, then the folded IdentityState
         let user_id = match next_frame(&mut stream).await? {
             Frame::AuthOk { user_id, .. } => user_id,
             other => bail!("expected AuthOk, got {other:?}"),
+        };
+        match next_frame(&mut stream).await? {
+            Frame::IdentityState { .. } => {}
+            other => bail!("expected IdentityState, got {other:?}"),
         };
 
         Ok(TestClient {

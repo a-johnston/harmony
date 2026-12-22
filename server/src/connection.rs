@@ -89,7 +89,7 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     }))
     .await?;
 
-    let (user_id, public_key) = handshake(&mut stream, &mut sink, &nonce, &state).await?;
+    let (user_id, public_key, identity) = handshake(&mut stream, &mut sink, &nonce, &state).await?;
 
     // Subscribe to events and register for signaling only after the device is
     // authenticated, but before AuthOk goes out, so nothing pushed during the
@@ -110,6 +110,16 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     sink.send(bin(&Frame::AuthOk {
         user_id,
         public_key,
+    }))
+    .await?;
+    // The folded identity state — the root and the device keys the server
+    // associates with this user — sent right after AuthOk so the client renders
+    // server-confirmed identity (true state).
+    let mut authorized: Vec<Vec<u8>> = identity.authorized.into_iter().collect();
+    authorized.sort();
+    sink.send(bin(&Frame::IdentityState {
+        root: identity.root,
+        authorized,
     }))
     .await?;
 
@@ -156,16 +166,20 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     Ok(())
 }
 
-/// Wait for a valid `Auth` frame. Returns the authenticated user id and public
-/// key; on an invalid frame an error is sent and an `Err` returned.
+/// Run the M4 handshake: `Auth` (prove possession of the device key), then
+/// `IdentityChain` (the device's authorization history), then fold the chain to
+/// resolve the user via the key-server silo. Returns the authenticated user id,
+/// public key, and folded identity state; on an invalid frame an error is sent
+/// and an `Err` returned.
 async fn handshake(
     stream: &mut Stream,
     sink: &mut Sink,
     nonce: &[u8],
     state: &AppState,
-) -> Result<(UserId, Vec<u8>)> {
-    loop {
-        return match stream.next().await {
+) -> Result<(UserId, Vec<u8>, harmony_identity::ChainState)> {
+    // ---- Auth: prove possession of the device key ----
+    let public_key = loop {
+        match stream.next().await {
             Some(Ok(Message::Binary(bytes))) => {
                 match decode(&bytes).context("decode auth frame")? {
                     Frame::Auth {
@@ -174,42 +188,62 @@ async fn handshake(
                         signature,
                     } => {
                         if version != PROTOCOL_VERSION {
-                            sink.send(bin(&Frame::Error {
-                                request_id: None,
-                                message: format!(
+                            return Err(fail_handshake(
+                                sink,
+                                format!(
                                     "unsupported protocol version {version}; server speaks {PROTOCOL_VERSION}"
                                 ),
-                            }))
-                            .await?;
-                            return Err(anyhow!(
-                                "protocol version mismatch: client {version}, server {PROTOCOL_VERSION}"
-                            ));
+                            )
+                            .await);
                         }
                         if !harmony_crypto::verify(&public_key, nonce, &signature) {
-                            sink.send(bin(&Frame::Error {
-                                request_id: None,
-                                message: "authentication failed".into(),
-                            }))
-                            .await?;
-                            return Err(anyhow!("authentication failed"));
+                            return Err(fail_handshake(sink, "authentication failed").await);
                         }
-                        let user_id = state.db.authenticate_device(&public_key).await?;
-                        Ok((user_id, public_key))
+                        break public_key;
                     }
-                    _ => {
-                        sink.send(bin(&Frame::Error {
-                            request_id: None,
-                            message: "authentication failed".into(),
-                        }))
-                        .await?;
-                        Err(anyhow!("authentication failed"))
-                    }
+                    _ => return Err(fail_handshake(sink, "authentication failed").await),
                 }
             }
             Some(Ok(_)) => continue, // ignore ping/pong/text mid-handshake
-            Some(Err(_)) | None => Err(anyhow!("connection closed during handshake")),
-        };
-    }
+            Some(Err(_)) | None => return Err(anyhow!("connection closed during handshake")),
+        }
+    };
+
+    // ---- IdentityChain: the device presents its authorization history ----
+    let chain = loop {
+        match stream.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                match decode(&bytes).context("decode identity chain frame")? {
+                    Frame::IdentityChain { events } => break events,
+                    _ => {
+                        return Err(
+                            fail_handshake(sink, "expected an identity chain after auth").await,
+                        )
+                    }
+                }
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => return Err(anyhow!("connection closed during handshake")),
+        }
+    };
+
+    // ---- fold the chain and resolve the user (key-server silo) ----
+    let (user_id, identity) =
+        crate::keyserver::authenticate_device(state.db.pool(), &public_key, &chain).await?;
+    Ok((user_id, public_key, identity))
+}
+
+/// Send a connection-level handshake error and build the matching `Err`. The
+/// send is best-effort: if the socket is already dead there is nothing to tell.
+async fn fail_handshake(sink: &mut Sink, message: impl Into<String>) -> anyhow::Error {
+    let message = message.into();
+    let _ = sink
+        .send(bin(&Frame::Error {
+            request_id: None,
+            message: message.clone(),
+        }))
+        .await;
+    anyhow!(message)
 }
 
 /// Serve one client RPC. A failed RPC is rejected with an `Error` correlated by

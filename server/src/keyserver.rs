@@ -1,0 +1,404 @@
+//! Key-server silo: device identity, pairing chains, and the authorization
+//! decisions that belong to it.
+//!
+//! Kept deliberately apart from the application data layer (`db.rs`): a device's
+//! public key, its pairing chain, its transfer-key commitment, and the checks
+//! that authorize a device are the key server's job, not the messaging server's.
+//! Operating on the shared SQLite pool from here is the seam to cut when the key
+//! server is broken out into its own service (DESIGN.md -> Identity; the M4
+//! ledger). The fold/validation itself lives in the pure `harmony-identity`
+//! crate; this module is the storage + projection layer wrapped around it.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{bail, Context, Result};
+use sqlx::sqlite::{SqlitePool, SqliteTransaction};
+use sqlx::Row;
+
+use harmony_identity::{fold, ChainState, IdentityEvent};
+use harmony_protocol::UserId;
+
+/// Event format version recorded in `pairing_chain.version`.
+const CHAIN_VERSION: i32 = 1;
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Resolve a connecting device to its user by folding its presented identity
+/// chain, and reconcile the server's stored chain and projections with it.
+///
+/// The presented chain is folded by the `harmony-identity` kernel; the
+/// connecting device must be among the authorized (root-reachable) devices. The
+/// user is the one already associated with any authorized device in the chain,
+/// or a newly created one rooted at the folded root.
+///
+/// Crucially, the authoritative state is the fold of the **union** of the
+/// server's stored history and the presented events, not the presented chain
+/// alone: a device cannot hide a revocation (or smuggle in a conflicting event)
+/// by omitting what the server already knows. New events are stored
+/// (deduplicated by hash) and the `devices.user_id` / `users.root_device_key`
+/// projections are refreshed.
+pub async fn authenticate_device(
+    pool: &SqlitePool,
+    public_key: &[u8],
+    presented_chain: &[IdentityEvent],
+) -> Result<(UserId, ChainState)> {
+    // Preliminary fold of just the presented chain: validates it and tells us
+    // the root and the authorized set the connecting device is claiming.
+    let presented_state = fold(presented_chain).context("fold presented identity chain")?;
+    if !presented_state.authorized.contains(public_key) {
+        bail!("connecting device is not authorized for this user");
+    }
+
+    let now = now_millis();
+    let mut tx = pool.begin().await?;
+
+    // Find the user (an already-associated authorized device pins it) or create
+    // one rooted at the folded root.
+    let (user_id, user_existed) =
+        find_or_create_user(&mut tx, public_key, &presented_state, now).await?;
+
+    // Load the stored history and fold the union of stored + presented events so
+    // the server's fuller knowledge wins over what a device chooses to present.
+    let stored = if user_existed {
+        load_stored_events(&mut tx, user_id).await?
+    } else {
+        Vec::new()
+    };
+    let stored_hashes: HashSet<Vec<u8>> = stored.iter().map(|e| e.event_hash()).collect();
+    let new_events: Vec<IdentityEvent> = presented_chain
+        .iter()
+        .filter(|e| !stored_hashes.contains(&e.event_hash()))
+        .cloned()
+        .collect();
+
+    let mut combined = stored;
+    combined.extend(new_events.iter().cloned());
+    let state = fold(&combined).context("fold reconciled identity history")?;
+    if !state.authorized.contains(public_key) {
+        // The device is authorized in its own presented chain but not in the
+        // server's fuller history (e.g. it was un-paired after this chain was
+        // cut). The server's history is authoritative.
+        bail!("connecting device is not authorized in the server's history");
+    }
+
+    // Persist the genuinely-new events.
+    for event in &new_events {
+        store_event(&mut tx, user_id, event, now).await?;
+    }
+
+    // Transfer commitments come from the presented chain's genesis events; a
+    // device whose genesis is already stored keeps its committed key.
+    let mut commitments: HashMap<&[u8], &[u8]> = HashMap::new();
+    for event in presented_chain {
+        if let IdentityEvent::Genesis {
+            device_key,
+            transfer_commitment,
+        } = event
+        {
+            commitments.insert(device_key.as_slice(), transfer_commitment.as_slice());
+        }
+    }
+
+    // Refresh the device projections for every authorized device.
+    for device in &state.authorized {
+        let transfer_key = commitments.get(device.as_slice()).copied();
+        sqlx::query(
+            "INSERT INTO devices (public_key, user_id, transfer_key, registered_at) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(public_key) DO UPDATE SET \
+               user_id = excluded.user_id, \
+               transfer_key = COALESCE(excluded.transfer_key, devices.transfer_key)",
+        )
+        .bind(device)
+        .bind(user_id as i64)
+        .bind(transfer_key)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // The fold is authoritative: drop the user link for any device that is no
+    // longer authorized (an earlier fold associated it). Keep the row — its
+    // committed transfer key is a historical fact — but clear `user_id` so the
+    // projection matches the fold instead of drifting from it.
+    let associated: Vec<Vec<u8>> = sqlx::query("SELECT public_key FROM devices WHERE user_id = ?")
+        .bind(user_id as i64)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|row| row.get::<Vec<u8>, _>("public_key"))
+        .collect();
+    for key in associated {
+        if !state.authorized.contains(&key) {
+            sqlx::query("UPDATE devices SET user_id = NULL WHERE public_key = ?")
+                .bind(&key)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+
+    // Refresh the user's cached root projection.
+    sqlx::query("UPDATE users SET root_device_key = ? WHERE id = ?")
+        .bind(state.root.as_slice())
+        .bind(user_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok((user_id, state))
+}
+
+/// The user an authorized device already belongs to, or a freshly created one
+/// rooted at the folded root. Returns `(user_id, existed)`.
+async fn find_or_create_user(
+    tx: &mut SqliteTransaction<'_>,
+    public_key: &[u8],
+    state: &ChainState,
+    now: i64,
+) -> Result<(UserId, bool)> {
+    // The connecting device, if already associated, pins the user.
+    if let Some(user_id) = lookup_user(tx, public_key).await? {
+        return Ok((user_id, true));
+    }
+    // Any other authorized device that is already associated also pins it.
+    for device in &state.authorized {
+        if let Some(user_id) = lookup_user(tx, device).await? {
+            return Ok((user_id, true));
+        }
+    }
+    // Brand-new chain: make sure the root device row exists, then create the user.
+    sqlx::query("INSERT OR IGNORE INTO devices (public_key, registered_at) VALUES (?, ?)")
+        .bind(state.root.as_slice())
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    let user_id = sqlx::query("INSERT INTO users (root_device_key, created_at) VALUES (?, ?)")
+        .bind(state.root.as_slice())
+        .bind(now)
+        .execute(&mut **tx)
+        .await?
+        .last_insert_rowid();
+    Ok((user_id as u64, false))
+}
+
+async fn lookup_user(tx: &mut SqliteTransaction<'_>, device: &[u8]) -> Result<Option<UserId>> {
+    let row =
+        sqlx::query("SELECT user_id FROM devices WHERE public_key = ? AND user_id IS NOT NULL")
+            .bind(device)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(row.map(|r| r.get::<i64, _>("user_id") as u64))
+}
+
+/// The user's stored chain in acceptance (`id`) order — the order the fold
+/// replays, which is the order the server accepted the events.
+async fn load_stored_events(
+    tx: &mut SqliteTransaction<'_>,
+    user_id: UserId,
+) -> Result<Vec<IdentityEvent>> {
+    let rows = sqlx::query("SELECT event FROM pairing_chain WHERE user_id = ? ORDER BY id ASC")
+        .bind(user_id as i64)
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut events = Vec::with_capacity(rows.len());
+    for row in rows {
+        let blob: Vec<u8> = row.get("event");
+        let event: IdentityEvent =
+            bincode::deserialize(&blob).context("deserialize stored identity event")?;
+        events.push(event);
+    }
+    Ok(events)
+}
+
+async fn store_event(
+    tx: &mut SqliteTransaction<'_>,
+    user_id: UserId,
+    event: &IdentityEvent,
+    now: i64,
+) -> Result<()> {
+    let hash = event.event_hash();
+    let blob = bincode::serialize(event).context("serialize identity event")?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO pairing_chain (user_id, event_hash, event, version, accepted_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(user_id as i64)
+    .bind(hash.as_slice())
+    .bind(blob.as_slice())
+    .bind(CHAIN_VERSION)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
+
+    use super::*;
+
+    /// A test device: its signing key plus encoded public key.
+    struct Device {
+        key: DeviceSigningKey,
+        public: Vec<u8>,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            let key = generate_signing_key();
+            let public = public_key_bytes(&key);
+            Self { key, public }
+        }
+    }
+
+    fn genesis(d: &Device) -> IdentityEvent {
+        IdentityEvent::Genesis {
+            device_key: d.public.clone(),
+            transfer_commitment: vec![0xaa; 32],
+        }
+    }
+
+    /// A pairing merge-commit joining `a` and `b` with `root` named, co-signed.
+    fn pairing(a: &Device, b: &Device, root: &Device, h1: &[u8], h2: &[u8]) -> IdentityEvent {
+        let build = |signature_a: Vec<u8>, signature_b: Vec<u8>| IdentityEvent::Pairing {
+            parents: [h1.to_vec(), h2.to_vec()],
+            device_a: a.public.clone(),
+            device_b: b.public.clone(),
+            root: root.public.clone(),
+            signature_a,
+            signature_b,
+        };
+        let signing = build(vec![], vec![])
+            .signing_bytes()
+            .expect("pairing signs");
+        build(sign(&a.key, &signing), sign(&b.key, &signing))
+    }
+
+    /// An un-pair of `target` signed by `signer`.
+    fn unpair(signer: &Device, target: &Device, parent: &[u8]) -> IdentityEvent {
+        let build = |signature: Vec<u8>| IdentityEvent::Unpair {
+            parent: parent.to_vec(),
+            target: target.public.clone(),
+            signer: signer.public.clone(),
+            signature,
+        };
+        let signing = build(vec![]).signing_bytes().expect("un-pair signs");
+        build(sign(&signer.key, &signing))
+    }
+
+    /// A fresh temp DB + pool. The tempdir is returned so it outlives the pool.
+    async fn test_pool() -> (tempfile::TempDir, SqlitePool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::connect(&format!("sqlite://{}", tmp.path().join("t.db").display()))
+            .await
+            .unwrap();
+        (tmp, db.pool().clone())
+    }
+
+    #[tokio::test]
+    async fn a_new_device_registers_and_creates_a_user() {
+        let (_tmp, pool) = test_pool().await;
+        let d1 = Device::new();
+
+        let (user_id, state) = authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+            .await
+            .unwrap();
+
+        assert_eq!(state.root, d1.public);
+        assert!(state.authorized.contains(&d1.public));
+
+        // The device projection links d1 to the new user.
+        let row = sqlx::query("SELECT user_id FROM devices WHERE public_key = ?")
+            .bind(&d1.public)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let linked: Option<i64> = row.get("user_id");
+        assert_eq!(linked, Some(user_id as i64));
+    }
+
+    #[tokio::test]
+    async fn a_paired_device_joins_the_same_user() {
+        let (_tmp, pool) = test_pool().await;
+        let d1 = Device::new();
+        let d2 = Device::new();
+
+        let (user1, _) = authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+            .await
+            .unwrap();
+
+        let g1 = genesis(&d1);
+        let g2 = genesis(&d2);
+        let pair = pairing(&d1, &d2, &d1, &g1.event_hash(), &g2.event_hash());
+        let chain = vec![g1, g2, pair];
+        let (user2, state) = authenticate_device(&pool, &d2.public, &chain)
+            .await
+            .unwrap();
+
+        assert_eq!(user1, user2, "d2 joins d1's user");
+        assert_eq!(state.root, d1.public);
+        assert!(state.authorized.contains(&d1.public));
+        assert!(state.authorized.contains(&d2.public));
+    }
+
+    #[tokio::test]
+    async fn a_device_hiding_a_revocation_is_rejected() {
+        let (_tmp, pool) = test_pool().await;
+        let d1 = Device::new();
+        let d2 = Device::new();
+
+        // d1 registers, pairs d2, then un-pairs d2 — all accepted and stored.
+        authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+            .await
+            .unwrap();
+        let g1 = genesis(&d1);
+        let g2 = genesis(&d2);
+        let pair = pairing(&d1, &d2, &d1, &g1.event_hash(), &g2.event_hash());
+        let chain_ab = vec![g1.clone(), g2.clone(), pair.clone()];
+        authenticate_device(&pool, &d2.public, &chain_ab)
+            .await
+            .unwrap();
+
+        let unpair_evt = unpair(&d1, &d2, &pair.event_hash());
+        let chain_unpaired = vec![g1.clone(), g2.clone(), pair.clone(), unpair_evt.clone()];
+        let (_, state) = authenticate_device(&pool, &d1.public, &chain_unpaired)
+            .await
+            .unwrap();
+        assert!(!state.authorized.contains(&d2.public), "d2 is un-paired");
+
+        // d2 reconnects with the chain WITHOUT the un-pair, hoping the server
+        // only sees what it is shown. The server's stored history is
+        // authoritative, so d2 is rejected.
+        let err = authenticate_device(&pool, &d2.public, &chain_ab)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not authorized"),
+            "expected an authorization rejection, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_connecting_device_is_rejected() {
+        let (_tmp, pool) = test_pool().await;
+        let d1 = Device::new();
+        let stranger = Device::new();
+
+        // d1 registers alone.
+        authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+            .await
+            .unwrap();
+
+        // The stranger presents d1's genesis but is not in it: not authorized.
+        let err = authenticate_device(&pool, &stranger.public, &[genesis(&d1)])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not authorized"));
+    }
+}

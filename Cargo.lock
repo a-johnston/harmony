@@ -807,9 +807,11 @@ name = "harmony-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bincode",
  "futures-util",
  "getrandom 0.3.4",
  "harmony-crypto",
+ "harmony-identity",
  "harmony-protocol",
  "harmony-testing",
  "sqlx",

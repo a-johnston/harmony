@@ -69,35 +69,6 @@ impl Db {
         Ok(id as u64)
     }
 
-    /// Resolve a connecting device to its user. A known key logs in; an unknown
-    /// key registers a new device and user (M1: each device is its own user's
-    /// root — pairing arrives in M4).
-    pub async fn authenticate_device(&self, public_key: &[u8]) -> Result<UserId> {
-        if let Some(row) = sqlx::query("SELECT id FROM users WHERE root_device_key = ?")
-            .bind(public_key)
-            .fetch_optional(&self.pool)
-            .await?
-        {
-            return Ok(row.get::<i64, _>("id") as u64);
-        }
-
-        let now = now_millis();
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO devices (public_key, registered_at) VALUES (?, ?)")
-            .bind(public_key)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        let user_id = sqlx::query("INSERT INTO users (root_device_key, created_at) VALUES (?, ?)")
-            .bind(public_key)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?
-            .last_insert_rowid();
-        tx.commit().await?;
-        Ok(user_id as u64)
-    }
-
     /// Assign `position_seq`/`revision_seq`, insert the message, and bump the
     /// channel counters — all in one transaction so the counters stay monotonic.
     pub async fn create_message(

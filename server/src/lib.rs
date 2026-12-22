@@ -1,13 +1,15 @@
 //! Harmony server: a single-binary WebSocket chat server.
 //!
 //! The wire contract lives in `harmony-protocol`; this crate owns the SQLite
-//! data layer (`db`), the per-connection protocol handling (`connection`), and
-//! the accept loop (`serve`). The shared state is an `AppState` (DB handle, the
-//! event broadcast channel that pushes messages to connected clients, and the
-//! [`Signals`] registry that relays targeted WebRTC signaling between peers).
+//! data layer (`db`), the key-server silo (`keyserver`), the per-connection
+//! protocol handling (`connection`), and the accept loop (`serve`). The shared
+//! state is an `AppState` (DB handle, the event broadcast channel that pushes
+//! messages to connected clients, the [`Signals`] registry that relays targeted
+//! WebRTC signaling, and the [`VoiceChannels`] registry).
 
 pub mod connection;
 pub mod db;
+pub mod keyserver;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
