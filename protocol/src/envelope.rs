@@ -24,6 +24,25 @@ pub enum Frame {
         message: String,
     },
 
+    // ---- identity: device authorization history (M4) ----
+    /// Client -> server: the device presents its identity history — its genesis
+    /// and subsequent pairing / un-pair / root-transfer events. The server folds
+    /// the presented events into the authorization state (see the
+    /// `harmony-identity` kernel) and replies with [`Frame::IdentityState`].
+    /// Presented on every connect (not only by new devices), so it also carries
+    /// the device's current revocation state and lets the server reconcile
+    /// divergent histories against the full graph it tracks.
+    IdentityChain {
+        events: Vec<IdentityEvent>,
+    },
+    /// Server -> client: the folded authorization state for the connecting
+    /// device — the current root and the device keys the server associates with
+    /// the user. The client renders only this server-confirmed state.
+    IdentityState {
+        root: DevicePublicKey,
+        authorized: Vec<DevicePublicKey>,
+    },
+
     // ---- client -> server: RPC requests ----
     /// Prove possession of a device key and declare the wire protocol version.
     /// For a new device this registers the user (single-device identity in M1).
@@ -163,6 +182,27 @@ mod tests {
             created_at: 1_000,
             edited_at: None,
         }
+    }
+
+    #[test]
+    fn identity_frames_round_trip() {
+        // A presented chain: a genesis, exercising the identity event enum over
+        // the wire. (Structural round-trip only; signature validity is the
+        // kernel's concern, verified in `harmony-identity`.)
+        let genesis = IdentityEvent::Genesis {
+            device_key: vec![1; 1312],
+            transfer_commitment: vec![2; 32],
+        };
+        let chain = Frame::IdentityChain {
+            events: vec![genesis],
+        };
+        assert_eq!(decode(&encode(&chain)).unwrap(), chain);
+
+        let state = Frame::IdentityState {
+            root: vec![1; 1312],
+            authorized: vec![vec![1; 1312], vec![3; 1312]],
+        };
+        assert_eq!(decode(&encode(&state)).unwrap(), state);
     }
 
     #[test]

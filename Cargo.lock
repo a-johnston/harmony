@@ -798,6 +798,7 @@ name = "harmony-protocol"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "harmony-identity",
  "serde",
 ]
 

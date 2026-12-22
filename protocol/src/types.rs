@@ -23,10 +23,11 @@ pub type RevisionSeq = u64;
 /// Correlates an RPC with its response.
 pub type RequestId = u64;
 
-/// A device public key (encoded ML-DSA public key). Variable length — 1312 bytes
-/// for ML-DSA-44. A byte vector keeps the wire format algorithm-agile instead of
-/// hard-coding one parameter set's key size.
-pub type DevicePublicKey = Vec<u8>;
+// Device-identity types live in the `harmony-identity` crate (the validation
+// kernel that owns the event model). Re-exported here so the wire contract has
+// a single import point for server and client; the definitions are not
+// duplicated. See DESIGN.md -> Identity.
+pub use harmony_identity::{DevicePublicKey, EventHash, IdentityEvent, TransferCommitment};
 
 /// A message in its current (folded) state. `content` is plaintext for channel
 /// messages and ciphertext for DM messages (E2EE, M6).
