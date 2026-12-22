@@ -3,6 +3,7 @@ members = [
     "protocol",
     "crypto",
     "identity",
+    "permissions",
     "server",
     "media",
     "testing",

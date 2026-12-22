@@ -2405,6 +2405,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-permissions"
+version = "0.1.0"
+
+[[package]]
 name = "harmony-protocol"
 version = "0.1.0"
 dependencies = [
