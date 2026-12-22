@@ -8,13 +8,14 @@
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqliteRow};
 use sqlx::Row;
 
 use harmony_permissions::{perms, Permissions};
 use harmony_protocol::{
-    Change, ChannelId, ChannelInfo, ChannelSummary, Message, PositionSeq, RevisionSeq, UserId,
+    Change, ChannelId, ChannelInfo, ChannelSummary, InviteInfo, Message, PendingUser, PositionSeq,
+    RevisionSeq, RoleId, RoleInfo, UserId,
 };
 
 /// The canonical schema, re-applied on every connect (all `IF NOT EXISTS`).
@@ -25,6 +26,18 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// A user's waiting-room state (M5). See [`Db::account_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountStatus {
+    /// Free to use the server.
+    Active,
+    /// Awaiting admin approval (the waiting room is on).
+    Pending,
+    /// Turned down by the admin: stays blocked and cannot redeem invites back
+    /// in.
+    Rejected,
 }
 
 #[derive(Clone)]
@@ -55,14 +68,18 @@ impl Db {
     }
 
     /// Seed the default roles (idempotent, matched by name): the baseline
-    /// `member` role and the `admin` role. Runs on connect so they exist before
-    /// the first user is created — the key-server bootstraps the very first user
-    /// as admin, everyone else as a member.
+    /// `member` role, the `moderator` role, and the `admin` role. Runs on
+    /// connect so they exist before the first user is created — the key-server
+    /// bootstraps the very first user as admin, everyone else as a member.
     async fn seed_default_roles(pool: &SqlitePool) -> Result<()> {
         let member =
             Permissions::from_bits(perms::VIEW_CHANNEL | perms::SEND_MESSAGES | perms::CONNECT);
+        let moderator = Permissions::from_bits(
+            perms::MODERATE | perms::VIEW_CHANNEL | perms::SEND_MESSAGES | perms::CONNECT,
+        );
         for (name, position, permissions) in [
             ("member", 0i64, member),
+            ("moderator", 50i64, moderator),
             ("admin", 100i64, Permissions::DEFINED),
         ] {
             let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM roles WHERE name = ?")
@@ -107,6 +124,252 @@ impl Db {
             effective = effective.union(Permissions::from_bits(bits as u64));
         }
         Ok(effective)
+    }
+
+    /// Whether `user_id` is subject to the waiting room (M5). Only [`AccountStatus::Active`]
+    /// users may use the server; the one exception is invite redemption, which
+    /// lifts a pending user. The status is read fresh per check (not cached at
+    /// connect) so an approval that lands mid-connection takes effect at once.
+    pub async fn account_status(&self, user_id: UserId) -> Result<AccountStatus> {
+        let row = sqlx::query("SELECT status FROM pending_users WHERE user_id = ?")
+            .bind(user_id as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row.map(|r| r.get::<String, _>("status")).as_deref() {
+            Some("pending") => AccountStatus::Pending,
+            Some("rejected") => AccountStatus::Rejected,
+            _ => AccountStatus::Active,
+        })
+    }
+
+    /// Users awaiting approval, oldest first (M5 waiting room).
+    pub async fn list_pending_users(&self) -> Result<Vec<PendingUser>> {
+        let rows = sqlx::query(
+            "SELECT user_id, requested_at FROM pending_users WHERE status = 'pending' ORDER BY requested_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| PendingUser {
+                user_id: row.get::<i64, _>("user_id") as u64,
+                requested_at: row.get("requested_at"),
+            })
+            .collect())
+    }
+
+    /// Approve a pending — or previously rejected — user: removes their
+    /// waiting-room record, restoring full access. Returns false if the user
+    /// was never in the waiting room.
+    pub async fn approve_user(&self, user_id: UserId) -> Result<bool> {
+        let existed: i64 = sqlx::query("SELECT COUNT(*) AS n FROM pending_users WHERE user_id = ?")
+            .bind(user_id as i64)
+            .fetch_one(&self.pool)
+            .await?
+            .get("n");
+        if existed == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM pending_users WHERE user_id = ?")
+            .bind(user_id as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(true)
+    }
+
+    /// Reject a user awaiting approval: their record flips to `rejected`, so
+    /// they stay blocked (and cannot redeem invites back in). Returns false if
+    /// they were not pending.
+    pub async fn reject_user(&self, user_id: UserId) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE pending_users SET status = 'rejected' WHERE user_id = ? AND status = 'pending'",
+        )
+        .bind(user_id as i64)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(updated > 0)
+    }
+
+    /// Toggle the waiting room (M5): while on, brand-new users await approval
+    /// instead of joining directly.
+    pub async fn set_waiting_room(&self, enabled: bool) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('waiting_room', ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(if enabled { "1" } else { "0" })
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// All roles, ordered by position (M5 administration).
+    pub async fn list_roles(&self) -> Result<Vec<RoleInfo>> {
+        let rows = sqlx::query(
+            "SELECT id, name, position, permissions FROM roles ORDER BY position ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| RoleInfo {
+                id: row.get::<i64, _>("id") as u64,
+                name: row.get("name"),
+                position: row.get("position"),
+                permissions: row.get::<i64, _>("permissions") as u64,
+            })
+            .collect())
+    }
+
+    /// The highest role position `user_id` holds — the ceiling of the
+    /// edit-below-highest rule. A user with no roles gets -1 (they can edit
+    /// nothing).
+    pub async fn highest_position(&self, user_id: UserId) -> Result<i64> {
+        let highest: Option<i64> = sqlx::query(
+            "SELECT MAX(r.position) AS p FROM roles r JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?",
+        )
+        .bind(user_id as i64)
+        .fetch_one(&self.pool)
+        .await?
+        .get("p");
+        Ok(highest.unwrap_or(-1))
+    }
+
+    /// A role's position, or `None` if there is no such role.
+    pub async fn role_position(&self, role_id: RoleId) -> Result<Option<i64>> {
+        let row = sqlx::query("SELECT position FROM roles WHERE id = ?")
+            .bind(role_id as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<i64, _>("position")))
+    }
+
+    /// Whether a user exists.
+    pub async fn user_exists(&self, user_id: UserId) -> Result<bool> {
+        let n: i64 = sqlx::query("SELECT COUNT(*) AS n FROM users WHERE id = ?")
+            .bind(user_id as i64)
+            .fetch_one(&self.pool)
+            .await?
+            .get("n");
+        Ok(n > 0)
+    }
+
+    /// Grant `role_id` to `user_id` (idempotent). Authorization is the
+    /// caller's job (MANAGE_ROLES + edit-below-highest); this is the data
+    /// operation.
+    pub async fn grant_role(&self, user_id: UserId, role_id: RoleId) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?) ON CONFLICT(user_id, role_id) DO NOTHING",
+        )
+        .bind(user_id as i64)
+        .bind(role_id as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Revoke `role_id` from `user_id` (idempotent).
+    pub async fn revoke_role(&self, user_id: UserId, role_id: RoleId) -> Result<()> {
+        sqlx::query("DELETE FROM user_roles WHERE user_id = ? AND role_id = ?")
+            .bind(user_id as i64)
+            .bind(role_id as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Create an invite code (M5). `ttl_ms` is milliseconds from creation;
+    /// `None` means no expiry, `max_uses` `None` means unlimited.
+    pub async fn create_invite(
+        &self,
+        creator: UserId,
+        code: &str,
+        max_uses: Option<u32>,
+        ttl_ms: Option<i64>,
+    ) -> Result<InviteInfo> {
+        let now = now_millis();
+        let expires_at = ttl_ms.map(|ttl| now + ttl);
+        sqlx::query(
+            "INSERT INTO invites (code, creator, created_at, expires_at, max_uses) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(code)
+        .bind(creator as i64)
+        .bind(now)
+        .bind(expires_at)
+        .bind(max_uses.map(|m| m as i64))
+        .execute(&self.pool)
+        .await?;
+        Ok(InviteInfo {
+            code: code.to_string(),
+            creator,
+            created_at: now,
+            expires_at,
+            max_uses,
+            uses: 0,
+        })
+    }
+
+    /// The active (non-revoked) invite codes, oldest first.
+    pub async fn list_invites(&self) -> Result<Vec<InviteInfo>> {
+        let rows = sqlx::query(
+            "SELECT code, creator, created_at, expires_at, max_uses, uses FROM invites WHERE revoked = 0 ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_to_invite).collect())
+    }
+
+    /// The creator of an invite code, or `None` if there is no such code.
+    pub async fn invite_creator(&self, code: &str) -> Result<Option<UserId>> {
+        let row = sqlx::query("SELECT creator FROM invites WHERE code = ?")
+            .bind(code)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<i64, _>("creator") as u64))
+    }
+
+    /// Revoke an invite code. Returns false if there is no such code.
+    pub async fn revoke_invite(&self, code: &str) -> Result<bool> {
+        let updated = sqlx::query("UPDATE invites SET revoked = 1 WHERE code = ?")
+            .bind(code)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(updated > 0)
+    }
+
+    /// Redeem an invite code (M5): validates it and bumps its use count. An
+    /// invalid code (missing, revoked, expired, or fully used) is an error
+    /// carrying the reason; lifting the redeemer out of the waiting room is
+    /// the caller's job, since it depends on their status.
+    pub async fn redeem_invite(&self, code: &str) -> Result<()> {
+        let row =
+            sqlx::query("SELECT revoked, expires_at, max_uses, uses FROM invites WHERE code = ?")
+                .bind(code)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| anyhow!("no such invite code"))?;
+        let revoked: i64 = row.get("revoked");
+        let expires_at: Option<i64> = row.get("expires_at");
+        let max_uses: Option<i64> = row.get("max_uses");
+        let uses: i64 = row.get("uses");
+        if revoked != 0 {
+            bail!("invite has been revoked");
+        }
+        if expires_at.is_some_and(|e| e <= now_millis()) {
+            bail!("invite has expired");
+        }
+        if let Some(max) = max_uses {
+            if uses >= max {
+                bail!("invite has reached its usage limit");
+            }
+        }
+        sqlx::query("UPDATE invites SET uses = uses + 1 WHERE code = ?")
+            .bind(code)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Create a channel. (Authorization gating lands with roles in M5; this is
@@ -340,5 +603,16 @@ fn row_to_message(row: &SqliteRow) -> Message {
         content: row.get::<Option<String>, _>("content").unwrap_or_default(),
         created_at: row.get("created_at"),
         edited_at: row.get("edited_at"),
+    }
+}
+
+fn row_to_invite(row: &SqliteRow) -> InviteInfo {
+    InviteInfo {
+        code: row.get("code"),
+        creator: row.get::<i64, _>("creator") as u64,
+        created_at: row.get("created_at"),
+        expires_at: row.get("expires_at"),
+        max_uses: row.get::<Option<i64>, _>("max_uses").map(|m| m as u32),
+        uses: row.get::<i64, _>("uses") as u32,
     }
 }

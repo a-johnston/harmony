@@ -10,12 +10,12 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
-use harmony_permissions::{allows, perms, Permissions};
+use harmony_permissions::{allows, can_edit_role, perms, Permissions};
 use harmony_protocol::{
-    decode, encode, ChannelInfo, Event, Frame, RequestId, UserId, PROTOCOL_VERSION,
+    decode, encode, ChannelInfo, Event, Frame, RequestId, RoleId, UserId, PROTOCOL_VERSION,
 };
 
-use crate::{AppState, Signals, VoiceChannels};
+use crate::{db::AccountStatus, AppState, Signals, VoiceChannels};
 
 type Ws = WebSocketStream<TcpStream>;
 type Sink = SplitSink<Ws, Message>;
@@ -41,6 +41,98 @@ async fn reject(
         message: reason.to_string(),
     }))
     .await?;
+    Ok(())
+}
+
+/// Generate an invite code: 16 random bytes, hex-encoded (32 chars).
+fn generate_invite_code() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS RNG unavailable");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The request id a client frame can be correlated with, if any. Every
+/// client->server RPC except `Signal` (fire-and-forget) carries one.
+fn correlatable_id(frame: &Frame) -> Option<RequestId> {
+    match frame {
+        Frame::ListChannels { request_id, .. }
+        | Frame::CreateChannel { request_id, .. }
+        | Frame::Send { request_id, .. }
+        | Frame::History { request_id, .. }
+        | Frame::GapFill { request_id, .. }
+        | Frame::ReportRead { request_id, .. }
+        | Frame::ListRoles { request_id, .. }
+        | Frame::GrantRole { request_id, .. }
+        | Frame::RevokeRole { request_id, .. }
+        | Frame::CreateInvite { request_id, .. }
+        | Frame::ListInvites { request_id, .. }
+        | Frame::RevokeInvite { request_id, .. }
+        | Frame::ListPendingUsers { request_id, .. }
+        | Frame::ApproveUser { request_id, .. }
+        | Frame::RejectUser { request_id, .. }
+        | Frame::SetWaitingRoom { request_id, .. }
+        | Frame::RedeemInvite { request_id, .. }
+        | Frame::VoiceJoin { request_id, .. }
+        | Frame::VoiceLeave { request_id, .. }
+        | Frame::VoiceMembers { request_id, .. } => Some(*request_id),
+        // Fire-and-forget or server->client: nothing to correlate with.
+        Frame::Signal { .. } => None,
+        _ => None,
+    }
+}
+
+/// Shared `GrantRole` / `RevokeRole` handling: the MANAGE_ROLES check, the
+/// edit-below-highest rule, and existence checks. `grant` picks the direction.
+#[allow(clippy::too_many_arguments)]
+async fn grant_or_revoke(
+    sink: &mut Sink,
+    request_id: RequestId,
+    actor: UserId,
+    target: UserId,
+    role_id: RoleId,
+    grant: bool,
+    permissions: Permissions,
+    state: &AppState,
+) -> Result<()> {
+    if !allows(permissions, perms::MANAGE_ROLES) {
+        reject(sink, request_id, "missing permission to manage roles").await?;
+        return Ok(());
+    }
+    // Edit-below-highest (DESIGN.md -> Administration): only roles strictly
+    // below the actor's highest position — which excludes the admin role
+    // itself, so neither an admin nor a moderator can touch it here.
+    let highest = state.db.highest_position(actor).await?;
+    let target_position = match state.db.role_position(role_id).await? {
+        Some(position) => position,
+        None => {
+            reject(sink, request_id, "no such role").await?;
+            return Ok(());
+        }
+    };
+    if !can_edit_role(highest, target_position) {
+        reject(
+            sink,
+            request_id,
+            "cannot modify a role at or above your own",
+        )
+        .await?;
+        return Ok(());
+    }
+    if !state.db.user_exists(target).await? {
+        reject(sink, request_id, "no such user").await?;
+        return Ok(());
+    }
+    let result = if grant {
+        state.db.grant_role(target, role_id).await
+    } else {
+        state.db.revoke_role(target, role_id).await
+    };
+    match result {
+        Ok(()) => {
+            sink.send(bin(&Frame::Ack { request_id })).await?;
+        }
+        Err(e) => reject(sink, request_id, e).await?,
+    }
     Ok(())
 }
 
@@ -96,6 +188,9 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     // The user's effective permissions for this connection (union across their
     // roles). Loaded once; a role change takes effect on the next connect.
     let permissions = state.db.permissions_for(user_id).await?;
+    // Waiting room (M5): a pending or rejected user gets an empty sync
+    // summary; the per-frame gate in `dispatch` handles the rest.
+    let status = state.db.account_status(user_id).await?;
 
     // Subscribe to events and register for signaling only after the device is
     // authenticated, but before AuthOk goes out, so nothing pushed during the
@@ -132,7 +227,11 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     // every visible channel, so a client can show unread indicators without
     // fetching each channel's history (DESIGN.md -> Sync). Sent right after
     // IdentityState.
-    let summaries = state.db.channel_summaries(user_id).await?;
+    let summaries = if status == AccountStatus::Active {
+        state.db.channel_summaries(user_id).await?
+    } else {
+        Vec::new()
+    };
     sink.send(bin(&Frame::SyncSummary {
         channels: summaries,
     }))
@@ -276,6 +375,31 @@ async fn dispatch(
     sink: &mut Sink,
     state: &AppState,
 ) -> Result<()> {
+    // Waiting room (M5): everyone but an approved user is turned away — the
+    // one exception is `RedeemInvite`, the way out of the waiting room. The
+    // status is re-checked per frame (not cached at connect) so an approval
+    // that lands mid-connection takes effect on the user's next frame.
+    if !matches!(frame, Frame::RedeemInvite { .. }) {
+        let status = state.db.account_status(user_id).await?;
+        if status != AccountStatus::Active {
+            let message = match status {
+                AccountStatus::Pending => "account is awaiting approval",
+                AccountStatus::Rejected => "account was not approved",
+                AccountStatus::Active => unreachable!("checked above"),
+            };
+            match correlatable_id(&frame) {
+                Some(request_id) => reject(sink, request_id, message).await?,
+                None => {
+                    sink.send(bin(&Frame::Error {
+                        request_id: None,
+                        message: message.to_string(),
+                    }))
+                    .await?;
+                }
+            }
+            return Ok(());
+        }
+    }
     match frame {
         // ---- channel management ----
         Frame::ListChannels { request_id } => match state.db.list_channels().await {
@@ -393,6 +517,189 @@ async fn dispatch(
                 .update_last_read(user_id, channel_id, position_seq)
                 .await
             {
+                Ok(()) => {
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        // ---- administration (M5) ----
+        Frame::ListRoles { request_id } => match state.db.list_roles().await {
+            Ok(roles) => {
+                sink.send(bin(&Frame::RolesOk { request_id, roles }))
+                    .await?;
+            }
+            Err(e) => reject(sink, request_id, e).await?,
+        },
+        Frame::GrantRole {
+            request_id,
+            user_id: target,
+            role_id,
+        } => {
+            grant_or_revoke(
+                sink,
+                request_id,
+                user_id,
+                target,
+                role_id,
+                true,
+                permissions,
+                state,
+            )
+            .await?;
+        }
+        Frame::RevokeRole {
+            request_id,
+            user_id: target,
+            role_id,
+        } => {
+            grant_or_revoke(
+                sink,
+                request_id,
+                user_id,
+                target,
+                role_id,
+                false,
+                permissions,
+                state,
+            )
+            .await?;
+        }
+        Frame::CreateInvite {
+            request_id,
+            max_uses,
+            ttl_ms,
+        } => {
+            if !allows(permissions, perms::CREATE_INVITES) {
+                reject(sink, request_id, "missing permission to create invites").await?;
+                return Ok(());
+            }
+            match state
+                .db
+                .create_invite(user_id, &generate_invite_code(), max_uses, ttl_ms)
+                .await
+            {
+                Ok(invite) => {
+                    sink.send(bin(&Frame::InviteCreated { request_id, invite }))
+                        .await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::ListInvites { request_id } => {
+            if !allows(permissions, perms::CREATE_INVITES) {
+                reject(sink, request_id, "missing permission to list invites").await?;
+                return Ok(());
+            }
+            match state.db.list_invites().await {
+                Ok(invites) => {
+                    sink.send(bin(&Frame::InvitesOk {
+                        request_id,
+                        invites,
+                    }))
+                    .await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::RevokeInvite { request_id, code } => {
+            if !allows(permissions, perms::CREATE_INVITES) {
+                reject(sink, request_id, "missing permission to revoke invites").await?;
+                return Ok(());
+            }
+            // Only the creator — or an admin — may revoke a code.
+            match state.db.invite_creator(&code).await {
+                Ok(Some(creator)) if creator == user_id || allows(permissions, perms::ADMIN) => {
+                    match state.db.revoke_invite(&code).await {
+                        Ok(true) => {
+                            sink.send(bin(&Frame::Ack { request_id })).await?;
+                        }
+                        Ok(false) => reject(sink, request_id, "no such invite").await?,
+                        Err(e) => reject(sink, request_id, e).await?,
+                    }
+                }
+                Ok(Some(_)) => reject(sink, request_id, "you did not create this invite").await?,
+                Ok(None) => reject(sink, request_id, "no such invite").await?,
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::RedeemInvite { request_id, code } => {
+            // A rejected account cannot redeem its way back in; a pending one
+            // can — which is exactly the way out of the waiting room.
+            if state.db.account_status(user_id).await? == AccountStatus::Rejected {
+                reject(sink, request_id, "account was not approved").await?;
+                return Ok(());
+            }
+            match state.db.redeem_invite(&code).await {
+                Ok(()) => {
+                    // A valid code lifts a pending user into the server.
+                    if state.db.account_status(user_id).await? == AccountStatus::Pending {
+                        state.db.approve_user(user_id).await?;
+                    }
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::ListPendingUsers { request_id } => {
+            if !allows(permissions, perms::ADMIN) {
+                reject(sink, request_id, "missing permission to view pending users").await?;
+                return Ok(());
+            }
+            match state.db.list_pending_users().await {
+                Ok(users) => {
+                    sink.send(bin(&Frame::PendingUsersOk { request_id, users }))
+                        .await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::ApproveUser {
+            request_id,
+            user_id: target,
+        } => {
+            if !allows(permissions, perms::ADMIN) {
+                reject(sink, request_id, "missing permission to approve users").await?;
+                return Ok(());
+            }
+            match state.db.approve_user(target).await {
+                Ok(true) => {
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                }
+                Ok(false) => reject(sink, request_id, "user is not awaiting approval").await?,
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::RejectUser {
+            request_id,
+            user_id: target,
+        } => {
+            if !allows(permissions, perms::ADMIN) {
+                reject(sink, request_id, "missing permission to reject users").await?;
+                return Ok(());
+            }
+            match state.db.reject_user(target).await {
+                Ok(true) => {
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
+                }
+                Ok(false) => reject(sink, request_id, "user is not awaiting approval").await?,
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+        Frame::SetWaitingRoom {
+            request_id,
+            enabled,
+        } => {
+            if !allows(permissions, perms::ADMIN) {
+                reject(
+                    sink,
+                    request_id,
+                    "missing permission to toggle the waiting room",
+                )
+                .await?;
+                return Ok(());
+            }
+            match state.db.set_waiting_room(enabled).await {
                 Ok(()) => {
                     sink.send(bin(&Frame::Ack { request_id })).await?;
                 }

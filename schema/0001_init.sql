@@ -107,3 +107,32 @@ CREATE TABLE IF NOT EXISTS user_roles (
     role_id INTEGER NOT NULL REFERENCES roles(id),
     PRIMARY KEY (user_id, role_id)
 );
+
+-- settings (M5): simple key-value server settings. The waiting room is toggled
+-- here (`waiting_room` = "1"/"0"); the admin controls it.
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- pending_users (M5): the waiting room. A row here means the user is not
+-- active: `status` 'pending' = awaiting admin approval, 'rejected' = the admin
+-- turned them down (they stay blocked, and cannot redeem invites back in).
+-- Approval deletes the row; rejection flips the status.
+CREATE TABLE IF NOT EXISTS pending_users (
+    user_id      INTEGER PRIMARY KEY REFERENCES users(id),
+    requested_at INTEGER NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending'
+);
+
+-- invites (M5): invite codes a user can create and share to let others join.
+-- NULL expires_at = never expires; NULL max_uses = unlimited uses.
+CREATE TABLE IF NOT EXISTS invites (
+    code       TEXT PRIMARY KEY,
+    creator    INTEGER NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    max_uses   INTEGER,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    revoked    INTEGER NOT NULL DEFAULT 0
+);

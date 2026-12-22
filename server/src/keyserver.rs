@@ -204,6 +204,25 @@ async fn find_or_create_user(
         .execute(&mut **tx)
         .await?;
 
+    // Waiting room (M5): with the setting on, a brand-new user waits for admin
+    // approval instead of joining directly. The bootstrap admin is never held.
+    if existing_users > 0 {
+        let waiting_room: Option<String> =
+            sqlx::query("SELECT value FROM settings WHERE key = 'waiting_room'")
+                .fetch_optional(&mut **tx)
+                .await?
+                .map(|r| r.get("value"));
+        if waiting_room.as_deref() == Some("1") {
+            sqlx::query(
+                "INSERT INTO pending_users (user_id, requested_at, status) VALUES (?, ?, 'pending')",
+            )
+            .bind(user_id as i64)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+
     Ok((user_id as u64, false))
 }
 
@@ -447,5 +466,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not authorized"));
+    }
+
+    #[tokio::test]
+    async fn the_waiting_room_holds_new_users_pending() {
+        let (_tmp, pool) = test_pool().await;
+        // Turn the waiting room on.
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('waiting_room', '1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The bootstrap admin is never pending.
+        let d1 = Device::new();
+        let (admin_id, _) = authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+            .await
+            .unwrap();
+        let pending: i64 = sqlx::query("SELECT COUNT(*) AS n FROM pending_users")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(pending, 0, "the bootstrap admin is not pending");
+
+        // A second, unrelated user arrives while the waiting room is on: held.
+        let d2 = Device::new();
+        let (user2, _) = authenticate_device(&pool, &d2.public, &[genesis(&d2)])
+            .await
+            .unwrap();
+        assert_ne!(user2, admin_id);
+        let row = sqlx::query("SELECT status FROM pending_users WHERE user_id = ?")
+            .bind(user2 as i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let status: String = row.get("status");
+        assert_eq!(status, "pending", "the new user awaits approval");
+
+        // Their role is the baseline member, not admin.
+        let role: String = sqlx::query(
+            "SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?",
+        )
+        .bind(user2 as i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get("name");
+        assert_eq!(role, "member");
     }
 }
