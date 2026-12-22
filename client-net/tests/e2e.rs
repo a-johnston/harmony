@@ -1,0 +1,88 @@
+//! End-to-end: drive a client-lib `Connection` (through the desktop transport)
+//! against a live Harmony server, proving the whole client path works: the
+//! device-key handshake, the reconnect summary, channel creation/listing,
+//! sending a message, and reading it back from history.
+
+use std::time::Duration;
+
+use anyhow::Result;
+use harmony_client_lib::{setup_device, ConnectionEvent};
+use harmony_client_net::DesktopConnection;
+use harmony_server::{db::Db, AppState};
+use sqlx::sqlite::SqliteConnectOptions;
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+
+/// How long to wait for any single step, so a hang fails loudly instead of
+/// stalling the suite.
+const STEP: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn a_client_connects_lists_creates_and_sends_over_a_live_server() -> Result<()> {
+    // A fresh temp DB and a server on an ephemeral port.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let state = AppState::new(db.clone(), 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    // Connect a client with a fresh device; connect completes the handshake.
+    let device = setup_device(b"a client-net e2e secret");
+    let mut client = timeout(STEP, DesktopConnection::connect(addr, device))
+        .await
+        .expect("connect timed out")?;
+    assert_ne!(client.user_id(), 0, "the server assigned a user id");
+
+    // The reconnect summary arrives right after the handshake; a fresh server
+    // has no channels yet.
+    match timeout(STEP, client.next_event())
+        .await
+        .expect("next_event timed out")?
+    {
+        ConnectionEvent::SyncSummaryReceived { channels } => {
+            assert!(channels.is_empty(), "a fresh server has no channels");
+        }
+        other => panic!("expected SyncSummaryReceived, got {other:?}"),
+    }
+
+    // Create a channel.
+    let channel = timeout(STEP, client.create_channel("text", "general"))
+        .await
+        .expect("create_channel timed out")?;
+    assert_eq!(channel.name.as_deref(), Some("general"));
+    assert_eq!(channel.kind, "text");
+
+    // List channels; the new one is there.
+    let channels = timeout(STEP, client.list_channels())
+        .await
+        .expect("list_channels timed out")?;
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].id, channel.id);
+
+    // Send a message; the server assigns its seqs and the call returns them.
+    let receipt = timeout(
+        STEP,
+        client.send_message(channel.id, "hello from the client"),
+    )
+    .await
+    .expect("send_message timed out")?;
+    assert_eq!(receipt.position_seq, 1, "first message gets position 1");
+    assert_eq!(receipt.revision_seq, 1, "first message gets revision 1");
+
+    // The message is visible in history.
+    let history = timeout(STEP, client.fetch_history(channel.id, 0, 10))
+        .await
+        .expect("fetch_history timed out")?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "hello from the client");
+    assert_eq!(history[0].author, client.user_id());
+
+    Ok(())
+}
