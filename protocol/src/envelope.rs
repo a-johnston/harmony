@@ -62,13 +62,13 @@ pub enum Frame {
         signature: Vec<u8>,
     },
     // ---- client -> server: channel management ----
-    /// List the channels the client can see. Visibility is open for now (no role
-    /// gating until M5), so this returns every channel.
+    /// List the channels the client can see. Per-channel visibility gating is
+    /// deferred, so this returns every channel.
     ListChannels {
         request_id: RequestId,
     },
-    /// Create a channel. Authorization gating lands with roles (M5); for now any
-    /// connected user may create. `kind` is 'text' (voice/dm arrive later).
+    /// Create a channel, gated server-wide by `MANAGE_CHANNELS`. `kind` is
+    /// 'text' (voice/dm arrive later).
     CreateChannel {
         request_id: RequestId,
         kind: String,

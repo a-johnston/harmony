@@ -372,8 +372,8 @@ impl Db {
         Ok(())
     }
 
-    /// Create a channel. (Authorization gating lands with roles in M5; this is
-    /// the data-layer operation.) Returns the new channel id.
+    /// Create a channel — the data-layer operation; authorization gating lives
+    /// at the protocol layer. Returns the new channel id.
     pub async fn create_channel(&self, kind: &str, name: &str) -> Result<ChannelId> {
         let now = now_millis();
         let id = sqlx::query("INSERT INTO channels (kind, name, created_at) VALUES (?, ?, ?)")
@@ -386,8 +386,8 @@ impl Db {
         Ok(id as u64)
     }
 
-    /// All channels, in id order. Visibility gating lands with roles (M5); until
-    /// then every connected user sees every channel.
+    /// All channels, in id order. Per-channel visibility gating is deferred;
+    /// every connected user sees every channel.
     pub async fn list_channels(&self) -> Result<Vec<ChannelInfo>> {
         let rows = sqlx::query("SELECT id, kind, name FROM channels ORDER BY id ASC")
             .fetch_all(&self.pool)

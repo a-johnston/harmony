@@ -46,8 +46,8 @@ pub struct Message {
     pub edited_at: Option<i64>,
 }
 
-/// A channel as the client sees it. Visibility gating lands with roles (M5);
-/// until then every connected user sees every channel.
+/// A channel as the client sees it. Per-channel visibility gating is deferred;
+/// every connected user sees every channel.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChannelInfo {
     pub id: ChannelId,
