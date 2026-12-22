@@ -20,6 +20,10 @@ pub struct Device {
     genesis: IdentityEvent,
     /// The device's current head: the event its next commit extends.
     head: EventHash,
+    /// The device's subsequent identity events (pairings, un-pairs, root
+    /// transfers), in the order they were recorded, not including the genesis.
+    /// Presented to the server as the device's identity chain on connect.
+    history: Vec<IdentityEvent>,
 }
 
 impl Device {
@@ -41,6 +45,12 @@ impl Device {
     /// The device's current head — the event its next commit extends.
     pub fn head(&self) -> &EventHash {
         &self.head
+    }
+
+    /// Sign an auth-handshake challenge nonce with the device key. The server
+    /// verifies this against the device's public key to prove possession.
+    pub fn sign_challenge(&self, nonce: &[u8]) -> Vec<u8> {
+        harmony_crypto::sign(&self.signing_key, nonce)
     }
 
     /// Sign an un-pair of `target`, chained off the device's current head.
@@ -99,12 +109,25 @@ impl Device {
         )
     }
 
-    /// Record that `event` is now the device's latest event, advancing the head.
+    /// Record that `event` is now the device's latest event, advancing the head
+    /// and appending it to the device's history.
     ///
     /// Call this once an event the device produced (or accepted) is part of its
-    /// history, so the next commit chains off it.
+    /// history, so the next commit chains off it and the event is presented to
+    /// the server on connect.
     pub fn record_event(&mut self, event: &IdentityEvent) {
         self.head = event.event_hash();
+        self.history.push(event.clone());
+    }
+
+    /// The device's full identity chain: its genesis followed by its recorded
+    /// events, in order. This is what the device presents to the server as its
+    /// identity chain when it connects.
+    pub fn identity_chain(&self) -> Vec<IdentityEvent> {
+        let mut chain = Vec::with_capacity(self.history.len() + 1);
+        chain.push(self.genesis.clone());
+        chain.extend(self.history.iter().cloned());
+        chain
     }
 }
 
@@ -130,6 +153,7 @@ pub fn setup_device(secret: &[u8]) -> Device {
         transfer_public,
         genesis,
         head,
+        history: Vec::new(),
     }
 }
 
@@ -259,5 +283,30 @@ mod tests {
             }
             other => panic!("expected a root transfer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn identity_chain_is_genesis_plus_recorded_events() {
+        let mut device = setup_device(b"a device secret");
+        assert_eq!(device.identity_chain(), vec![device.genesis().clone()]);
+
+        let event = device.sign_unpair(vec![9u8; harmony_crypto::PUBLIC_KEY_LEN]);
+        device.record_event(&event);
+        let chain = device.identity_chain();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], *device.genesis());
+        assert_eq!(chain[1], event);
+    }
+
+    #[test]
+    fn sign_challenge_produces_a_verifiable_signature() {
+        let device = setup_device(b"a device secret");
+        let nonce = [7u8; 32];
+        let signature = device.sign_challenge(&nonce);
+        assert!(harmony_crypto::verify(
+            device.public_key(),
+            &nonce,
+            &signature
+        ));
     }
 }
