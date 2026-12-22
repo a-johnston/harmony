@@ -594,7 +594,8 @@ async fn a_voice_member_is_removed_when_their_connection_drops() {
     let mut b = TestClient::connect(addr).await.expect("connect B");
     let b_id = b.user_id;
 
-    // Both join. A consumes its own join, then B's, so the server has definitely
+    // Both join. A consumes the two join broadcasts — in either order, since
+    // the server's two connection tasks race — so the server has definitely
     // recorded B before B disconnects.
     a.send(&Frame::VoiceJoin {
         request_id: 1,
@@ -608,20 +609,21 @@ async fn a_voice_member_is_removed_when_their_connection_drops() {
     })
     .await
     .expect("send");
-    a.recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
-        .await
-        .expect("A's own join");
-    let b_join = a
-        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
-        .await
-        .expect("B's join");
-    assert!(
-        matches!(
-            b_join,
-            Frame::Event(Event::VoiceMemberJoined { user_id, .. }) if user_id == b_id
-        ),
-        "the second join is B's"
-    );
+    let mut joined = Vec::new();
+    for _ in 0..2 {
+        match a
+            .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+            .await
+            .expect("recv join")
+        {
+            Frame::Event(Event::VoiceMemberJoined { user_id, .. }) => joined.push(user_id),
+            _ => unreachable!(),
+        }
+    }
+    joined.sort_unstable();
+    let mut expected = vec![a.user_id, b_id];
+    expected.sort_unstable();
+    assert_eq!(joined, expected, "A observed both joins");
 
     // B's connection drops. The server must remove B from the voice channel and
     // tell A, so no ghost member remains. Bounded so a missed detection fails
