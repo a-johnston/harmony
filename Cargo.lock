@@ -787,8 +787,11 @@ dependencies = [
 name = "harmony-client-lib"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "harmony-crypto",
  "harmony-identity",
+ "serde",
+ "sha2",
 ]
 
 [[package]]

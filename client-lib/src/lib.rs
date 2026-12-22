@@ -10,5 +10,7 @@
 //! and renders results. Nothing security-bearing lives in the front end.
 
 mod device;
+mod pairing;
 
 pub use device::{setup_device, Device};
+pub use pairing::{PairingError, PairingSession, PeerInfo, RootChoice};

@@ -90,6 +90,15 @@ impl Device {
         }
     }
 
+    /// This device's two signatures over a pairing merge-commit's signing bytes:
+    /// its device-key signature, then its transfer-key signature.
+    pub fn sign_pairing(&self, signing: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        (
+            harmony_crypto::sign(&self.signing_key, signing),
+            harmony_crypto::sign(&self.transfer_key, signing),
+        )
+    }
+
     /// Record that `event` is now the device's latest event, advancing the head.
     ///
     /// Call this once an event the device produced (or accepted) is part of its
