@@ -1,0 +1,17 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+# The dioxus front end: a thin shell over client-net/client-lib. All protocol
+# and connection logic lives in those crates; this crate only moves frames and
+# renders events.
+
+[dependencies]
+dioxus = { version = "0.7", features = ["desktop"] }
+harmony-client-net = { path = "../client-net" }
+harmony-client-lib = { path = "../client-lib" }
+harmony-protocol = { path = "../protocol" }
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
