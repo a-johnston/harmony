@@ -641,3 +641,84 @@ async fn a_voice_member_is_removed_when_their_connection_drops() {
         Err(_) => panic!("server did not report B's removal within the timeout"),
     }
 }
+
+#[tokio::test]
+async fn channel_rpcs_and_the_reconnect_summary_work_end_to_end() {
+    // A fresh DB with no channels.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+
+    // Start the server on an ephemeral port.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db.clone(), 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    // A fresh client: the summary it receives on connect is empty.
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    assert!(a.sync_summary.is_empty(), "a fresh server has no channels");
+
+    // CreateChannel -> ChannelCreated, reported back to the requester.
+    a.send(&Frame::CreateChannel {
+        request_id: 1,
+        kind: "text".into(),
+        name: "general".into(),
+    })
+    .await
+    .expect("send CreateChannel");
+    let channel_id = match a
+        .recv_until(|f| matches!(f, Frame::ChannelCreated { request_id: 1, .. }))
+        .await
+        .expect("recv ChannelCreated")
+    {
+        Frame::ChannelCreated { channel, .. } => channel.id,
+        _ => unreachable!(),
+    };
+
+    // ListChannels -> ChannelsOk, including the new channel.
+    a.send(&Frame::ListChannels { request_id: 2 })
+        .await
+        .expect("send ListChannels");
+    match a
+        .recv_until(|f| matches!(f, Frame::ChannelsOk { request_id: 2, .. }))
+        .await
+        .expect("recv ChannelsOk")
+    {
+        Frame::ChannelsOk { channels, .. } => {
+            assert_eq!(channels.len(), 1, "only the channel just created");
+            assert_eq!(channels[0].id, channel_id);
+            assert_eq!(channels[0].name.as_deref(), Some("general"));
+        }
+        _ => unreachable!(),
+    }
+
+    // Send a message so the channel has a position to report.
+    a.send(&Frame::Send {
+        request_id: 3,
+        channel_id,
+        content: "hello".into(),
+    })
+    .await
+    .expect("send");
+    a.recv_until(|f| matches!(f, Frame::SendOk { request_id: 3, .. }))
+        .await
+        .expect("recv SendOk");
+
+    // A device reconnecting gets a summary reflecting the channel: latest
+    // position 1 (the one message), and no read recorded yet.
+    let b = TestClient::connect(addr).await.expect("connect B");
+    let summary = b
+        .sync_summary
+        .iter()
+        .find(|s| s.channel_id == channel_id)
+        .expect("the channel is in B's summary");
+    assert_eq!(summary.latest_position, 1, "one message was sent");
+    assert_eq!(summary.last_read, None, "B has not read this channel");
+}
