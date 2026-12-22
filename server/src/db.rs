@@ -56,7 +56,9 @@ impl Db {
 
     /// Connect with explicit options and apply the schema.
     pub async fn from_options(options: SqliteConnectOptions) -> Result<Self> {
-        let pool = SqlitePool::connect_with(options)
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
             .await
             .context("connect SQLite")?;
         sqlx::raw_sql(SCHEMA)
