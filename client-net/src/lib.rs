@@ -58,8 +58,13 @@ pub(crate) fn correlated_request_id(event: &ConnectionEvent) -> Option<RequestId
 mod desktop;
 #[cfg(feature = "wasm")]
 mod wasm;
+// The file-based pairing exchange needs a filesystem, so it is native-only.
+#[cfg(not(target_arch = "wasm32"))]
+mod pairing;
 
 #[cfg(feature = "desktop")]
 pub use desktop::DesktopConnection;
+#[cfg(not(target_arch = "wasm32"))]
+pub use pairing::{read_blob, write_blob, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB};
 #[cfg(feature = "wasm")]
 pub use wasm::WebConnection;
