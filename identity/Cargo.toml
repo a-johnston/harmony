@@ -1,0 +1,19 @@
+[package]
+name = "harmony-identity"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+# The identity validation kernel: device authorization history as a hash-chained
+# event log, folded to the set of devices a server associates with a user.
+#
+# Deliberately pure — no sqlx, no tokio, no application logic — so the security-
+# critical fold can be analyzed and tested in isolation (DESIGN.md -> Identity;
+# the M4 ledger). The server's key-server silo calls into this crate; it does not
+# embed the fold.
+
+[dependencies]
+harmony-crypto = { path = "../crypto" }
+serde = { workspace = true }
+bincode = { workspace = true }
+sha2 = "0.11"

@@ -770,6 +770,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-identity"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "harmony-crypto",
+ "serde",
+ "sha2",
+]
+
+[[package]]
 name = "harmony-media"
 version = "0.1.0"
 dependencies = [
