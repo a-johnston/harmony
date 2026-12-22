@@ -100,6 +100,30 @@ pub struct PendingUser {
     pub requested_at: i64,
 }
 
+/// One row of the server's append-only audit log (M5 moderation). `id` is the
+/// global monotonic sequence; `actor` is who acted (none for system events),
+/// `target` the affected user/message/channel/role where the kind has one,
+/// and `detail` a kind-specific human-readable note. See DESIGN.md -> Data
+/// model -> `events`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditEvent {
+    pub id: u64,
+    pub kind: String,
+    pub actor: Option<UserId>,
+    pub target: Option<u64>,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+/// An active ban (M5 moderation).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BanInfo {
+    pub user_id: UserId,
+    pub banned_by: UserId,
+    pub banned_at: i64,
+    pub reason: String,
+}
+
 /// A change since a revision cursor, returned by gap-fill. The client applies
 /// each to its local view keyed by message id; applying is idempotent and
 /// order-independent.

@@ -24,7 +24,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 pub use envelope::{decode, encode, Frame};
 pub use types::{
-    Change, ChannelId, ChannelInfo, ChannelSummary, DevicePublicKey, Event, EventHash,
-    IdentityEvent, InviteInfo, Message, MessageId, PendingUser, PositionSeq, RequestId,
+    AuditEvent, BanInfo, Change, ChannelId, ChannelInfo, ChannelSummary, DevicePublicKey, Event,
+    EventHash, IdentityEvent, InviteInfo, Message, MessageId, PendingUser, PositionSeq, RequestId,
     RevisionSeq, RoleId, RoleInfo, SdpKind, SignalPayload, TransferCommitment, UserId,
 };

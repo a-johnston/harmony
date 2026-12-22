@@ -171,6 +171,69 @@ pub enum Frame {
         code: String,
     },
 
+    // ---- client -> server: moderation (M5) ----
+    /// Delete a message. The author may delete their own; `MODERATE` may
+    /// delete anyone's. The delete is a tombstone: history filters it and
+    /// gap-fill replays it as a `Change::Deleted`.
+    DeleteMessage {
+        request_id: RequestId,
+        message_id: MessageId,
+    },
+    /// Disconnect a user. Gated by `MODERATE`; neither the admin nor the
+    /// actor themself may be kicked. A kick is not a ban: the user may
+    /// reconnect.
+    KickUser {
+        request_id: RequestId,
+        user_id: UserId,
+    },
+    /// Ban a user: their connection drops and they are refused at the
+    /// handshake until unbanned. Gated by `MODERATE`; the admin and the actor
+    /// themself may not be banned.
+    BanUser {
+        request_id: RequestId,
+        user_id: UserId,
+        reason: String,
+    },
+    /// Lift a ban. Gated by `ADMIN`.
+    UnbanUser {
+        request_id: RequestId,
+        user_id: UserId,
+    },
+    /// List the active bans. Gated by `ADMIN`.
+    ListBans {
+        request_id: RequestId,
+    },
+    /// Mute a user server-wide: their `Send` RPCs are refused until the mute
+    /// expires (or is lifted). `duration_ms` of `None` mutes indefinitely.
+    /// Gated by `MODERATE`; the admin and the actor themself may not be muted.
+    MuteUser {
+        request_id: RequestId,
+        user_id: UserId,
+        duration_ms: Option<i64>,
+    },
+    /// Lift a mute. Gated by `ADMIN`.
+    UnmuteUser {
+        request_id: RequestId,
+        user_id: UserId,
+    },
+    /// Report a user to the moderators: the report lands in the audit log
+    /// (`user.reported`) for the moderation view. Any approved user may
+    /// report; a user may not report themself.
+    ReportUser {
+        request_id: RequestId,
+        user_id: UserId,
+        reason: String,
+    },
+    /// Page the audit log, newest first, for the moderation view. A
+    /// `before_id` of 0 means "start from the latest and page backwards";
+    /// the response is ordered by id ascending, mirroring `History`.
+    /// Gated by `MODERATE`.
+    ListAuditEvents {
+        request_id: RequestId,
+        before_id: u64,
+        limit: u32,
+    },
+
     // ---- client -> server: voice channel membership ----
     /// Join a voice channel. Speak/membership gating is a stub until M5, so this
     /// currently succeeds for any channel id; the server records membership and
@@ -258,6 +321,16 @@ pub enum Frame {
     PendingUsersOk {
         request_id: RequestId,
         users: Vec<PendingUser>,
+    },
+    /// A page of the audit log, in response to `ListAuditEvents`.
+    AuditEventsOk {
+        request_id: RequestId,
+        events: Vec<AuditEvent>,
+    },
+    /// The active bans, in response to `ListBans`.
+    BansOk {
+        request_id: RequestId,
+        bans: Vec<BanInfo>,
     },
     /// Error for an RPC, or a connection-level failure.
     Error {
@@ -471,6 +544,76 @@ mod tests {
                 users: vec![PendingUser {
                     user_id: 7,
                     requested_at: 1_000,
+                }],
+            },
+        ] {
+            assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn moderation_frames_round_trip() {
+        for frame in [
+            Frame::DeleteMessage {
+                request_id: 1,
+                message_id: 2,
+            },
+            Frame::KickUser {
+                request_id: 3,
+                user_id: 4,
+            },
+            Frame::BanUser {
+                request_id: 5,
+                user_id: 6,
+                reason: "spam".into(),
+            },
+            Frame::UnbanUser {
+                request_id: 7,
+                user_id: 8,
+            },
+            Frame::ListBans { request_id: 9 },
+            Frame::MuteUser {
+                request_id: 10,
+                user_id: 11,
+                duration_ms: Some(60_000),
+            },
+            Frame::MuteUser {
+                request_id: 12,
+                user_id: 13,
+                duration_ms: None,
+            },
+            Frame::UnmuteUser {
+                request_id: 14,
+                user_id: 15,
+            },
+            Frame::ReportUser {
+                request_id: 16,
+                user_id: 17,
+                reason: "harassment".into(),
+            },
+            Frame::ListAuditEvents {
+                request_id: 18,
+                before_id: 0,
+                limit: 50,
+            },
+            Frame::AuditEventsOk {
+                request_id: 19,
+                events: vec![AuditEvent {
+                    id: 1,
+                    kind: "message.sent".into(),
+                    actor: Some(7),
+                    target: Some(3),
+                    detail: "channel 2".into(),
+                    created_at: 1_000,
+                }],
+            },
+            Frame::BansOk {
+                request_id: 20,
+                bans: vec![BanInfo {
+                    user_id: 7,
+                    banned_by: 1,
+                    banned_at: 1_000,
+                    reason: "spam".into(),
                 }],
             },
         ] {
