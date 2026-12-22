@@ -23,22 +23,60 @@ pub struct TestClient {
     stream: SplitStream,
     /// The authenticated user id, as assigned by the server.
     pub user_id: u64,
+    /// The folded identity state from the handshake: the current root and the
+    /// device keys the server associates with the user.
+    pub identity_root: Vec<u8>,
+    pub identity_authorized: Vec<Vec<u8>>,
     /// Held so the client *could* re-sign, though the handshake is one-shot.
     #[allow(dead_code)]
     signing_key: DeviceSigningKey,
 }
 
 impl TestClient {
-    /// Connect to `addr` speaking the current [`PROTOCOL_VERSION`].
+    /// Connect to `addr` speaking the current [`PROTOCOL_VERSION`] with a fresh
+    /// single-device identity (a lone genesis).
     pub async fn connect(addr: SocketAddr) -> Result<TestClient> {
         Self::connect_with_version(addr, PROTOCOL_VERSION).await
     }
 
-    /// Connect to `addr` declaring `version` as the wire protocol version. The
-    /// handshake is identical to [`connect`](Self::connect) but the declared
-    /// version differs, so a test can exercise version negotiation: a mismatched
-    /// version is rejected by the server and this returns `Err`.
+    /// Connect with a fresh device at a specific protocol version. The declared
+    /// version differs from [`connect`](Self::connect), so a test can exercise
+    /// version negotiation: a mismatched version is rejected and this returns
+    /// `Err`.
     pub async fn connect_with_version(addr: SocketAddr, version: u32) -> Result<TestClient> {
+        let signing_key = generate_signing_key();
+        let public_key = public_key_bytes(&signing_key);
+        // A lone genesis is the whole chain for a single-device test client. The
+        // transfer commitment is a dummy — the server stores it but nothing here
+        // verifies a transfer signature.
+        let genesis = IdentityEvent::Genesis {
+            device_key: public_key,
+            transfer_commitment: vec![0; 32],
+        };
+        Self::handshake(addr, version, signing_key, vec![genesis]).await
+    }
+
+    /// Connect with a specific device identity and identity chain, so a test can
+    /// present a paired / unpaired / root-transferred history. The chain must be
+    /// consistent with `signing_key` (its genesis or an authorizing event names
+    /// the key the server authenticates).
+    pub async fn connect_with_identity(
+        addr: SocketAddr,
+        signing_key: DeviceSigningKey,
+        chain: Vec<IdentityEvent>,
+    ) -> Result<TestClient> {
+        Self::handshake(addr, PROTOCOL_VERSION, signing_key, chain).await
+    }
+
+    /// Run the handshake: connect, read the challenge, send `Auth` (signing the
+    /// nonce with `signing_key`) and the `IdentityChain`, then read `AuthOk` and
+    /// the folded `IdentityState`.
+    async fn handshake(
+        addr: SocketAddr,
+        version: u32,
+        signing_key: DeviceSigningKey,
+        chain: Vec<IdentityEvent>,
+    ) -> Result<TestClient> {
         let (ws, _) = connect_async(format!("ws://{addr}"))
             .await
             .context("connect websocket")?;
@@ -50,14 +88,13 @@ impl TestClient {
             other => bail!("expected Challenge, got {other:?}"),
         };
 
-        // client -> Auth (signed with a fresh device key)
-        let signing_key = generate_signing_key();
+        // client -> Auth (signed with the device key)
         let public_key = public_key_bytes(&signing_key);
         let signature = sign(&signing_key, &nonce);
         sink.send(Message::Binary(
             encode(&Frame::Auth {
                 version,
-                public_key: public_key.clone(),
+                public_key,
                 signature,
             })
             .into(),
@@ -65,19 +102,9 @@ impl TestClient {
         .await
         .context("send auth")?;
 
-        // client -> IdentityChain: a lone genesis for the test device. A real
-        // client presents its full history; these tests are single-device, so
-        // the genesis is the whole chain. The transfer commitment is a dummy —
-        // the server stores it but nothing verifies a transfer signature here.
-        let genesis = IdentityEvent::Genesis {
-            device_key: public_key,
-            transfer_commitment: vec![0; 32],
-        };
+        // client -> IdentityChain
         sink.send(Message::Binary(
-            encode(&Frame::IdentityChain {
-                events: vec![genesis],
-            })
-            .into(),
+            encode(&Frame::IdentityChain { events: chain }).into(),
         ))
         .await
         .context("send identity chain")?;
@@ -87,8 +114,8 @@ impl TestClient {
             Frame::AuthOk { user_id, .. } => user_id,
             other => bail!("expected AuthOk, got {other:?}"),
         };
-        match next_frame(&mut stream).await? {
-            Frame::IdentityState { .. } => {}
+        let (identity_root, identity_authorized) = match next_frame(&mut stream).await? {
+            Frame::IdentityState { root, authorized } => (root, authorized),
             other => bail!("expected IdentityState, got {other:?}"),
         };
 
@@ -96,6 +123,8 @@ impl TestClient {
             sink,
             stream,
             user_id,
+            identity_root,
+            identity_authorized,
             signing_key,
         })
     }

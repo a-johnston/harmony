@@ -228,8 +228,13 @@ async fn handshake(
     };
 
     // ---- fold the chain and resolve the user (key-server silo) ----
+    // A validation failure is reported like the other handshake failures (a
+    // correlated Error frame), not just a closed socket.
     let (user_id, identity) =
-        crate::keyserver::authenticate_device(state.db.pool(), &public_key, &chain).await?;
+        match crate::keyserver::authenticate_device(state.db.pool(), &public_key, &chain).await {
+            Ok(resolved) => resolved,
+            Err(e) => return Err(fail_handshake(sink, format!("identity rejected: {e}")).await),
+        };
     Ok((user_id, public_key, identity))
 }
 
