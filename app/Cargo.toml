@@ -7,11 +7,38 @@ license = "AGPL-3.0-only"
 # The dioxus front end: a thin shell over client-net/client-lib. All protocol
 # and connection logic lives in those crates; this crate only moves frames and
 # renders events.
+#
+# One codebase, two targets (PLAN.md -> "dioxus (desktop + web/WASM), sharing
+# one codebase"). `DesktopConnection` and `WebConnection` expose the same API,
+# so the UI in `src/main.rs` is shared and only the connection bootstrap and the
+# channel/select primitives are cfg'd: the desktop feature runs on tokio, the
+# web feature on the wasm single-thread executor (which has no `tokio::select!`).
+#
+#   desktop (default): cargo run -p app
+#   web:               cd app && trunk serve --no-default-features --features web
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop", "dep:tokio", "harmony-client-net/desktop"]
+web = [
+    "dioxus/web",
+    "harmony-client-net/wasm",
+    "dep:futures-channel",
+    "dep:futures-util",
+]
 
 [dependencies]
-dioxus = { version = "0.7", features = ["desktop"] }
-harmony-client-net = { path = "../client-net" }
+dioxus = { version = "0.7" }
+harmony-client-net = { path = "../client-net", default-features = false }
 harmony-client-lib = { path = "../client-lib" }
 harmony-protocol = { path = "../protocol" }
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# Desktop transport + executor.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
+
+# Web transport plumbing: the command channel and the select!/StreamExt the
+# wasm event loop needs (tokio is not available there). Spawning uses dioxus's
+# own `spawn` (no `Send` bound), so no wasm-bindgen-futures dep is needed here.
+futures-channel = { version = "0.3", optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
