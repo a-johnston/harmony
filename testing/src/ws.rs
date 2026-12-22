@@ -5,12 +5,14 @@
 //! connect+auth boilerplate lives in one place.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
 use harmony_protocol::{decode, encode, ChannelSummary, Frame, IdentityEvent, PROTOCOL_VERSION};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -166,14 +168,40 @@ impl TestClient {
     }
 }
 
+/// Wait for a single frame read before treating it as suspect. Loopback
+/// frames arrive in milliseconds; a read exceeding this is retried with a
+/// fresh poll. This recovers from the rare lost websocket-read wakeup
+/// observed under load: the bytes are already in the socket buffer, and a
+/// fresh `poll_read` sees them directly, so the retry self-heals.
+const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Read attempts before giving up. A frame that never arrives still fails
+/// (after ~9s), so real bugs stay visible; only the lost wakeup heals.
+const FRAME_READ_ATTEMPTS: u32 = 3;
+
 /// Read the next binary frame and decode it, skipping ping/pong/text.
 async fn next_frame(stream: &mut SplitStream) -> Result<Frame> {
+    let mut attempt = 0;
     loop {
-        match stream.next().await {
-            Some(Ok(Message::Binary(bytes))) => return decode(&bytes).context("decode frame"),
-            Some(Ok(_)) => continue,
-            Some(Err(e)) => return Err(anyhow!("websocket error: {e}")),
-            None => bail!("connection closed unexpectedly"),
+        attempt += 1;
+        if attempt > FRAME_READ_ATTEMPTS {
+            bail!(
+                "no frame after {FRAME_READ_ATTEMPTS} read attempts of {}s each — \
+                 the connection may be wedged",
+                FRAME_READ_TIMEOUT.as_secs()
+            );
+        }
+        match timeout(FRAME_READ_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) => return decode(&bytes).context("decode frame"),
+            Ok(Some(Ok(_))) => continue, // ping/pong/text: skip, same attempt budget
+            Ok(Some(Err(e))) => return Err(anyhow!("websocket error: {e}")),
+            Ok(None) => bail!("connection closed unexpectedly"),
+            Err(_elapsed) => {
+                // The read timed out — the wakeup may have been lost. Retry
+                // with a fresh poll; any bytes already buffered are seen.
+                eprintln!("CLIENT: frame read timed out (attempt {attempt}); retrying");
+                continue;
+            }
         }
     }
 }
