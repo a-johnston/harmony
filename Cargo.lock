@@ -796,6 +796,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-client-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "harmony-client-lib",
+ "harmony-protocol",
+ "harmony-server",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "harmony-crypto"
 version = "0.1.0"
 dependencies = [

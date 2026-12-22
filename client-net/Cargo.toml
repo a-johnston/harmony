@@ -1,0 +1,25 @@
+[package]
+name = "harmony-client-net"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+# Desktop transport for the frontend-agnostic Harmony client library. Drives
+# harmony-client-lib's pure `Connection` state machine over a WebSocket, so a
+# front end (dioxus or otherwise) is a thin shell that only moves frames and
+# renders events. Kept separate from client-lib so the library stays pure (no
+# I/O, no async); the platform layer owns the socket. The same synchronous
+# `Connection` core can drive a browser WebSocket on web.
+
+[dependencies]
+harmony-client-lib = { path = "../client-lib" }
+harmony-protocol = { path = "../protocol" }
+anyhow = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-tungstenite = "0.30"
+
+[dev-dependencies]
+harmony-server = { path = "../server" }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
+tempfile = "3"
