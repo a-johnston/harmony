@@ -102,6 +102,75 @@ pub enum Frame {
         position_seq: PositionSeq,
     },
 
+    // ---- client -> server: administration (M5) ----
+    /// List the server's roles. Informational: any approved user may list them
+    /// (the permission layout is not secret; see DESIGN.md -> Administration).
+    ListRoles {
+        request_id: RequestId,
+    },
+    /// Grant `role_id` to `user_id`. Gated by `MANAGE_ROLES` and the
+    /// edit-below-highest rule: an actor may only grant roles strictly below
+    /// their own highest position, so the admin role itself can never be
+    /// granted. Effective on the target's next connect (permissions load once
+    /// per connection).
+    GrantRole {
+        request_id: RequestId,
+        user_id: UserId,
+        role_id: RoleId,
+    },
+    /// Revoke `role_id` from `user_id` (same gating as `GrantRole`). Revoking
+    /// one's own highest role is impossible under that rule, which is what
+    /// keeps the single admin from demoting themselves.
+    RevokeRole {
+        request_id: RequestId,
+        user_id: UserId,
+        role_id: RoleId,
+    },
+    /// Create an invite code others can redeem to join. `max_uses` / `ttl_ms`
+    /// of `None` mean unlimited uses / no expiry. Gated by `CREATE_INVITES`.
+    CreateInvite {
+        request_id: RequestId,
+        max_uses: Option<u32>,
+        ttl_ms: Option<i64>,
+    },
+    /// List the active (non-revoked) invite codes. Gated by `CREATE_INVITES`.
+    ListInvites {
+        request_id: RequestId,
+    },
+    /// Revoke an invite code. Only the code's creator — or an admin — may.
+    RevokeInvite {
+        request_id: RequestId,
+        code: String,
+    },
+    /// List the users awaiting approval in the waiting room. Gated by `ADMIN`.
+    ListPendingUsers {
+        request_id: RequestId,
+    },
+    /// Approve a pending (or previously rejected) user: they regain access at
+    /// once. Gated by `ADMIN`.
+    ApproveUser {
+        request_id: RequestId,
+        user_id: UserId,
+    },
+    /// Reject a user awaiting approval: the account stays blocked and cannot
+    /// redeem invites back in. Gated by `ADMIN`.
+    RejectUser {
+        request_id: RequestId,
+        user_id: UserId,
+    },
+    /// Toggle the waiting room: while on, brand-new users await admin approval
+    /// instead of joining directly. Gated by `ADMIN`.
+    SetWaitingRoom {
+        request_id: RequestId,
+        enabled: bool,
+    },
+    /// Redeem an invite code. Any connected user may redeem; a valid code
+    /// lifts a pending user into the server. A rejected account cannot.
+    RedeemInvite {
+        request_id: RequestId,
+        code: String,
+    },
+
     // ---- client -> server: voice channel membership ----
     /// Join a voice channel. Speak/membership gating is a stub until M5, so this
     /// currently succeeds for any channel id; the server records membership and
@@ -169,6 +238,26 @@ pub enum Frame {
     VoiceMembersOk {
         request_id: RequestId,
         members: Vec<UserId>,
+    },
+    /// The server's roles, in response to `ListRoles`.
+    RolesOk {
+        request_id: RequestId,
+        roles: Vec<RoleInfo>,
+    },
+    /// The newly created invite, in response to `CreateInvite`.
+    InviteCreated {
+        request_id: RequestId,
+        invite: InviteInfo,
+    },
+    /// The active invite codes, in response to `ListInvites`.
+    InvitesOk {
+        request_id: RequestId,
+        invites: Vec<InviteInfo>,
+    },
+    /// The users awaiting approval, in response to `ListPendingUsers`.
+    PendingUsersOk {
+        request_id: RequestId,
+        users: Vec<PendingUser>,
     },
     /// Error for an RPC, or a connection-level failure.
     Error {
@@ -305,6 +394,88 @@ mod tests {
             },
         };
         assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+    }
+
+    #[test]
+    fn administration_frames_round_trip() {
+        for frame in [
+            Frame::ListRoles { request_id: 1 },
+            Frame::GrantRole {
+                request_id: 2,
+                user_id: 3,
+                role_id: 4,
+            },
+            Frame::RevokeRole {
+                request_id: 5,
+                user_id: 6,
+                role_id: 7,
+            },
+            Frame::CreateInvite {
+                request_id: 8,
+                max_uses: Some(5),
+                ttl_ms: Some(3_600_000),
+            },
+            Frame::CreateInvite {
+                request_id: 9,
+                max_uses: None,
+                ttl_ms: None,
+            },
+            Frame::ListInvites { request_id: 10 },
+            Frame::RevokeInvite {
+                request_id: 11,
+                code: "abc123".into(),
+            },
+            Frame::ListPendingUsers { request_id: 12 },
+            Frame::ApproveUser {
+                request_id: 13,
+                user_id: 14,
+            },
+            Frame::RejectUser {
+                request_id: 15,
+                user_id: 16,
+            },
+            Frame::SetWaitingRoom {
+                request_id: 17,
+                enabled: true,
+            },
+            Frame::RedeemInvite {
+                request_id: 18,
+                code: "def456".into(),
+            },
+            Frame::RolesOk {
+                request_id: 19,
+                roles: vec![RoleInfo {
+                    id: 1,
+                    name: "member".into(),
+                    position: 0,
+                    permissions: 1 << 7 | 1 << 8 | 1 << 9,
+                }],
+            },
+            Frame::InviteCreated {
+                request_id: 20,
+                invite: InviteInfo {
+                    code: "abc123".into(),
+                    creator: 1,
+                    created_at: 1_000,
+                    expires_at: None,
+                    max_uses: Some(5),
+                    uses: 0,
+                },
+            },
+            Frame::InvitesOk {
+                request_id: 21,
+                invites: vec![],
+            },
+            Frame::PendingUsersOk {
+                request_id: 22,
+                users: vec![PendingUser {
+                    user_id: 7,
+                    requested_at: 1_000,
+                }],
+            },
+        ] {
+            assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+        }
     }
 
     #[test]

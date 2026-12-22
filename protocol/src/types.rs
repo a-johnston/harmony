@@ -23,6 +23,9 @@ pub type RevisionSeq = u64;
 /// Correlates an RPC with its response.
 pub type RequestId = u64;
 
+/// A server role (M5 administration).
+pub type RoleId = u64;
+
 // Device-identity types live in the `harmony-identity` crate (the validation
 // kernel that owns the event model). Re-exported here so the wire contract has
 // a single import point for server and client; the definitions are not
@@ -61,6 +64,40 @@ pub struct ChannelSummary {
     pub channel_id: ChannelId,
     pub latest_position: PositionSeq,
     pub last_read: Option<PositionSeq>,
+}
+
+/// A server role as the client sees it (M5 administration). `permissions` is a
+/// `harmony-permissions` bit mask; a user's effective permissions are the union
+/// across the roles they hold. `position` orders roles linearly: the
+/// edit-below-highest rule lets a user modify roles strictly below their own
+/// highest. See DESIGN.md -> Administration.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoleInfo {
+    pub id: RoleId,
+    pub name: String,
+    pub position: i64,
+    pub permissions: u64,
+}
+
+/// An invite code (M5): shareable so others can join, optionally limited by
+/// uses and lifetime. `expires_at` / `max_uses` of `None` mean no expiry /
+/// unlimited uses.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InviteInfo {
+    pub code: String,
+    pub creator: UserId,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+}
+
+/// A user awaiting approval in the waiting room (M5), with the time they
+/// started waiting.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingUser {
+    pub user_id: UserId,
+    pub requested_at: i64,
 }
 
 /// A change since a revision cursor, returned by gap-fill. The client applies
