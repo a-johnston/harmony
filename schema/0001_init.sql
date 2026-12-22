@@ -136,3 +136,18 @@ CREATE TABLE IF NOT EXISTS invites (
     uses       INTEGER NOT NULL DEFAULT 0,
     revoked    INTEGER NOT NULL DEFAULT 0
 );
+
+-- events (M5): the server's append-only audit/moderation log — one global
+-- monotonic sequence, retained in full. Every notable action appends a row:
+-- chat mutations (who sent/deleted what), moderation actions, role changes,
+-- channel CRUD, invites, and admin actions. This is the single complete
+-- stream the moderation log reads, and it is deliberately not pruned
+-- (DESIGN.md -> Data model).
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    actor      INTEGER,
+    target     INTEGER,
+    detail     TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);

@@ -130,6 +130,20 @@ async fn grant_or_revoke(
     match result {
         Ok(()) => {
             sink.send(bin(&Frame::Ack { request_id })).await?;
+            // Audit (best-effort): the action already happened.
+            let _ = state
+                .db
+                .record_event(
+                    if grant {
+                        "role.granted"
+                    } else {
+                        "role.revoked"
+                    },
+                    Some(actor),
+                    Some(target),
+                    &format!("role {role_id}"),
+                )
+                .await;
         }
         Err(e) => reject(sink, request_id, e).await?,
     }
@@ -428,6 +442,7 @@ async fn dispatch(
                     // users see it on their next ListChannels; a NewChannel
                     // broadcast for real-time propagation lands with
                     // roles/membership.
+                    let detail = format!("{kind} '{name}'");
                     let channel = ChannelInfo {
                         id,
                         kind,
@@ -438,6 +453,11 @@ async fn dispatch(
                         channel,
                     }))
                     .await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("channel.created", Some(user_id), Some(id), &detail)
+                        .await;
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }
@@ -466,7 +486,18 @@ async fn dispatch(
                     // Fan out to every subscriber. The sender's own connection
                     // receives it too and dedupes by message id (it already has
                     // the SendOk ack).
+                    let message_id = message.id;
                     let _ = state.events.send(Event::NewMessage(Box::new(message)));
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event(
+                            "message.sent",
+                            Some(user_id),
+                            Some(message_id),
+                            &format!("channel {channel_id}"),
+                        )
+                        .await;
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }
@@ -580,8 +611,14 @@ async fn dispatch(
                 .await
             {
                 Ok(invite) => {
+                    let detail = invite.code.clone();
                     sink.send(bin(&Frame::InviteCreated { request_id, invite }))
                         .await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("invite.created", Some(user_id), None, &detail)
+                        .await;
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }
@@ -613,6 +650,11 @@ async fn dispatch(
                     match state.db.revoke_invite(&code).await {
                         Ok(true) => {
                             sink.send(bin(&Frame::Ack { request_id })).await?;
+                            // Audit (best-effort): the action already happened.
+                            let _ = state
+                                .db
+                                .record_event("invite.revoked", Some(user_id), None, &code)
+                                .await;
                         }
                         Ok(false) => reject(sink, request_id, "no such invite").await?,
                         Err(e) => reject(sink, request_id, e).await?,
@@ -637,6 +679,11 @@ async fn dispatch(
                         state.db.approve_user(user_id).await?;
                     }
                     sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("invite.redeemed", Some(user_id), None, &code)
+                        .await;
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }
@@ -665,6 +712,11 @@ async fn dispatch(
             match state.db.approve_user(target).await {
                 Ok(true) => {
                     sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("user.approved", Some(user_id), Some(target), "")
+                        .await;
                 }
                 Ok(false) => reject(sink, request_id, "user is not awaiting approval").await?,
                 Err(e) => reject(sink, request_id, e).await?,
@@ -681,6 +733,11 @@ async fn dispatch(
             match state.db.reject_user(target).await {
                 Ok(true) => {
                     sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event("user.rejected", Some(user_id), Some(target), "")
+                        .await;
                 }
                 Ok(false) => reject(sink, request_id, "user is not awaiting approval").await?,
                 Err(e) => reject(sink, request_id, e).await?,
@@ -702,6 +759,16 @@ async fn dispatch(
             match state.db.set_waiting_room(enabled).await {
                 Ok(()) => {
                     sink.send(bin(&Frame::Ack { request_id })).await?;
+                    // Audit (best-effort): the action already happened.
+                    let _ = state
+                        .db
+                        .record_event(
+                            "waiting_room.set",
+                            Some(user_id),
+                            None,
+                            if enabled { "on" } else { "off" },
+                        )
+                        .await;
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }

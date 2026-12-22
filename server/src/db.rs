@@ -14,8 +14,8 @@ use sqlx::Row;
 
 use harmony_permissions::{perms, Permissions};
 use harmony_protocol::{
-    Change, ChannelId, ChannelInfo, ChannelSummary, InviteInfo, Message, PendingUser, PositionSeq,
-    RevisionSeq, RoleId, RoleInfo, UserId,
+    AuditEvent, Change, ChannelId, ChannelInfo, ChannelSummary, InviteInfo, Message, PendingUser,
+    PositionSeq, RevisionSeq, RoleId, RoleInfo, UserId,
 };
 
 /// The canonical schema, re-applied on every connect (all `IF NOT EXISTS`).
@@ -370,6 +370,60 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Append one row to the audit log (M5). Best-effort by contract: callers
+    /// treat a failed write as non-fatal, because the action being recorded
+    /// already happened.
+    pub async fn record_event(
+        &self,
+        kind: &str,
+        actor: Option<UserId>,
+        target: Option<u64>,
+        detail: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO events (kind, actor, target, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(kind)
+        .bind(actor.map(|a| a as i64))
+        .bind(target.map(|t| t as i64))
+        .bind(detail)
+        .bind(now_millis())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A page of the audit log. A `before_id` of 0 means "the latest page";
+    /// otherwise only rows strictly before that id. Returned ordered by id
+    /// ascending, mirroring [`Db::get_history`].
+    pub async fn list_events(&self, before_id: u64, limit: u32) -> Result<Vec<AuditEvent>> {
+        let bound = if before_id == 0 {
+            i64::MAX
+        } else {
+            before_id as i64
+        };
+        let rows = sqlx::query(
+            "SELECT id, kind, actor, target, detail, created_at FROM events WHERE id < ? ORDER BY id DESC LIMIT ?",
+        )
+        .bind(bound)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut events: Vec<AuditEvent> = rows
+            .iter()
+            .map(|row| AuditEvent {
+                id: row.get::<i64, _>("id") as u64,
+                kind: row.get("kind"),
+                actor: row.get::<Option<i64>, _>("actor").map(|a| a as u64),
+                target: row.get::<Option<i64>, _>("target").map(|t| t as u64),
+                detail: row.get("detail"),
+                created_at: row.get("created_at"),
+            })
+            .collect();
+        events.reverse();
+        Ok(events)
     }
 
     /// Create a channel — the data-layer operation; authorization gating lives
