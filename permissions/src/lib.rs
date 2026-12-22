@@ -53,6 +53,23 @@ impl Permissions {
     /// Every permission (including [`perms::ADMIN`]).
     pub const ALL: Self = Self(u64::MAX);
 
+    /// Every permission defined in [`perms`], as a set. This is what the seeded
+    /// `admin` role carries; unlike [`Permissions::ALL`] it leaves the undefined
+    /// high bits clear, so the mask stays a positive `i64` in SQLite.
+    pub const DEFINED: Self = Self::from_bits(
+        perms::ADMIN
+            | perms::MANAGE_ROLES
+            | perms::MANAGE_CHANNELS
+            | perms::MODERATE
+            | perms::SEND_DMS
+            | perms::CREATE_INVITES
+            | perms::UPLOAD
+            | perms::VIEW_CHANNEL
+            | perms::SEND_MESSAGES
+            | perms::CONNECT
+            | perms::SPEAK,
+    );
+
     /// Wrap a raw bit mask.
     pub const fn from_bits(bits: u64) -> Self {
         Self(bits)
@@ -115,7 +132,9 @@ impl From<Permissions> for u64 {
 
 /// The union of a set of roles' permissions — what a user effectively holds.
 pub fn effective<I: IntoIterator<Item = Permissions>>(roles: I) -> Permissions {
-    roles.into_iter().fold(Permissions::EMPTY, |acc, p| acc.union(p))
+    roles
+        .into_iter()
+        .fold(Permissions::EMPTY, |acc, p| acc.union(p))
 }
 
 /// Whether an effective permission set grants `bit`, honoring the admin
@@ -186,7 +205,9 @@ mod tests {
 
     #[test]
     fn bit_helpers_round_trip() {
-        let p = Permissions::EMPTY.insert(perms::UPLOAD).insert(perms::CONNECT);
+        let p = Permissions::EMPTY
+            .insert(perms::UPLOAD)
+            .insert(perms::CONNECT);
         assert!(p.has(perms::UPLOAD));
         assert!(p.has(perms::CONNECT));
         let p = p.remove(perms::CONNECT);

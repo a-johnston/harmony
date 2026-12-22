@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
+use harmony_permissions::{allows, perms, Permissions};
 use harmony_protocol::{
     decode, encode, ChannelInfo, Event, Frame, RequestId, UserId, PROTOCOL_VERSION,
 };
@@ -92,6 +93,9 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     .await?;
 
     let (user_id, public_key, identity) = handshake(&mut stream, &mut sink, &nonce, &state).await?;
+    // The user's effective permissions for this connection (union across their
+    // roles). Loaded once; a role change takes effect on the next connect.
+    let permissions = state.db.permissions_for(user_id).await?;
 
     // Subscribe to events and register for signaling only after the device is
     // authenticated, but before AuthOk goes out, so nothing pushed during the
@@ -141,7 +145,7 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
                 match incoming {
                     Some(Ok(Message::Binary(bytes))) => {
                         let frame = decode(&bytes).context("decode client frame")?;
-                        dispatch(frame, user_id, &mut sink, &state).await?;
+                        dispatch(frame, user_id, permissions, &mut sink, &state).await?;
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => {} // ignore ping/pong/text during the loop
@@ -265,7 +269,13 @@ async fn fail_handshake(sink: &mut Sink, message: impl Into<String>) -> anyhow::
 /// Serve one client RPC. A failed RPC is rejected with an `Error` correlated by
 /// its request id rather than dropping the connection; `Send` also fans the new
 /// message out to subscribers on success.
-async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppState) -> Result<()> {
+async fn dispatch(
+    frame: Frame,
+    user_id: UserId,
+    permissions: Permissions,
+    sink: &mut Sink,
+    state: &AppState,
+) -> Result<()> {
     match frame {
         // ---- channel management ----
         Frame::ListChannels { request_id } => match state.db.list_channels().await {
@@ -283,6 +293,10 @@ async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppSta
             kind,
             name,
         } => {
+            if !allows(permissions, perms::MANAGE_CHANNELS) {
+                reject(sink, request_id, "missing permission to create channels").await?;
+                return Ok(());
+            }
             let created = state.db.create_channel(&kind, &name).await;
             match created {
                 Ok(id) => {
@@ -310,6 +324,10 @@ async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppSta
             channel_id,
             content,
         } => {
+            if !allows(permissions, perms::SEND_MESSAGES) {
+                reject(sink, request_id, "missing permission to send messages").await?;
+                return Ok(());
+            }
             // A failed send is rejected, not fatal: the client keeps its pending
             // message and shows the reason (DESIGN.md -> true state).
             match state.db.create_message(channel_id, user_id, &content).await {

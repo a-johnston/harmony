@@ -8,6 +8,7 @@ license = "AGPL-3.0-only"
 harmony-protocol = { path = "../protocol" }
 harmony-identity = { path = "../identity" }
 harmony-crypto = { path = "../crypto" }
+harmony-permissions = { path = "../permissions" }
 bincode = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-tungstenite = "0.30"

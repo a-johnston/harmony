@@ -86,3 +86,24 @@ CREATE TABLE IF NOT EXISTS last_read (
     position_seq INTEGER NOT NULL,
     PRIMARY KEY (user_id, channel_id)
 );
+
+-- Roles (M5): server roles with a linear position and a permission set. A user's
+-- effective permissions are the union across their roles, and the ADMIN
+-- permission overrides every check (DESIGN.md -> Administration). Positions are
+-- discord-style: a role may modify roles strictly below its own position. The
+-- `permissions` mask is a `harmony-permissions` bit set stored as one INTEGER.
+CREATE TABLE IF NOT EXISTS roles (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    position    INTEGER NOT NULL,           -- linear order; higher = more power
+    permissions INTEGER NOT NULL,           -- harmony-permissions bit mask
+    created_at  INTEGER NOT NULL
+);
+
+-- user_roles (M5): which roles a user holds. Permissions accumulate across the
+-- roles a user is mapped to.
+CREATE TABLE IF NOT EXISTS user_roles (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    role_id INTEGER NOT NULL REFERENCES roles(id),
+    PRIMARY KEY (user_id, role_id)
+);

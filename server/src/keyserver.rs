@@ -177,12 +177,33 @@ async fn find_or_create_user(
         .bind(now)
         .execute(&mut **tx)
         .await?;
+
+    // Bootstrap: the very first user on a fresh server becomes admin; everyone
+    // else is a member. (The proper admin model — a setup page and root-device
+    // assignment — lands with the admin slice.)
+    let existing_users: i64 = sqlx::query("SELECT COUNT(*) AS n FROM users")
+        .fetch_one(&mut **tx)
+        .await?
+        .get("n");
+
     let user_id = sqlx::query("INSERT INTO users (root_device_key, created_at) VALUES (?, ?)")
         .bind(state.root.as_slice())
         .bind(now)
         .execute(&mut **tx)
         .await?
         .last_insert_rowid();
+
+    let role = if existing_users == 0 {
+        "admin"
+    } else {
+        "member"
+    };
+    sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES (?, (SELECT id FROM roles WHERE name = ?))")
+        .bind(user_id as i64)
+        .bind(role)
+        .execute(&mut **tx)
+        .await?;
+
     Ok((user_id as u64, false))
 }
 

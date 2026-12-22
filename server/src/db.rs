@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqliteRow};
 use sqlx::Row;
 
+use harmony_permissions::{perms, Permissions};
 use harmony_protocol::{
     Change, ChannelId, ChannelInfo, ChannelSummary, Message, PositionSeq, RevisionSeq, UserId,
 };
@@ -49,12 +50,63 @@ impl Db {
             .execute(&pool)
             .await
             .context("apply schema")?;
+        Self::seed_default_roles(&pool).await?;
         Ok(Self { pool })
+    }
+
+    /// Seed the default roles (idempotent, matched by name): the baseline
+    /// `member` role and the `admin` role. Runs on connect so they exist before
+    /// the first user is created — the key-server bootstraps the very first user
+    /// as admin, everyone else as a member.
+    async fn seed_default_roles(pool: &SqlitePool) -> Result<()> {
+        let member =
+            Permissions::from_bits(perms::VIEW_CHANNEL | perms::SEND_MESSAGES | perms::CONNECT);
+        for (name, position, permissions) in [
+            ("member", 0i64, member),
+            ("admin", 100i64, Permissions::DEFINED),
+        ] {
+            let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM roles WHERE name = ?")
+                .bind(name)
+                .fetch_one(pool)
+                .await?
+                .get("n");
+            if count == 0 {
+                sqlx::query(
+                    "INSERT INTO roles (name, position, permissions, created_at) \
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(name)
+                .bind(position)
+                .bind(permissions.bits() as i64)
+                .bind(now_millis())
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Escape hatch for tests / seeding; prefer the domain methods.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// A user's effective permissions: the union across the roles they hold
+    /// (DESIGN.md -> Administration). The caller folds this with
+    /// [`harmony_permissions::allows`] to gate an action.
+    pub async fn permissions_for(&self, user_id: UserId) -> Result<Permissions> {
+        let rows = sqlx::query(
+            "SELECT r.permissions FROM roles r JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?",
+        )
+        .bind(user_id as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut effective = Permissions::EMPTY;
+        for row in rows {
+            let bits: i64 = row.get("permissions");
+            effective = effective.union(Permissions::from_bits(bits as u64));
+        }
+        Ok(effective)
     }
 
     /// Create a channel. (Authorization gating lands with roles in M5; this is
