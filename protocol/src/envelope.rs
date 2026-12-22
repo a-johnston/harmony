@@ -235,11 +235,10 @@ pub enum Frame {
     },
 
     // ---- client -> server: voice channel membership ----
-    /// Join a voice channel. Speak/membership gating is a stub until M5, so this
-    /// currently succeeds for any channel id; the server records membership and
-    /// broadcasts `Event::VoiceMemberJoined`. The joiner is confirmed by that
-    /// broadcast (true state), not by a separate response; a failure is rejected
-    /// with `Error{request_id}`.
+    /// Join a voice channel. The server records membership and broadcasts
+    /// `Event::VoiceMemberJoined`. The joiner is confirmed by that broadcast
+    /// (true state), not by a separate response; joining requires `CONNECT` and
+    /// a user who is not muted, and a failure is rejected with `Error{request_id}`.
     VoiceJoin {
         request_id: RequestId,
         channel_id: ChannelId,
@@ -256,10 +255,11 @@ pub enum Frame {
     },
 
     // ---- client -> server: WebRTC signaling ----
-    /// WebRTC signaling (SDP/ICE) destined for a peer in a channel. The server
-    /// stamps the sender's authenticated user id and relays to `target`; it
-    /// never inspects the payload. Fire-and-forget: there is no ack, and a
-    /// signal for a peer who is not connected is dropped.
+    /// WebRTC signaling (SDP/ICE) destined for a peer in a channel; requires
+    /// `SPEAK` (signaling is the speak mechanism). The server stamps the sender's
+    /// authenticated user id and relays to `target`; it never inspects the
+    /// payload. Fire-and-forget: there is no ack, and a gated or unroutable
+    /// signal is dropped.
     Signal {
         channel_id: ChannelId,
         target: UserId,

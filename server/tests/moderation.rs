@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use harmony_crypto::{generate_signing_key, public_key_bytes};
-use harmony_protocol::{Change, Event, Frame, IdentityEvent};
+use harmony_protocol::{Change, Event, Frame, IdentityEvent, SdpKind, SignalPayload};
 use harmony_server::{db::Db, AppState};
 use harmony_testing::ws::TestClient;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -561,4 +561,170 @@ async fn send_rate_limiting_throws_excess_messages() {
     .await
     .expect("send");
     expect_error!(a, 6, "too quickly");
+}
+
+/// M5 slice 4: voice participation is permission-gated. Joining requires
+/// CONNECT (members have it via the seed), a muted user is silenced entirely,
+/// signaling requires SPEAK, and role changes take effect on the next connect
+/// (permissions load once per connection).
+#[tokio::test]
+async fn voice_gating_requires_connect_and_respects_mute() {
+    let (_tmp, addr, _db) = spawn_server().await;
+
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    // B keeps a retained identity so we can reconnect as the same user.
+    let b_key = generate_signing_key();
+    let b_chain = vec![IdentityEvent::Genesis {
+        device_key: public_key_bytes(&b_key),
+        transfer_commitment: vec![0; 32],
+    }];
+    let mut b = TestClient::connect_with_identity(addr, b_key.clone(), b_chain.clone())
+        .await
+        .expect("connect B");
+
+    // A member (CONNECT + SPEAK from the seed) can join.
+    b.send(&Frame::VoiceJoin {
+        request_id: 1,
+        channel_id: 7,
+    })
+    .await
+    .expect("send join");
+    match b
+        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+        .await
+        .expect("recv join event")
+    {
+        Frame::Event(Event::VoiceMemberJoined {
+            user_id,
+            channel_id,
+        }) => {
+            assert_eq!(user_id, b.user_id);
+            assert_eq!(channel_id, 7);
+        }
+        _ => unreachable!(),
+    }
+
+    // A muted user is silenced: mute B, let them leave, refuse the rejoin.
+    a.send(&Frame::MuteUser {
+        request_id: 2,
+        user_id: b.user_id,
+        duration_ms: Some(60_000),
+    })
+    .await
+    .expect("send mute");
+    expect_ack!(a, 2);
+    b.send(&Frame::VoiceLeave {
+        request_id: 3,
+        channel_id: 7,
+    })
+    .await
+    .expect("send leave");
+    b.recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberLeft { .. })))
+        .await
+        .expect("recv leave event");
+    b.send(&Frame::VoiceJoin {
+        request_id: 4,
+        channel_id: 7,
+    })
+    .await
+    .expect("send rejoin");
+    expect_error!(b, 4, "muted");
+
+    // Strip CONNECT: unmute (so the refusal is about permissions, not mute),
+    // revoke the member role, then reconnect — permissions reload on connect.
+    a.send(&Frame::ListRoles { request_id: 5 })
+        .await
+        .expect("send roles");
+    let member_id = match a
+        .recv_until(|f| matches!(f, Frame::RolesOk { .. }))
+        .await
+        .expect("recv roles")
+    {
+        Frame::RolesOk { roles, .. } => {
+            roles
+                .into_iter()
+                .find(|r| r.name == "member")
+                .expect("member role")
+                .id
+        }
+        _ => unreachable!(),
+    };
+    a.send(&Frame::UnmuteUser {
+        request_id: 6,
+        user_id: b.user_id,
+    })
+    .await
+    .expect("send unmute");
+    expect_ack!(a, 6);
+    a.send(&Frame::RevokeRole {
+        request_id: 7,
+        user_id: b.user_id,
+        role_id: member_id,
+    })
+    .await
+    .expect("send revoke");
+    expect_ack!(a, 7);
+
+    drop(b);
+    let mut b2 = TestClient::connect_with_identity(addr, b_key.clone(), b_chain.clone())
+        .await
+        .expect("reconnect B");
+    b2.send(&Frame::VoiceJoin {
+        request_id: 8,
+        channel_id: 7,
+    })
+    .await
+    .expect("send join");
+    expect_error!(b2, 8, "permission");
+
+    // Signaling without SPEAK is dropped: the target never receives it.
+    b2.send(&Frame::Signal {
+        channel_id: 7,
+        target: a.user_id,
+        payload: SignalPayload::Sdp {
+            kind: SdpKind::Offer,
+            sdp: "v=0\r\n".into(),
+        },
+    })
+    .await
+    .expect("send signal");
+    let got = timeout(
+        Duration::from_millis(300),
+        a.recv_until(|f| matches!(f, Frame::SignalFrom { .. })),
+    )
+    .await;
+    assert!(
+        got.is_err(),
+        "a signal from a user without SPEAK must be dropped"
+    );
+
+    // Restoring the member role brings voice access back on the next connect.
+    a.send(&Frame::GrantRole {
+        request_id: 9,
+        user_id: b2.user_id,
+        role_id: member_id,
+    })
+    .await
+    .expect("send grant");
+    expect_ack!(a, 9);
+    drop(b2);
+    let mut b3 = TestClient::connect_with_identity(addr, b_key, b_chain)
+        .await
+        .expect("reconnect B again");
+    b3.send(&Frame::VoiceJoin {
+        request_id: 10,
+        channel_id: 7,
+    })
+    .await
+    .expect("send join");
+    match b3
+        .recv_until(|f| matches!(f, Frame::Event(Event::VoiceMemberJoined { .. })))
+        .await
+        .expect("recv join event")
+    {
+        Frame::Event(Event::VoiceMemberJoined { user_id, .. }) => {
+            assert_eq!(user_id, b3.user_id);
+        }
+        _ => unreachable!(),
+    }
 }

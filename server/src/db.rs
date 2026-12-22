@@ -74,10 +74,15 @@ impl Db {
     /// connect so they exist before the first user is created — the key-server
     /// bootstraps the very first user as admin, everyone else as a member.
     async fn seed_default_roles(pool: &SqlitePool) -> Result<()> {
-        let member =
-            Permissions::from_bits(perms::VIEW_CHANNEL | perms::SEND_MESSAGES | perms::CONNECT);
+        let member = Permissions::from_bits(
+            perms::VIEW_CHANNEL | perms::SEND_MESSAGES | perms::CONNECT | perms::SPEAK,
+        );
         let moderator = Permissions::from_bits(
-            perms::MODERATE | perms::VIEW_CHANNEL | perms::SEND_MESSAGES | perms::CONNECT,
+            perms::MODERATE
+                | perms::VIEW_CHANNEL
+                | perms::SEND_MESSAGES
+                | perms::CONNECT
+                | perms::SPEAK,
         );
         for (name, position, permissions) in [
             ("member", 0i64, member),

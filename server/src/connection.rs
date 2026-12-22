@@ -1096,6 +1096,13 @@ async fn dispatch(
             target,
             payload,
         } => {
+            // M5 gating: signaling is the speak mechanism — relaying media
+            // requires SPEAK. Signaling is fire-and-forget (no request id to
+            // correlate a rejection with), so a gated signal is dropped.
+            if !allows(permissions, perms::SPEAK) {
+                tracing::debug!(target_user = target, "signal dropped: sender lacks SPEAK");
+                return Ok(());
+            }
             // Relay to the target's current connection. The server stamps
             // `from` with the sender's authenticated id; the client cannot
             // spoof it. Signaling is fire-and-forget: if the target is not
@@ -1112,10 +1119,22 @@ async fn dispatch(
                 tracing::debug!(target_user = target, "signal dropped: target not connected");
             }
         }
-        Frame::VoiceJoin { channel_id, .. } => {
-            // Speak/membership gating is a stub until M5: any connected user may
-            // join. The membership broadcast — not a response — is what confirms
-            // the join, so a client renders the member only when this arrives.
+        Frame::VoiceJoin {
+            request_id,
+            channel_id,
+        } => {
+            // M5 gating: joining voice requires CONNECT, and a muted user is
+            // silenced entirely — P2P media cannot be filtered per-peer, so the
+            // join is the enforceable point of muting. The membership broadcast
+            // (not a response) confirms the join; failures are Error{request_id}.
+            if !allows(permissions, perms::CONNECT) {
+                reject(sink, request_id, "missing permission to join voice").await?;
+                return Ok(());
+            }
+            if state.db.is_muted(user_id).await? {
+                reject(sink, request_id, "you are muted").await?;
+                return Ok(());
+            }
             if state.voice.join(channel_id, user_id) {
                 let _ = state.events.send(Event::VoiceMemberJoined {
                     user_id,
