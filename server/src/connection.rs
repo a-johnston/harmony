@@ -10,7 +10,9 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
-use harmony_protocol::{decode, encode, Event, Frame, RequestId, UserId, PROTOCOL_VERSION};
+use harmony_protocol::{
+    decode, encode, ChannelInfo, Event, Frame, RequestId, UserId, PROTOCOL_VERSION,
+};
 
 use crate::{AppState, Signals, VoiceChannels};
 
@@ -120,6 +122,15 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     sink.send(bin(&Frame::IdentityState {
         root: identity.root,
         authorized,
+    }))
+    .await?;
+    // Reconnect sync summary — the latest seq and this user's last-read seq for
+    // every visible channel, so a client can show unread indicators without
+    // fetching each channel's history (DESIGN.md -> Sync). Sent right after
+    // IdentityState.
+    let summaries = state.db.channel_summaries(user_id).await?;
+    sink.send(bin(&Frame::SyncSummary {
+        channels: summaries,
     }))
     .await?;
 
@@ -256,6 +267,44 @@ async fn fail_handshake(sink: &mut Sink, message: impl Into<String>) -> anyhow::
 /// message out to subscribers on success.
 async fn dispatch(frame: Frame, user_id: UserId, sink: &mut Sink, state: &AppState) -> Result<()> {
     match frame {
+        // ---- channel management ----
+        Frame::ListChannels { request_id } => match state.db.list_channels().await {
+            Ok(channels) => {
+                sink.send(bin(&Frame::ChannelsOk {
+                    request_id,
+                    channels,
+                }))
+                .await?;
+            }
+            Err(e) => reject(sink, request_id, e).await?,
+        },
+        Frame::CreateChannel {
+            request_id,
+            kind,
+            name,
+        } => {
+            let created = state.db.create_channel(&kind, &name).await;
+            match created {
+                Ok(id) => {
+                    // Report the created channel back to the requester. Other
+                    // users see it on their next ListChannels; a NewChannel
+                    // broadcast for real-time propagation lands with
+                    // roles/membership.
+                    let channel = ChannelInfo {
+                        id,
+                        kind,
+                        name: Some(name),
+                    };
+                    sink.send(bin(&Frame::ChannelCreated {
+                        request_id,
+                        channel,
+                    }))
+                    .await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+
         Frame::Send {
             request_id,
             channel_id,

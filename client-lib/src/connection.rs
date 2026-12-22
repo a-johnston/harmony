@@ -14,8 +14,8 @@ use std::collections::HashSet;
 
 use harmony_identity::DevicePublicKey;
 use harmony_protocol::{
-    Change, ChannelId, Event, Frame, Message, MessageId, PositionSeq, RequestId, RevisionSeq,
-    SignalPayload, UserId, PROTOCOL_VERSION,
+    Change, ChannelId, ChannelInfo, ChannelSummary, Event, Frame, Message, MessageId, PositionSeq,
+    RequestId, RevisionSeq, SignalPayload, UserId, PROTOCOL_VERSION,
 };
 
 use crate::device::Device;
@@ -96,6 +96,17 @@ pub enum ConnectionEvent {
         message: String,
     },
 
+    /// The channels the client can see, in response to `ListChannels`.
+    ChannelsReceived {
+        request_id: RequestId,
+        channels: Vec<ChannelInfo>,
+    },
+    /// A channel was created, in response to `CreateChannel`.
+    ChannelCreated {
+        request_id: RequestId,
+        channel: ChannelInfo,
+    },
+
     // --- Server-pushed events ---
     /// A new message appeared in a channel the client follows.
     MessageReceived(Message),
@@ -123,6 +134,9 @@ pub enum ConnectionEvent {
         channel_id: ChannelId,
         payload: SignalPayload,
     },
+    /// The reconnect sync summary: each channel's latest position and this
+    /// user's last-read seq, so the client can show unread indicators.
+    SyncSummaryReceived { channels: Vec<ChannelSummary> },
 }
 
 /// The client side of the wire protocol, as a pure state machine.
@@ -300,6 +314,38 @@ impl<'d> Connection<'d> {
                     }],
                 }
             }
+            Frame::ChannelsOk {
+                request_id,
+                channels,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::ChannelsReceived {
+                        request_id,
+                        channels,
+                    }],
+                }
+            }
+            Frame::ChannelCreated {
+                request_id,
+                channel,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::ChannelCreated {
+                        request_id,
+                        channel,
+                    }],
+                }
+            }
+            // The reconnect summary is a server push (no request id); it arrives
+            // right after the handshake completes.
+            Frame::SyncSummary { channels } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::SyncSummaryReceived { channels }],
+            },
             Frame::Event(event) => self.on_event(event),
             Frame::SignalFrom {
                 from,
@@ -403,6 +449,26 @@ impl<'d> Connection<'d> {
         self.next_request_id += 1;
         self.pending.insert(id);
         id
+    }
+
+    /// Request the list of channels the client can see. Visibility is open for
+    /// now (no role gating until M5), so this returns every channel.
+    pub fn list_channels(&mut self) -> Frame {
+        debug_assert!(self.is_connected(), "list_channels before connected");
+        let request_id = self.begin_request();
+        Frame::ListChannels { request_id }
+    }
+
+    /// Request creation of a channel. `kind` is 'text' (voice/dm arrive later).
+    /// Authorization gating lands with roles (M5); for now any user may create.
+    pub fn create_channel(&mut self, kind: &str, name: &str) -> Frame {
+        debug_assert!(self.is_connected(), "create_channel before connected");
+        let request_id = self.begin_request();
+        Frame::CreateChannel {
+            request_id,
+            kind: kind.to_string(),
+            name: name.to_string(),
+        }
     }
 
     /// Request to send a message. The server assigns its `position_seq` and
@@ -867,6 +933,88 @@ mod tests {
                 ));
             }
             other => panic!("expected SignalReceived, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn channel_rpcs_and_sync_summary_are_correlated() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        // ListChannels -> ChannelsOk
+        let frame = conn.list_channels();
+        let rid = match &frame {
+            Frame::ListChannels { request_id } => *request_id,
+            other => panic!("expected ListChannels, got {other:?}"),
+        };
+        let update = conn.handle(Frame::ChannelsOk {
+            request_id: rid,
+            channels: vec![ChannelInfo {
+                id: 1,
+                kind: "text".into(),
+                name: Some("general".into()),
+            }],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::ChannelsReceived {
+                request_id: r,
+                channels,
+            }] => {
+                assert_eq!(*r, rid);
+                assert_eq!(channels.len(), 1);
+                assert_eq!(channels[0].name.as_deref(), Some("general"));
+            }
+            other => panic!("expected ChannelsReceived, got {other:?}"),
+        }
+
+        // CreateChannel -> ChannelCreated
+        let frame = conn.create_channel("text", "random");
+        let rid = match &frame {
+            Frame::CreateChannel {
+                request_id,
+                kind,
+                name,
+            } => {
+                assert_eq!(kind, "text");
+                assert_eq!(name, "random");
+                *request_id
+            }
+            other => panic!("expected CreateChannel, got {other:?}"),
+        };
+        let update = conn.handle(Frame::ChannelCreated {
+            request_id: rid,
+            channel: ChannelInfo {
+                id: 2,
+                kind: "text".into(),
+                name: Some("random".into()),
+            },
+        });
+        match &update.events[..] {
+            [ConnectionEvent::ChannelCreated {
+                request_id: r,
+                channel,
+            }] => {
+                assert_eq!(*r, rid);
+                assert_eq!(channel.id, 2);
+            }
+            other => panic!("expected ChannelCreated, got {other:?}"),
+        }
+
+        // SyncSummary is a server push (no request id).
+        let update = conn.handle(Frame::SyncSummary {
+            channels: vec![ChannelSummary {
+                channel_id: 1,
+                latest_position: 42,
+                last_read: Some(40),
+            }],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::SyncSummaryReceived { channels }] => {
+                assert_eq!(channels.len(), 1);
+                assert_eq!(channels[0].latest_position, 42);
+                assert_eq!(channels[0].last_read, Some(40));
+            }
+            other => panic!("expected SyncSummaryReceived, got {other:?}"),
         }
     }
 }

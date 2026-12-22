@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
-use harmony_protocol::{decode, encode, Frame, IdentityEvent, PROTOCOL_VERSION};
+use harmony_protocol::{decode, encode, ChannelSummary, Frame, IdentityEvent, PROTOCOL_VERSION};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
@@ -27,6 +27,9 @@ pub struct TestClient {
     /// device keys the server associates with the user.
     pub identity_root: Vec<u8>,
     pub identity_authorized: Vec<Vec<u8>>,
+    /// The reconnect summary the server pushed right after the identity state:
+    /// each visible channel's latest position and this device's last read.
+    pub sync_summary: Vec<ChannelSummary>,
     /// Held so the client *could* re-sign, though the handshake is one-shot.
     #[allow(dead_code)]
     signing_key: DeviceSigningKey,
@@ -119,6 +122,13 @@ impl TestClient {
             Frame::IdentityState { root, authorized } => (root, authorized),
             other => bail!("expected IdentityState, got {other:?}"),
         };
+        // The server pushes the reconnect summary right after the identity
+        // state. Consume it here so it doesn't linger and surface as a stray
+        // frame on a later read.
+        let sync_summary = match next_frame(&mut stream).await? {
+            Frame::SyncSummary { channels } => channels,
+            other => bail!("expected SyncSummary, got {other:?}"),
+        };
 
         Ok(TestClient {
             sink,
@@ -126,6 +136,7 @@ impl TestClient {
             user_id,
             identity_root,
             identity_authorized,
+            sync_summary,
             signing_key,
         })
     }

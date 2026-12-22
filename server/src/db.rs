@@ -12,7 +12,9 @@ use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqliteRow};
 use sqlx::Row;
 
-use harmony_protocol::{Change, ChannelId, Message, PositionSeq, RevisionSeq, UserId};
+use harmony_protocol::{
+    Change, ChannelId, ChannelInfo, ChannelSummary, Message, PositionSeq, RevisionSeq, UserId,
+};
 
 /// The canonical schema, re-applied on every connect (all `IF NOT EXISTS`).
 pub const SCHEMA: &str = include_str!("../../schema/0001_init.sql");
@@ -67,6 +69,22 @@ impl Db {
             .await?
             .last_insert_rowid();
         Ok(id as u64)
+    }
+
+    /// All channels, in id order. Visibility gating lands with roles (M5); until
+    /// then every connected user sees every channel.
+    pub async fn list_channels(&self) -> Result<Vec<ChannelInfo>> {
+        let rows = sqlx::query("SELECT id, kind, name FROM channels ORDER BY id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| ChannelInfo {
+                id: row.get::<i64, _>("id") as u64,
+                kind: row.get::<String, _>("kind"),
+                name: row.get::<Option<String>, _>("name"),
+            })
+            .collect())
     }
 
     /// Assign `position_seq`/`revision_seq`, insert the message, and bump the
@@ -230,6 +248,33 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|r| r.get::<i64, _>("position_seq") as u64))
+    }
+
+    /// Per-channel sync summary for `user_id`: each channel's latest assigned
+    /// `position_seq` and the user's last-read seq (if any). Sent on (re)connect
+    /// so a client can show unread indicators without fetching every channel's
+    /// history (DESIGN.md -> Sync). `latest_position` is the next-to-assign
+    /// counter minus one, so a channel with no messages reports 0.
+    pub async fn channel_summaries(&self, user_id: UserId) -> Result<Vec<ChannelSummary>> {
+        let rows = sqlx::query(
+            "SELECT c.id AS channel_id, \
+                    c.next_position_seq - 1 AS latest_position, \
+                    lr.position_seq AS last_read \
+             FROM channels c \
+             LEFT JOIN last_read lr ON lr.channel_id = c.id AND lr.user_id = ? \
+             ORDER BY c.id ASC",
+        )
+        .bind(user_id as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| ChannelSummary {
+                channel_id: row.get::<i64, _>("channel_id") as u64,
+                latest_position: row.get::<i64, _>("latest_position") as u64,
+                last_read: row.get::<Option<i64>, _>("last_read").map(|v| v as u64),
+            })
+            .collect())
     }
 }
 

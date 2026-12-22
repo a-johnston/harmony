@@ -43,6 +43,26 @@ pub struct Message {
     pub edited_at: Option<i64>,
 }
 
+/// A channel as the client sees it. Visibility gating lands with roles (M5);
+/// until then every connected user sees every channel.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChannelInfo {
+    pub id: ChannelId,
+    pub kind: String,
+    pub name: Option<String>,
+}
+
+/// Per-channel sync state the server pushes on (re)connect so a client can show
+/// unread indicators without fetching each channel's history: the channel's
+/// latest assigned `position_seq` and this user's last-read `position_seq`, if
+/// any. See DESIGN.md -> Sync.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChannelSummary {
+    pub channel_id: ChannelId,
+    pub latest_position: PositionSeq,
+    pub last_read: Option<PositionSeq>,
+}
+
 /// A change since a revision cursor, returned by gap-fill. The client applies
 /// each to its local view keyed by message id; applying is idempotent and
 /// order-independent.

@@ -42,6 +42,14 @@ pub enum Frame {
         root: DevicePublicKey,
         authorized: Vec<DevicePublicKey>,
     },
+    /// Server -> client: the reconnect sync summary — the latest `position_seq`
+    /// and this user's last-read seq for every visible channel. Sent right after
+    /// `IdentityState` so a client can show unread indicators without fetching
+    /// each channel's history (DESIGN.md -> Sync). Not a response to a request,
+    /// so it carries no `request_id`.
+    SyncSummary {
+        channels: Vec<ChannelSummary>,
+    },
 
     // ---- client -> server: RPC requests ----
     /// Prove possession of a device key and declare the wire protocol version.
@@ -53,6 +61,20 @@ pub enum Frame {
         public_key: DevicePublicKey,
         signature: Vec<u8>,
     },
+    // ---- client -> server: channel management ----
+    /// List the channels the client can see. Visibility is open for now (no role
+    /// gating until M5), so this returns every channel.
+    ListChannels {
+        request_id: RequestId,
+    },
+    /// Create a channel. Authorization gating lands with roles (M5); for now any
+    /// connected user may create. `kind` is 'text' (voice/dm arrive later).
+    CreateChannel {
+        request_id: RequestId,
+        kind: String,
+        name: String,
+    },
+
     /// Send a message; the server assigns position/revision seq and acks.
     Send {
         request_id: RequestId,
@@ -113,6 +135,16 @@ pub enum Frame {
     },
 
     // ---- server -> client: RPC responses ----
+    /// The channels the client can see, in response to `ListChannels`.
+    ChannelsOk {
+        request_id: RequestId,
+        channels: Vec<ChannelInfo>,
+    },
+    /// The newly created channel, in response to `CreateChannel`.
+    ChannelCreated {
+        request_id: RequestId,
+        channel: ChannelInfo,
+    },
     SendOk {
         request_id: RequestId,
         message_id: MessageId,
