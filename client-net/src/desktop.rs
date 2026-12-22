@@ -13,11 +13,13 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use harmony_client_lib::{Connection, ConnectionEvent, Device, IdentityInfo};
 use harmony_protocol::{
-    decode, encode, Change, ChannelId, ChannelInfo, Frame, Message, MessageId, PositionSeq,
-    RequestId, RevisionSeq, SignalPayload, UserId,
+    decode, encode, Change, ChannelId, ChannelInfo, Message, PositionSeq, RequestId, RevisionSeq,
+    SignalPayload, UserId,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+
+use crate::{correlated_request_id, frame_request_id, SendReceipt};
 
 /// A correlated RPC the front end wants to make. Each maps to a `Connection`
 /// RPC method; the I/O task turns it into a frame and sends it, and the
@@ -72,14 +74,6 @@ enum Command {
     VoiceLeave {
         channel_id: ChannelId,
     },
-}
-
-/// The server-assigned identity of a sent message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SendReceipt {
-    pub message_id: MessageId,
-    pub position_seq: PositionSeq,
-    pub revision_seq: RevisionSeq,
 }
 
 /// A client connected to a Harmony server over a WebSocket.
@@ -418,36 +412,5 @@ impl DesktopConnection {
             payload,
         })
         .await
-    }
-}
-
-/// The request id carried by a client→server correlated request frame.
-fn frame_request_id(frame: &Frame) -> RequestId {
-    match frame {
-        Frame::ListChannels { request_id } => *request_id,
-        Frame::CreateChannel { request_id, .. } => *request_id,
-        Frame::Send { request_id, .. } => *request_id,
-        Frame::History { request_id, .. } => *request_id,
-        Frame::GapFill { request_id, .. } => *request_id,
-        Frame::ReportRead { request_id, .. } => *request_id,
-        Frame::VoiceJoin { request_id, .. } => *request_id,
-        Frame::VoiceLeave { request_id, .. } => *request_id,
-        Frame::VoiceMembers { request_id, .. } => *request_id,
-        other => panic!("frame is not a correlated request: {other:?}"),
-    }
-}
-
-/// The request id of a server event that answers an RPC, if it is one.
-fn correlated_request_id(event: &ConnectionEvent) -> Option<RequestId> {
-    match event {
-        ConnectionEvent::SendAcknowledged { request_id, .. } => Some(*request_id),
-        ConnectionEvent::HistoryReceived { request_id, .. } => Some(*request_id),
-        ConnectionEvent::GapFillReceived { request_id, .. } => Some(*request_id),
-        ConnectionEvent::ReadAcknowledged { request_id } => Some(*request_id),
-        ConnectionEvent::VoiceMembersReceived { request_id, .. } => Some(*request_id),
-        ConnectionEvent::ChannelsReceived { request_id, .. } => Some(*request_id),
-        ConnectionEvent::ChannelCreated { request_id, .. } => Some(*request_id),
-        ConnectionEvent::RequestFailed { request_id, .. } => Some(*request_id),
-        _ => None,
     }
 }

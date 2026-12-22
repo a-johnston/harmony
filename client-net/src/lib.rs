@@ -1,4 +1,4 @@
-//! Desktop transport for the frontend-agnostic Harmony client library.
+//! Transports for the frontend-agnostic Harmony client library.
 //!
 //! `harmony-client-lib`'s [`Connection`](harmony_client_lib::Connection) is a
 //! pure state machine: you feed it frames and it hands back the frames to send
@@ -6,9 +6,60 @@
 //! real WebSocket — and bundles it into a client a thin front-end shell can
 //! drive without ever touching a frame or a socket directly.
 //!
-//! The `Connection` core stays synchronous and I/O-free, so the same design can
-//! drive a browser WebSocket on web: only the socket plumbing differs.
+//! The `Connection` core stays synchronous and I/O-free, so the same design
+//! drives a browser WebSocket on web: only the socket plumbing differs. The
+//! `desktop` feature (default) provides the tokio/tokio-tungstenite transport
+//! for native apps; the `wasm` feature provides the browser-WebSocket
+//! transport for web front ends.
 
+use harmony_client_lib::ConnectionEvent;
+use harmony_protocol::{Frame, MessageId, PositionSeq, RequestId, RevisionSeq};
+
+/// The server-assigned identity of a sent message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendReceipt {
+    pub message_id: MessageId,
+    pub position_seq: PositionSeq,
+    pub revision_seq: RevisionSeq,
+}
+
+/// The request id carried by a client→server correlated request frame.
+pub(crate) fn frame_request_id(frame: &Frame) -> RequestId {
+    match frame {
+        Frame::ListChannels { request_id } => *request_id,
+        Frame::CreateChannel { request_id, .. } => *request_id,
+        Frame::Send { request_id, .. } => *request_id,
+        Frame::History { request_id, .. } => *request_id,
+        Frame::GapFill { request_id, .. } => *request_id,
+        Frame::ReportRead { request_id, .. } => *request_id,
+        Frame::VoiceJoin { request_id, .. } => *request_id,
+        Frame::VoiceLeave { request_id, .. } => *request_id,
+        Frame::VoiceMembers { request_id, .. } => *request_id,
+        other => panic!("frame is not a correlated request: {other:?}"),
+    }
+}
+
+/// The request id of a server event that answers an RPC, if it is one.
+pub(crate) fn correlated_request_id(event: &ConnectionEvent) -> Option<RequestId> {
+    match event {
+        ConnectionEvent::SendAcknowledged { request_id, .. } => Some(*request_id),
+        ConnectionEvent::HistoryReceived { request_id, .. } => Some(*request_id),
+        ConnectionEvent::GapFillReceived { request_id, .. } => Some(*request_id),
+        ConnectionEvent::ReadAcknowledged { request_id } => Some(*request_id),
+        ConnectionEvent::VoiceMembersReceived { request_id, .. } => Some(*request_id),
+        ConnectionEvent::ChannelsReceived { request_id, .. } => Some(*request_id),
+        ConnectionEvent::ChannelCreated { request_id, .. } => Some(*request_id),
+        ConnectionEvent::RequestFailed { request_id, .. } => Some(*request_id),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "wasm")]
+mod wasm;
 
-pub use desktop::{DesktopConnection, SendReceipt};
+#[cfg(feature = "desktop")]
+pub use desktop::DesktopConnection;
+#[cfg(feature = "wasm")]
+pub use wasm::WebConnection;

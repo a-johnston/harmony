@@ -1,0 +1,417 @@
+//! Web (browser) transport for the Harmony client.
+//!
+//! The mirror of [`DesktopConnection`](crate::DesktopConnection) for the
+//! browser: a spawned local task owns the WebSocket and the pure [`Connection`]
+//! state machine from `harmony-client-lib`. The only thing that changes from
+//! the desktop transport is the socket — a browser WebSocket (via `gloo-net`)
+//! instead of `tokio-tungstenite` — so the same synchronous `Connection` core
+//! drives both, and a front end sees the same RPC/event API either way.
+//!
+//! Build with `--no-default-features --features wasm` on
+//! `wasm32-unknown-unknown`.
+
+use std::collections::HashMap;
+
+use anyhow::{anyhow, Result};
+use futures_channel::{mpsc, oneshot};
+use futures_util::{stream::select, SinkExt, StreamExt};
+use gloo_net::websocket::{futures::WebSocket, Message as WsMessage, WebSocketError};
+use harmony_client_lib::{Connection, ConnectionEvent, Device, IdentityInfo};
+use harmony_protocol::{
+    decode, encode, Change, ChannelId, ChannelInfo, Message, PositionSeq, RequestId, RevisionSeq,
+    SignalPayload, UserId,
+};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{correlated_request_id, frame_request_id, SendReceipt};
+
+/// A correlated RPC the front end wants to make. Each maps to a `Connection`
+/// RPC method; the I/O task turns it into a frame and sends it, and the
+/// server's response (correlated by request id) is delivered back to the call.
+enum Rpc {
+    ListChannels,
+    CreateChannel {
+        kind: String,
+        name: String,
+    },
+    SendMessage {
+        channel_id: ChannelId,
+        content: String,
+    },
+    FetchHistory {
+        channel_id: ChannelId,
+        before_position: PositionSeq,
+        limit: u32,
+    },
+    GapFill {
+        channel_id: ChannelId,
+        after_revision: RevisionSeq,
+    },
+    ReportRead {
+        channel_id: ChannelId,
+        position_seq: PositionSeq,
+    },
+    VoiceMembers {
+        channel_id: ChannelId,
+    },
+}
+
+/// A command from the front end to the connection's I/O task.
+enum Command {
+    /// A correlated RPC; the response event goes back through `reply`.
+    Rpc {
+        rpc: Rpc,
+        reply: oneshot::Sender<ConnectionEvent>,
+    },
+    /// Fire-and-forget sends with no correlated response.
+    Signal {
+        channel_id: ChannelId,
+        target: UserId,
+        payload: SignalPayload,
+    },
+    VoiceJoin {
+        channel_id: ChannelId,
+    },
+    VoiceLeave {
+        channel_id: ChannelId,
+    },
+}
+
+/// One item off the merged inbound stream: either a browser-WebSocket message
+/// or a front-end command. Merging the two lets a single task drive the
+/// `Connection` without a `select!` (which tokio provides but the wasm
+/// executor does not).
+enum Inbound {
+    Ws(Result<WsMessage, WebSocketError>),
+    Cmd(Command),
+}
+
+/// A client connected to a Harmony server over a browser WebSocket.
+///
+/// Build one with [`WebConnection::connect`], which completes the device-key
+/// auth handshake. Issue RPCs afterwards (each returns the server's correlated
+/// response) and read server-pushed events with [`next_event`].
+pub struct WebConnection {
+    cmd_tx: mpsc::UnboundedSender<Command>,
+    event_rx: mpsc::UnboundedReceiver<ConnectionEvent>,
+    user_id: UserId,
+    identity: IdentityInfo,
+}
+
+impl WebConnection {
+    /// Connect to the server at `url` (e.g. `wss://host/ws`) and run the
+    /// handshake for `device`.
+    ///
+    /// Returns once the server confirms the identity (`AuthOk` +
+    /// `IdentityState`); the client is then ready for RPCs. `device` is moved
+    /// into the connection's I/O task.
+    pub async fn connect(url: &str, device: Device) -> Result<Self> {
+        let ws = WebSocket::open(url).map_err(|e| anyhow!("open websocket: {e:?}"))?;
+        let (mut sink, stream) = ws.split();
+
+        // Both channels are unbounded: futures-channel's bounded `Sender::send`
+        // lives behind its non-default `sink` feature and needs `&mut`, while
+        // `UnboundedSender::unbounded_send` is an inherent `&self` method; and
+        // the I/O task must never block on backpressure (a single-threaded wasm
+        // executor has nothing else to run while it waits).
+        let (cmd_tx, cmd_rx) = mpsc::unbounded::<Command>();
+        let (event_tx, mut event_rx) = mpsc::unbounded::<ConnectionEvent>();
+
+        // Correlated responses awaiting delivery: request id -> reply channel.
+        let mut pending: HashMap<RequestId, oneshot::Sender<ConnectionEvent>> = HashMap::new();
+
+        spawn_local(async move {
+            // The Connection borrows the device, so both live in this task.
+            let mut connection = Connection::new(&device);
+            let mut inbound = select(stream.map(Inbound::Ws), cmd_rx.map(Inbound::Cmd));
+            loop {
+                match inbound.next().await {
+                    Some(Inbound::Ws(Ok(WsMessage::Bytes(bytes)))) => {
+                        let Ok(frame) = decode(&bytes) else {
+                            return;
+                        };
+                        let update = connection.handle(frame);
+                        for outgoing in &update.outgoing {
+                            if sink.send(WsMessage::Bytes(encode(outgoing))).await.is_err() {
+                                return;
+                            }
+                        }
+                        for event in update.events {
+                            // A correlated response goes back to the RPC that
+                            // issued it; anything else is a server push.
+                            if let Some(request_id) = correlated_request_id(&event) {
+                                if let Some(reply) = pending.remove(&request_id) {
+                                    let _ = reply.send(event);
+                                    continue;
+                                }
+                            }
+                            if event_tx.unbounded_send(event).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Some(Inbound::Ws(Ok(_))) => {} // ignore text frames
+                    Some(Inbound::Ws(Err(_))) => return, // socket error / closed
+                    Some(Inbound::Cmd(cmd)) => {
+                        let (frame, reply) = match cmd {
+                            Command::Rpc { rpc, reply } => {
+                                let frame = match rpc {
+                                    Rpc::ListChannels => connection.list_channels(),
+                                    Rpc::CreateChannel { kind, name } => {
+                                        connection.create_channel(&kind, &name)
+                                    }
+                                    Rpc::SendMessage {
+                                        channel_id,
+                                        content,
+                                    } => connection.send_message(channel_id, &content),
+                                    Rpc::FetchHistory {
+                                        channel_id,
+                                        before_position,
+                                        limit,
+                                    } => {
+                                        connection.fetch_history(channel_id, before_position, limit)
+                                    }
+                                    Rpc::GapFill {
+                                        channel_id,
+                                        after_revision,
+                                    } => connection.gap_fill(channel_id, after_revision),
+                                    Rpc::ReportRead {
+                                        channel_id,
+                                        position_seq,
+                                    } => connection.report_read(channel_id, position_seq),
+                                    Rpc::VoiceMembers { channel_id } => {
+                                        connection.voice_members(channel_id)
+                                    }
+                                };
+                                (frame, Some(reply))
+                            }
+                            Command::Signal {
+                                channel_id,
+                                target,
+                                payload,
+                            } => (connection.signal(channel_id, target, payload), None),
+                            Command::VoiceJoin { channel_id } => {
+                                (connection.voice_join(channel_id), None)
+                            }
+                            Command::VoiceLeave { channel_id } => {
+                                (connection.voice_leave(channel_id), None)
+                            }
+                        };
+                        if sink.send(WsMessage::Bytes(encode(&frame))).await.is_err() {
+                            return;
+                        }
+                        if let Some(reply) = reply {
+                            pending.insert(frame_request_id(&frame), reply);
+                        }
+                    }
+                    None => return, // both the socket and the front end are gone
+                }
+            }
+        });
+
+        // Wait for the handshake to complete before handing the client back.
+        let (user_id, identity) = loop {
+            match event_rx.next().await {
+                Some(ConnectionEvent::Connected { user_id, identity }) => {
+                    break (user_id, identity)
+                }
+                Some(ConnectionEvent::Failed { message }) => {
+                    return Err(anyhow!("handshake failed: {message}"))
+                }
+                Some(_) => continue,
+                None => return Err(anyhow!("connection closed during handshake")),
+            }
+        };
+
+        Ok(Self {
+            cmd_tx,
+            event_rx,
+            user_id,
+            identity,
+        })
+    }
+
+    /// The user id the server assigned during the handshake.
+    pub fn user_id(&self) -> UserId {
+        self.user_id
+    }
+
+    /// The identity the server confirmed during the handshake.
+    pub fn identity(&self) -> &IdentityInfo {
+        &self.identity
+    }
+
+    /// Read the next server-pushed event: new/edited/deleted messages, voice
+    /// membership, the reconnect summary, or a relayed signal. Correlated RPC
+    /// responses are delivered to the RPC call that issued them, not here.
+    pub async fn next_event(&mut self) -> Result<ConnectionEvent> {
+        self.event_rx
+            .next()
+            .await
+            .ok_or_else(|| anyhow!("connection closed"))
+    }
+
+    /// Issue a correlated RPC and wait for the server's response event.
+    async fn rpc(&self, rpc: Rpc) -> Result<ConnectionEvent> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .unbounded_send(Command::Rpc { rpc, reply })
+            .map_err(|_| anyhow!("connection closed"))?;
+        rx.await.map_err(|_| anyhow!("connection closed"))
+    }
+
+    /// Put a fire-and-forget command on the wire; no response is expected.
+    async fn fire(&self, cmd: Command) -> Result<()> {
+        self.cmd_tx
+            .unbounded_send(cmd)
+            .map_err(|_| anyhow!("connection closed"))
+    }
+
+    /// The channels the client can see.
+    pub async fn list_channels(&self) -> Result<Vec<ChannelInfo>> {
+        match self.rpc(Rpc::ListChannels).await? {
+            ConnectionEvent::ChannelsReceived { channels, .. } => Ok(channels),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Create a channel and return it.
+    pub async fn create_channel(&self, kind: &str, name: &str) -> Result<ChannelInfo> {
+        match self
+            .rpc(Rpc::CreateChannel {
+                kind: kind.to_string(),
+                name: name.to_string(),
+            })
+            .await?
+        {
+            ConnectionEvent::ChannelCreated { channel, .. } => Ok(channel),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Send a message; returns the server-assigned ids/seqs once confirmed.
+    pub async fn send_message(&self, channel_id: ChannelId, content: &str) -> Result<SendReceipt> {
+        match self
+            .rpc(Rpc::SendMessage {
+                channel_id,
+                content: content.to_string(),
+            })
+            .await?
+        {
+            ConnectionEvent::SendAcknowledged {
+                message_id,
+                position_seq,
+                revision_seq,
+                ..
+            } => Ok(SendReceipt {
+                message_id,
+                position_seq,
+                revision_seq,
+            }),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// One page of a channel's history, newest-first, up to `limit` messages
+    /// strictly before `before_position` (0 means "the latest page").
+    pub async fn fetch_history(
+        &self,
+        channel_id: ChannelId,
+        before_position: PositionSeq,
+        limit: u32,
+    ) -> Result<Vec<Message>> {
+        match self
+            .rpc(Rpc::FetchHistory {
+                channel_id,
+                before_position,
+                limit,
+            })
+            .await?
+        {
+            ConnectionEvent::HistoryReceived { messages, .. } => Ok(messages),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// The changes (upserts and deletes) since `after_revision`, for catching
+    /// up after a gap, plus the channel's latest revision.
+    pub async fn gap_fill(
+        &self,
+        channel_id: ChannelId,
+        after_revision: RevisionSeq,
+    ) -> Result<(Vec<Change>, RevisionSeq)> {
+        match self
+            .rpc(Rpc::GapFill {
+                channel_id,
+                after_revision,
+            })
+            .await?
+        {
+            ConnectionEvent::GapFillReceived {
+                changes,
+                latest_revision,
+                ..
+            } => Ok((changes, latest_revision)),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Report the highest `position_seq` read in a channel.
+    pub async fn report_read(
+        &self,
+        channel_id: ChannelId,
+        position_seq: PositionSeq,
+    ) -> Result<()> {
+        match self
+            .rpc(Rpc::ReportRead {
+                channel_id,
+                position_seq,
+            })
+            .await?
+        {
+            ConnectionEvent::ReadAcknowledged { .. } => Ok(()),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// The current members of a voice channel.
+    pub async fn voice_members(&self, channel_id: ChannelId) -> Result<Vec<UserId>> {
+        match self.rpc(Rpc::VoiceMembers { channel_id }).await? {
+            ConnectionEvent::VoiceMembersReceived { members, .. } => Ok(members),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Ask to join a voice channel. Membership is confirmed by the
+    /// `VoiceMemberJoined` push (see [`next_event`]), not by this call.
+    pub async fn voice_join(&self, channel_id: ChannelId) -> Result<()> {
+        self.fire(Command::VoiceJoin { channel_id }).await
+    }
+
+    /// Ask to leave a voice channel. Confirmed by the `VoiceMemberLeft` push.
+    pub async fn voice_leave(&self, channel_id: ChannelId) -> Result<()> {
+        self.fire(Command::VoiceLeave { channel_id }).await
+    }
+
+    /// Relay a WebRTC signal to another participant (fire-and-forget).
+    pub async fn signal(
+        &self,
+        channel_id: ChannelId,
+        target: UserId,
+        payload: SignalPayload,
+    ) -> Result<()> {
+        self.fire(Command::Signal {
+            channel_id,
+            target,
+            payload,
+        })
+        .await
+    }
+}

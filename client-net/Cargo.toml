@@ -4,20 +4,54 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 
-# Desktop transport for the frontend-agnostic Harmony client library. Drives
+# Transports for the frontend-agnostic Harmony client library. Drives
 # harmony-client-lib's pure `Connection` state machine over a WebSocket, so a
 # front end (dioxus or otherwise) is a thin shell that only moves frames and
 # renders events. Kept separate from client-lib so the library stays pure (no
-# I/O, no async); the platform layer owns the socket. The same synchronous
-# `Connection` core can drive a browser WebSocket on web.
+# I/O, no async); the platform layer owns the socket.
+#
+# Two transports share the same synchronous `Connection` core and differ only
+# in socket plumbing:
+#   - `desktop` (default): tokio + tokio-tungstenite, for native apps.
+#   - `wasm`: the browser WebSocket, for web front ends. Build with
+#     `--no-default-features --features wasm` on `wasm32-unknown-unknown`.
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tokio", "dep:tokio-tungstenite"]
+wasm = [
+    "dep:gloo-net",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+    "dep:js-sys",
+    "dep:futures-channel",
+]
 
 [dependencies]
 harmony-client-lib = { path = "../client-lib" }
 harmony-protocol = { path = "../protocol" }
 anyhow = "1"
 futures-util = { version = "0.3", features = ["sink"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
-tokio-tungstenite = "0.30"
+
+# Desktop transport.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"], optional = true }
+tokio-tungstenite = { version = "0.30", optional = true }
+
+# Web transport.
+gloo-net = { version = "0.8", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType"], optional = true }
+js-sys = { version = "0.3", optional = true }
+futures-channel = { version = "0.3", optional = true }
+
+# `sha2 -> digest -> crypto-common` pulls `getrandom`, which does not build for
+# wasm32 unless its `wasm_js` feature is on (it then sources randomness from
+# the JS crypto API). Features are additive across the graph, so enabling it
+# here turns it on for the whole wasm build.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 harmony-server = { path = "../server" }
