@@ -10,8 +10,13 @@
 //! Keeping it pure (no I/O, no async) means the whole handshake is testable
 //! without a server, and the same code drives a desktop or a web transport.
 
+use std::collections::HashSet;
+
 use harmony_identity::DevicePublicKey;
-use harmony_protocol::{Frame, UserId, PROTOCOL_VERSION};
+use harmony_protocol::{
+    Change, ChannelId, Event, Frame, Message, MessageId, PositionSeq, RequestId, RevisionSeq,
+    SignalPayload, UserId, PROTOCOL_VERSION,
+};
 
 use crate::device::Device;
 
@@ -58,6 +63,66 @@ pub enum ConnectionEvent {
     /// The connection failed — the server rejected the handshake, or the peer
     /// spoke out of protocol.
     Failed { message: String },
+
+    // --- RPC acknowledgements, correlated by request id ---
+    /// A `Send` was accepted; the server assigned its position and revision.
+    SendAcknowledged {
+        request_id: RequestId,
+        message_id: MessageId,
+        position_seq: PositionSeq,
+        revision_seq: RevisionSeq,
+    },
+    /// A `History` request returned a page of messages.
+    HistoryReceived {
+        request_id: RequestId,
+        messages: Vec<Message>,
+    },
+    /// A `GapFill` request returned the changes since the client's cursor.
+    GapFillReceived {
+        request_id: RequestId,
+        changes: Vec<Change>,
+        latest_revision: RevisionSeq,
+    },
+    /// A `ReportRead` was accepted.
+    ReadAcknowledged { request_id: RequestId },
+    /// A `VoiceMembers` request returned the current members.
+    VoiceMembersReceived {
+        request_id: RequestId,
+        members: Vec<UserId>,
+    },
+    /// An RPC failed; the request id identifies which one.
+    RequestFailed {
+        request_id: RequestId,
+        message: String,
+    },
+
+    // --- Server-pushed events ---
+    /// A new message appeared in a channel the client follows.
+    MessageReceived(Message),
+    /// An existing message was edited.
+    MessageEdited(Message),
+    /// A message was deleted.
+    MessageDeleted {
+        message_id: MessageId,
+        position_seq: PositionSeq,
+        revision_seq: RevisionSeq,
+    },
+    /// A user joined a voice channel.
+    VoiceMemberJoined {
+        user_id: UserId,
+        channel_id: ChannelId,
+    },
+    /// A user left a voice channel.
+    VoiceMemberLeft {
+        user_id: UserId,
+        channel_id: ChannelId,
+    },
+    /// A WebRTC signal was relayed from another participant.
+    SignalReceived {
+        from: UserId,
+        channel_id: ChannelId,
+        payload: SignalPayload,
+    },
 }
 
 /// The client side of the wire protocol, as a pure state machine.
@@ -71,6 +136,8 @@ pub struct Connection<'d> {
     state: State,
     user_id: Option<UserId>,
     identity: Option<IdentityInfo>,
+    next_request_id: RequestId,
+    pending: HashSet<RequestId>,
 }
 
 impl<'d> Connection<'d> {
@@ -81,6 +148,8 @@ impl<'d> Connection<'d> {
             state: State::AwaitingChallenge,
             user_id: None,
             identity: None,
+            next_request_id: 1,
+            pending: HashSet::new(),
         }
     }
 
@@ -89,11 +158,50 @@ impl<'d> Connection<'d> {
         self.state == State::Connected
     }
 
+    /// The user id the server assigned, once the handshake has completed.
+    pub fn user_id(&self) -> Option<UserId> {
+        self.user_id
+    }
+
+    /// The folded identity the server confirmed, once the handshake has completed.
+    pub fn identity(&self) -> Option<&IdentityInfo> {
+        self.identity.as_ref()
+    }
+
     /// Feed a frame from the server; returns the frames to send back and any
     /// state changes.
     pub fn handle(&mut self, frame: Frame) -> ConnectionUpdate {
+        if self.state == State::Failed {
+            return ConnectionUpdate::default();
+        }
+        // Errors are handled in any state. A connection-level error (no request
+        // id) fails the connection; a correlated error fails just the RPC.
         match frame {
-            Frame::Error { message, .. } => self.fail(message),
+            Frame::Error {
+                request_id: None,
+                message,
+            } => self.fail(message),
+            Frame::Error {
+                request_id: Some(request_id),
+                message,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::RequestFailed {
+                        request_id,
+                        message,
+                    }],
+                }
+            }
+            frame if self.state == State::Connected => self.on_connected(frame),
+            frame => self.on_handshake(frame),
+        }
+    }
+
+    /// Handle frames while the handshake is in progress.
+    fn on_handshake(&mut self, frame: Frame) -> ConnectionUpdate {
+        match frame {
             Frame::Challenge { nonce } => {
                 if self.state != State::AwaitingChallenge {
                     return self.fail("challenge out of order");
@@ -114,7 +222,133 @@ impl<'d> Connection<'d> {
                 self.identity = Some(IdentityInfo { root, authorized });
                 self.finish_handshake()
             }
-            other => self.fail(format!("unexpected frame: {other:?}")),
+            // The server currently reports handshake failure as a
+            // connection-level `Error`; `AuthErr` is the protocol's dedicated
+            // counterpart to `AuthOk`, so accept it too rather than treating it
+            // as a protocol violation.
+            Frame::AuthErr { message } => self.fail(message),
+            other => self.fail(format!("unexpected frame during handshake: {other:?}")),
+        }
+    }
+
+    /// Handle frames once the connection is usable: RPC responses correlated by
+    /// request id, plus the server-pushed event stream and relayed signals.
+    fn on_connected(&mut self, frame: Frame) -> ConnectionUpdate {
+        match frame {
+            Frame::SendOk {
+                request_id,
+                message_id,
+                position_seq,
+                revision_seq,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::SendAcknowledged {
+                        request_id,
+                        message_id,
+                        position_seq,
+                        revision_seq,
+                    }],
+                }
+            }
+            Frame::HistoryOk {
+                request_id,
+                messages,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::HistoryReceived {
+                        request_id,
+                        messages,
+                    }],
+                }
+            }
+            Frame::GapFillOk {
+                request_id,
+                changes,
+                latest_revision,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::GapFillReceived {
+                        request_id,
+                        changes,
+                        latest_revision,
+                    }],
+                }
+            }
+            Frame::Ack { request_id } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::ReadAcknowledged { request_id }],
+                }
+            }
+            Frame::VoiceMembersOk {
+                request_id,
+                members,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::VoiceMembersReceived {
+                        request_id,
+                        members,
+                    }],
+                }
+            }
+            Frame::Event(event) => self.on_event(event),
+            Frame::SignalFrom {
+                from,
+                channel_id,
+                payload,
+            } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::SignalReceived {
+                    from,
+                    channel_id,
+                    payload,
+                }],
+            },
+            other => self.fail(format!("unexpected frame while connected: {other:?}")),
+        }
+    }
+
+    /// Translate a server-pushed event into a front-end event.
+    fn on_event(&mut self, event: Event) -> ConnectionUpdate {
+        let event = match event {
+            Event::NewMessage(message) => ConnectionEvent::MessageReceived(*message),
+            Event::Edited(message) => ConnectionEvent::MessageEdited(*message),
+            Event::Deleted {
+                message_id,
+                position_seq,
+                revision_seq,
+            } => ConnectionEvent::MessageDeleted {
+                message_id,
+                position_seq,
+                revision_seq,
+            },
+            Event::VoiceMemberJoined {
+                user_id,
+                channel_id,
+            } => ConnectionEvent::VoiceMemberJoined {
+                user_id,
+                channel_id,
+            },
+            Event::VoiceMemberLeft {
+                user_id,
+                channel_id,
+            } => ConnectionEvent::VoiceMemberLeft {
+                user_id,
+                channel_id,
+            },
+        };
+        ConnectionUpdate {
+            outgoing: vec![],
+            events: vec![event],
         }
     }
 
@@ -162,12 +396,118 @@ impl<'d> Connection<'d> {
             }],
         }
     }
+
+    /// Allocate the next request id and record it as pending.
+    fn begin_request(&mut self) -> RequestId {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.pending.insert(id);
+        id
+    }
+
+    /// Request to send a message. The server assigns its `position_seq` and
+    /// `revision_seq` and confirms via `SendOk`; until then the message is only
+    /// pending. Returns the frame to transmit.
+    pub fn send_message(&mut self, channel_id: ChannelId, content: &str) -> Frame {
+        debug_assert!(self.is_connected(), "send_message before connected");
+        let request_id = self.begin_request();
+        Frame::Send {
+            request_id,
+            channel_id,
+            content: content.to_string(),
+        }
+    }
+
+    /// Request one page of a channel's history, newest-first, up to `limit`
+    /// messages strictly before `before_position`.
+    pub fn fetch_history(
+        &mut self,
+        channel_id: ChannelId,
+        before_position: PositionSeq,
+        limit: u32,
+    ) -> Frame {
+        debug_assert!(self.is_connected(), "fetch_history before connected");
+        let request_id = self.begin_request();
+        Frame::History {
+            request_id,
+            channel_id,
+            before_position,
+            limit,
+        }
+    }
+
+    /// Request the changes (upserts and deletes) since `after_revision`, so a
+    /// client that missed broadcasts can catch up.
+    pub fn gap_fill(&mut self, channel_id: ChannelId, after_revision: RevisionSeq) -> Frame {
+        debug_assert!(self.is_connected(), "gap_fill before connected");
+        let request_id = self.begin_request();
+        Frame::GapFill {
+            request_id,
+            channel_id,
+            after_revision,
+        }
+    }
+
+    /// Report the highest `position_seq` the client has read in a channel. The
+    /// server owns last-read; this only reports it.
+    pub fn report_read(&mut self, channel_id: ChannelId, position_seq: PositionSeq) -> Frame {
+        debug_assert!(self.is_connected(), "report_read before connected");
+        let request_id = self.begin_request();
+        Frame::ReportRead {
+            request_id,
+            channel_id,
+            position_seq,
+        }
+    }
+
+    /// Ask to join a voice channel. Membership is confirmed by the
+    /// `VoiceMemberJoined` broadcast, not by a response.
+    pub fn voice_join(&mut self, channel_id: ChannelId) -> Frame {
+        debug_assert!(self.is_connected(), "voice_join before connected");
+        let request_id = self.begin_request();
+        Frame::VoiceJoin {
+            request_id,
+            channel_id,
+        }
+    }
+
+    /// Ask to leave a voice channel.
+    pub fn voice_leave(&mut self, channel_id: ChannelId) -> Frame {
+        debug_assert!(self.is_connected(), "voice_leave before connected");
+        let request_id = self.begin_request();
+        Frame::VoiceLeave {
+            request_id,
+            channel_id,
+        }
+    }
+
+    /// Request the current member list of a voice channel.
+    pub fn voice_members(&mut self, channel_id: ChannelId) -> Frame {
+        debug_assert!(self.is_connected(), "voice_members before connected");
+        let request_id = self.begin_request();
+        Frame::VoiceMembers {
+            request_id,
+            channel_id,
+        }
+    }
+
+    /// Send a WebRTC signal to another participant in a voice channel.
+    /// Signaling is fire-and-forget: no request id, no pending tracking.
+    pub fn signal(&self, channel_id: ChannelId, target: UserId, payload: SignalPayload) -> Frame {
+        debug_assert!(self.is_connected(), "signal before connected");
+        Frame::Signal {
+            channel_id,
+            target,
+            payload,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::setup_device;
+    use harmony_protocol::SdpKind;
 
     #[test]
     fn handshake_completes_and_confirms_identity() {
@@ -250,5 +590,283 @@ mod tests {
             update.events[..],
             [ConnectionEvent::Failed { .. }]
         ));
+    }
+
+    // --- messaging layer ---
+
+    /// Drive a connection through the handshake so it is `Connected`.
+    fn connected(device: &Device) -> Connection<'_> {
+        let mut conn = Connection::new(device);
+        conn.handle(Frame::Challenge {
+            nonce: vec![9u8; 32],
+        });
+        conn.handle(Frame::AuthOk {
+            user_id: 7,
+            public_key: device.public_key().clone(),
+        });
+        conn.handle(Frame::IdentityState {
+            root: device.public_key().clone(),
+            authorized: vec![device.public_key().clone()],
+        });
+        assert!(conn.is_connected());
+        conn
+    }
+
+    /// A minimal message for event / history tests.
+    fn message(id: MessageId, content: &str) -> Message {
+        Message {
+            id,
+            channel_id: 3,
+            author: 7,
+            position_seq: id,
+            revision_seq: 1,
+            content: content.to_string(),
+            created_at: 0,
+            edited_at: None,
+        }
+    }
+
+    #[test]
+    fn send_message_is_acked_and_correlated() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        let frame = conn.send_message(3, "hello");
+        let request_id = match &frame {
+            Frame::Send {
+                request_id,
+                channel_id,
+                content,
+            } => {
+                assert_eq!(*channel_id, 3);
+                assert_eq!(content, "hello");
+                *request_id
+            }
+            other => panic!("expected Send, got {other:?}"),
+        };
+
+        let update = conn.handle(Frame::SendOk {
+            request_id,
+            message_id: 100,
+            position_seq: 42,
+            revision_seq: 1,
+        });
+        match &update.events[..] {
+            [ConnectionEvent::SendAcknowledged {
+                request_id: rid,
+                message_id,
+                position_seq,
+                revision_seq,
+            }] => {
+                assert_eq!(*rid, request_id);
+                assert_eq!(*message_id, 100);
+                assert_eq!(*position_seq, 42);
+                assert_eq!(*revision_seq, 1);
+            }
+            other => panic!("expected SendAcknowledged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_ids_increment_across_calls() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+        let first = conn.send_message(1, "a");
+        let second = conn.send_message(1, "b");
+        let rid = |f: &Frame| match f {
+            Frame::Send { request_id, .. } => *request_id,
+            other => panic!("expected Send, got {other:?}"),
+        };
+        assert_eq!(rid(&first), 1);
+        assert_eq!(rid(&second), 2);
+    }
+
+    #[test]
+    fn a_failed_rpc_reports_the_request_id_without_dropping() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        let frame = conn.send_message(3, "hello");
+        let request_id = match &frame {
+            Frame::Send { request_id, .. } => *request_id,
+            other => panic!("expected Send, got {other:?}"),
+        };
+
+        let update = conn.handle(Frame::Error {
+            request_id: Some(request_id),
+            message: "channel not found".into(),
+        });
+        match &update.events[..] {
+            [ConnectionEvent::RequestFailed {
+                request_id: rid,
+                message,
+            }] => {
+                assert_eq!(*rid, request_id);
+                assert_eq!(message, "channel not found");
+            }
+            other => panic!("expected RequestFailed, got {other:?}"),
+        }
+        // A single RPC failure does not tear the connection down.
+        assert!(conn.is_connected());
+    }
+
+    #[test]
+    fn the_event_stream_reaches_the_front_end() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(message(5, "hi")))));
+        match &update.events[..] {
+            [ConnectionEvent::MessageReceived(m)] => {
+                assert_eq!(m.id, 5);
+                assert_eq!(m.content, "hi");
+            }
+            other => panic!("expected MessageReceived, got {other:?}"),
+        }
+
+        let update = conn.handle(Frame::Event(Event::Edited(Box::new(message(
+            5, "hi there",
+        )))));
+        assert!(matches!(
+            update.events[..],
+            [ConnectionEvent::MessageEdited(_)]
+        ));
+
+        let update = conn.handle(Frame::Event(Event::Deleted {
+            message_id: 5,
+            position_seq: 5,
+            revision_seq: 2,
+        }));
+        match &update.events[..] {
+            [ConnectionEvent::MessageDeleted {
+                message_id,
+                position_seq,
+                revision_seq,
+            }] => {
+                assert_eq!(*message_id, 5);
+                assert_eq!(*position_seq, 5);
+                assert_eq!(*revision_seq, 2);
+            }
+            other => panic!("expected MessageDeleted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_gapfill_read_and_voice_are_correlated() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        let frame = conn.fetch_history(3, 0, 50);
+        let rid = match &frame {
+            Frame::History { request_id, .. } => *request_id,
+            other => panic!("expected History, got {other:?}"),
+        };
+        let update = conn.handle(Frame::HistoryOk {
+            request_id: rid,
+            messages: vec![message(1, "a"), message(2, "b")],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::HistoryReceived {
+                request_id: r,
+                messages,
+            }] => {
+                assert_eq!(*r, rid);
+                assert_eq!(messages.len(), 2);
+            }
+            other => panic!("expected HistoryReceived, got {other:?}"),
+        }
+
+        let frame = conn.gap_fill(3, 1);
+        let rid = match &frame {
+            Frame::GapFill { request_id, .. } => *request_id,
+            other => panic!("expected GapFill, got {other:?}"),
+        };
+        let update = conn.handle(Frame::GapFillOk {
+            request_id: rid,
+            changes: vec![Change::Upserted(Box::new(message(3, "c")))],
+            latest_revision: 5,
+        });
+        match &update.events[..] {
+            [ConnectionEvent::GapFillReceived {
+                request_id: r,
+                changes,
+                latest_revision,
+            }] => {
+                assert_eq!(*r, rid);
+                assert_eq!(changes.len(), 1);
+                assert_eq!(*latest_revision, 5);
+            }
+            other => panic!("expected GapFillReceived, got {other:?}"),
+        }
+
+        let frame = conn.report_read(3, 10);
+        let rid = match &frame {
+            Frame::ReportRead { request_id, .. } => *request_id,
+            other => panic!("expected ReportRead, got {other:?}"),
+        };
+        let update = conn.handle(Frame::Ack { request_id: rid });
+        assert!(matches!(
+            update.events[..],
+            [ConnectionEvent::ReadAcknowledged { .. }]
+        ));
+
+        let frame = conn.voice_members(3);
+        let rid = match &frame {
+            Frame::VoiceMembers { request_id, .. } => *request_id,
+            other => panic!("expected VoiceMembers, got {other:?}"),
+        };
+        let update = conn.handle(Frame::VoiceMembersOk {
+            request_id: rid,
+            members: vec![7, 8],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::VoiceMembersReceived { members, .. }] => {
+                assert_eq!(members, &vec![7, 8]);
+            }
+            other => panic!("expected VoiceMembersReceived, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relayed_signals_reach_the_front_end() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        let frame = conn.signal(
+            3,
+            8,
+            SignalPayload::Sdp {
+                kind: SdpKind::Offer,
+                sdp: "v=0...".into(),
+            },
+        );
+        assert!(matches!(frame, Frame::Signal { .. }));
+
+        let update = conn.handle(Frame::SignalFrom {
+            from: 8,
+            channel_id: 3,
+            payload: SignalPayload::Sdp {
+                kind: SdpKind::Answer,
+                sdp: "v=0...".into(),
+            },
+        });
+        match &update.events[..] {
+            [ConnectionEvent::SignalReceived {
+                from,
+                channel_id,
+                payload,
+            }] => {
+                assert_eq!(*from, 8);
+                assert_eq!(*channel_id, 3);
+                assert!(matches!(
+                    payload,
+                    SignalPayload::Sdp {
+                        kind: SdpKind::Answer,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected SignalReceived, got {other:?}"),
+        }
     }
 }
