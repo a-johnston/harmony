@@ -58,6 +58,12 @@ pub enum IdentityEvent {
     /// to specific parent hashes, it cannot be re-added after a later un-pair:
     /// re-pairing would require a new event with different parents, and these
     /// signatures will not verify against it.
+    ///
+    /// Each device signs [`IdentityEvent::signing_bytes`] twice: once with its
+    /// device key (proving possession) and once with its transfer key (proving
+    /// it also knows the device secret). A thief with an unlocked device has
+    /// the device key but not the secret, so cannot produce the transfer
+    /// signature.
     Pairing {
         /// The two joined histories' heads.
         parents: [EventHash; 2],
@@ -66,10 +72,14 @@ pub enum IdentityEvent {
         device_b: DevicePublicKey,
         /// The device treated as root after this pairing.
         root: DevicePublicKey,
-        /// `device_a`'s signature over [`IdentityEvent::signing_bytes`].
+        /// `device_a`'s device-key signature over [`IdentityEvent::signing_bytes`].
         signature_a: Vec<u8>,
-        /// `device_b`'s signature over [`IdentityEvent::signing_bytes`].
+        /// `device_b`'s device-key signature over [`IdentityEvent::signing_bytes`].
         signature_b: Vec<u8>,
+        /// `device_a`'s transfer-key signature over the same bytes.
+        transfer_signature_a: Vec<u8>,
+        /// `device_b`'s transfer-key signature over the same bytes.
+        transfer_signature_b: Vec<u8>,
     },
     /// Revoke a device: *"un-pair D2."* A single-parent commit appended to the
     /// current head. Removing D2 isolates anything reachable only through D2
@@ -82,8 +92,11 @@ pub enum IdentityEvent {
         target: DevicePublicKey,
         /// The device signing (must be authorized at acceptance).
         signer: DevicePublicKey,
-        /// `signer`'s signature over [`IdentityEvent::signing_bytes`].
+        /// `signer`'s device-key signature over [`IdentityEvent::signing_bytes`].
         signature: Vec<u8>,
+        /// `signer`'s transfer-key signature over the same bytes (proves the
+        /// signer knows the secret, not just the device key).
+        transfer_signature: Vec<u8>,
     },
     /// Move the root to another device. A single-parent commit; only the
     /// current root may sign it.
@@ -94,8 +107,11 @@ pub enum IdentityEvent {
         new_root: DevicePublicKey,
         /// The signing device (must be the current root).
         signer: DevicePublicKey,
-        /// `signer`'s signature over [`IdentityEvent::signing_bytes`].
+        /// `signer`'s device-key signature over [`IdentityEvent::signing_bytes`].
         signature: Vec<u8>,
+        /// `signer`'s transfer-key signature over the same bytes (proves the
+        /// root knows the secret, not just the device key).
+        transfer_signature: Vec<u8>,
     },
 }
 
@@ -177,6 +193,8 @@ mod tests {
             root: vec![10; 1312],
             signature_a: vec![0xa; 16],
             signature_b: vec![0xb; 16],
+            transfer_signature_a: vec![0xc; 16],
+            transfer_signature_b: vec![0xd; 16],
         }
     }
 
@@ -204,15 +222,19 @@ mod tests {
     fn signing_bytes_exclude_the_signatures() {
         let mut event = sample_pairing();
         let before = event.signing_bytes().expect("pairing signs");
-        // Mutate both signatures; the signing payload must not budge.
+        // Mutate all four signatures; the signing payload must not budge.
         if let IdentityEvent::Pairing {
             signature_a,
             signature_b,
+            transfer_signature_a,
+            transfer_signature_b,
             ..
         } = &mut event
         {
             signature_a[0] ^= 0xff;
             signature_b[0] ^= 0xff;
+            transfer_signature_a[0] ^= 0xff;
+            transfer_signature_b[0] ^= 0xff;
         }
         let after = event.signing_bytes().expect("pairing signs");
         assert_eq!(before, after, "signing bytes ignore the signatures");
@@ -225,12 +247,14 @@ mod tests {
             target: vec![9; 1312],
             signer: vec![10; 1312],
             signature: vec![0xc; 16],
+            transfer_signature: vec![0xd; 16],
         };
         let transfer = IdentityEvent::RootTransfer {
             parent: vec![1; 32],
             new_root: vec![9; 1312],
             signer: vec![10; 1312],
             signature: vec![0xc; 16],
+            transfer_signature: vec![0xd; 16],
         };
         // Same fields, different kinds: the tags must keep the payloads apart.
         assert_ne!(unpair.signing_bytes(), transfer.signing_bytes());

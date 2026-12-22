@@ -20,15 +20,22 @@
 //!
 //! Events are applied in acceptance order. An event is accepted only if:
 //! - every parent hash it references is already known (chain integrity), and
-//! - its signature(s) verify, and
+//! - its device-key signature(s) verify, and
+//! - its transfer-key signature(s) verify against the signer's
+//!   genesis-committed transfer key — proving the signer knows the device
+//!   *secret*, not merely the device key, and
 //! - its signer was authorized *at the moment of acceptance* — checked against
 //!   the state built from previously accepted events, **not** the event's own
 //!   ancestry. An event signed by a device that has since been un-paired is
 //!   therefore rejected if it arrives after the un-pair.
 //!
-//! NOTE: this validates device-key signatures and acceptance-time authority. The
-//! transfer-key proof (the approver knowing the device secret) is a separate,
-//! additive check layered on the same events; see the M4 ledger.
+//! The transfer-key proof is what raises the bar from "holds the device key" to
+//! "knows the device secret": the transfer key is derived from the secret via a
+//! memory-hard KDF (`harmony_crypto::transfer_key_from_secret`), so a thief with
+//! an unlocked device — device key, not secret — cannot produce a valid transfer
+//! signature. And because a device is *defined by* its genesis, a second genesis
+//! for the same device is rejected rather than allowed to overwrite the committed
+//! transfer key.
 
 use std::collections::{HashMap, HashSet};
 
@@ -56,6 +63,13 @@ pub enum FoldError {
     UnpairRoot { index: usize },
     /// The history contains no genesis, so there is no root.
     MissingGenesis,
+    /// A genesis was presented for a device that already committed a transfer
+    /// key. A device is defined by its genesis; replacing the commitment is
+    /// invalid, so this is rejected rather than overwritten.
+    ConflictingGenesis { index: usize },
+    /// An event's signer has no committed transfer key in the history (no
+    /// genesis), so its transfer-key signature cannot be verified.
+    MissingCommitment { index: usize },
 }
 
 impl std::fmt::Display for FoldError {
@@ -76,6 +90,14 @@ impl std::fmt::Display for FoldError {
             }
             Self::UnpairRoot { index } => write!(f, "event {index} attempts to un-pair the root"),
             Self::MissingGenesis => write!(f, "the history contains no genesis event"),
+            Self::ConflictingGenesis { index } => write!(
+                f,
+                "event {index} is a genesis for a device that already committed a transfer key"
+            ),
+            Self::MissingCommitment { index } => write!(
+                f,
+                "event {index} is signed by a device with no committed transfer key"
+            ),
         }
     }
 }
@@ -171,6 +193,14 @@ fn apply(graph: &mut AuthGraph, event: &IdentityEvent, index: usize) -> Result<(
             device_key,
             transfer_commitment,
         } => {
+            // A device is defined by its genesis. A second genesis for a device
+            // that already committed a transfer key is rejected, not allowed to
+            // overwrite the commitment — otherwise an authorized device could
+            // re-issue a genesis carrying its own transfer key and impersonate
+            // the device once transfer proofs are enforced.
+            if graph.commitments.contains_key(device_key) {
+                return Err(FoldError::ConflictingGenesis { index });
+            }
             graph
                 .commitments
                 .insert(device_key.clone(), transfer_commitment.clone());
@@ -186,6 +216,8 @@ fn apply(graph: &mut AuthGraph, event: &IdentityEvent, index: usize) -> Result<(
             root,
             signature_a,
             signature_b,
+            transfer_signature_a,
+            transfer_signature_b,
             ..
         } => {
             let signing = event
@@ -203,6 +235,10 @@ fn apply(graph: &mut AuthGraph, event: &IdentityEvent, index: usize) -> Result<(
             if !graph.is_authorized(device_a) && !graph.is_authorized(device_b) {
                 return Err(FoldError::Unauthorized { index });
             }
+            // Both devices must also prove they know the device secret, via a
+            // transfer-key signature over the same bytes.
+            verify_transfer(graph, device_a, &signing, transfer_signature_a, index)?;
+            verify_transfer(graph, device_b, &signing, transfer_signature_b, index)?;
             graph.add_edge(device_a, device_b);
             graph.root = Some(root.clone());
         }
@@ -210,6 +246,7 @@ fn apply(graph: &mut AuthGraph, event: &IdentityEvent, index: usize) -> Result<(
             target,
             signer,
             signature,
+            transfer_signature,
             ..
         } => {
             let signing = event
@@ -221,6 +258,7 @@ fn apply(graph: &mut AuthGraph, event: &IdentityEvent, index: usize) -> Result<(
             if !graph.is_authorized(signer) {
                 return Err(FoldError::Unauthorized { index });
             }
+            verify_transfer(graph, signer, &signing, transfer_signature, index)?;
             if graph.root.as_ref() == Some(target) {
                 return Err(FoldError::UnpairRoot { index });
             }
@@ -230,6 +268,7 @@ fn apply(graph: &mut AuthGraph, event: &IdentityEvent, index: usize) -> Result<(
             new_root,
             signer,
             signature,
+            transfer_signature,
             ..
         } => {
             let signing = event
@@ -242,11 +281,33 @@ fn apply(graph: &mut AuthGraph, event: &IdentityEvent, index: usize) -> Result<(
             if graph.root.as_ref() != Some(signer) {
                 return Err(FoldError::Unauthorized { index });
             }
+            verify_transfer(graph, signer, &signing, transfer_signature, index)?;
             graph.root = Some(new_root.clone());
         }
     }
 
     graph.known_hashes.insert(event.event_hash());
+    Ok(())
+}
+
+/// Verify a transfer-key signature against the signer's genesis-committed
+/// transfer key. The commitment must already be in the graph (the signer's
+/// genesis was accepted earlier); a signer with no committed transfer key cannot
+/// prove secret knowledge, so this is rejected.
+fn verify_transfer(
+    graph: &AuthGraph,
+    device: &DevicePublicKey,
+    signing: &[u8],
+    transfer_signature: &[u8],
+    index: usize,
+) -> Result<(), FoldError> {
+    let commitment = graph
+        .commitments
+        .get(device)
+        .ok_or(FoldError::MissingCommitment { index })?;
+    if !harmony_crypto::verify(commitment, signing, transfer_signature) {
+        return Err(FoldError::BadSignature { index });
+    }
     Ok(())
 }
 
@@ -258,24 +319,34 @@ mod tests {
 
     use super::*;
 
-    /// A device stand-in: its signing key plus encoded public key.
+    /// A device stand-in: its device signing key, its transfer signing key, and
+    /// the encoded public keys for both.
     struct Device {
         key: harmony_crypto::DeviceSigningKey,
         public: DevicePublicKey,
+        transfer_key: harmony_crypto::DeviceSigningKey,
+        transfer_public: DevicePublicKey,
     }
 
     impl Device {
         fn new() -> Self {
             let key = generate_signing_key();
             let public = public_key_bytes(&key);
-            Self { key, public }
+            let transfer_key = generate_signing_key();
+            let transfer_public = public_key_bytes(&transfer_key);
+            Self {
+                key,
+                public,
+                transfer_key,
+                transfer_public,
+            }
         }
     }
 
     fn genesis(device: &Device) -> IdentityEvent {
         IdentityEvent::Genesis {
             device_key: device.public.clone(),
-            transfer_commitment: vec![0xaa; 32],
+            transfer_commitment: device.transfer_public.clone(),
         }
     }
 
@@ -296,6 +367,8 @@ mod tests {
             root: root.clone(),
             signature_a: vec![],
             signature_b: vec![],
+            transfer_signature_a: vec![],
+            transfer_signature_b: vec![],
         }
         .signing_bytes()
         .expect("a pairing always has signing bytes");
@@ -306,6 +379,8 @@ mod tests {
             root: root.clone(),
             signature_a: sign(&a.key, &signing),
             signature_b: sign(&b.key, &signing),
+            transfer_signature_a: sign(&a.transfer_key, &signing),
+            transfer_signature_b: sign(&b.transfer_key, &signing),
         }
     }
 
@@ -315,6 +390,7 @@ mod tests {
             target: target.clone(),
             signer: signer.public.clone(),
             signature: vec![],
+            transfer_signature: vec![],
         }
         .signing_bytes()
         .expect("an un-pair always has signing bytes");
@@ -323,6 +399,7 @@ mod tests {
             target: target.clone(),
             signer: signer.public.clone(),
             signature: sign(&signer.key, &signing),
+            transfer_signature: sign(&signer.transfer_key, &signing),
         }
     }
 
@@ -336,6 +413,7 @@ mod tests {
             new_root: new_root.clone(),
             signer: signer.public.clone(),
             signature: vec![],
+            transfer_signature: vec![],
         }
         .signing_bytes()
         .expect("a root transfer always has signing bytes");
@@ -344,6 +422,7 @@ mod tests {
             new_root: new_root.clone(),
             signer: signer.public.clone(),
             signature: sign(&signer.key, &signing),
+            transfer_signature: sign(&signer.transfer_key, &signing),
         }
     }
 
@@ -603,5 +682,104 @@ mod tests {
             set(&[&d1.public, &d3.public, &d4.public]),
             "d4 survives via the d3 path; only d2 is cut"
         );
+    }
+
+    #[test]
+    fn a_forged_transfer_signature_is_rejected() {
+        // The unlocked-device thief: d2's device-key signature is valid (the
+        // thief has the device key), but the transfer proof is forged by signing
+        // with the *device* key instead of the transfer key. It will not verify
+        // against d2's genesis-committed transfer key.
+        let d1 = Device::new();
+        let d2 = Device::new();
+        let g1 = genesis(&d1);
+        let g2 = genesis(&d2);
+        let signing = IdentityEvent::Pairing {
+            parents: [g1.event_hash(), g2.event_hash()],
+            device_a: d1.public.clone(),
+            device_b: d2.public.clone(),
+            root: d1.public.clone(),
+            signature_a: vec![],
+            signature_b: vec![],
+            transfer_signature_a: vec![],
+            transfer_signature_b: vec![],
+        }
+        .signing_bytes()
+        .expect("a pairing always has signing bytes");
+        let pair = IdentityEvent::Pairing {
+            parents: [g1.event_hash(), g2.event_hash()],
+            device_a: d1.public.clone(),
+            device_b: d2.public.clone(),
+            root: d1.public.clone(),
+            signature_a: sign(&d1.key, &signing),
+            signature_b: sign(&d2.key, &signing),
+            transfer_signature_a: sign(&d1.transfer_key, &signing),
+            // Forgery: d2's device key, not its transfer key.
+            transfer_signature_b: sign(&d2.key, &signing),
+        };
+        let err = fold(&[g1, g2, pair]).unwrap_err();
+        assert_eq!(err, FoldError::BadSignature { index: 2 });
+    }
+
+    #[test]
+    fn a_pairing_with_a_missing_transfer_signature_is_rejected() {
+        let d1 = Device::new();
+        let d2 = Device::new();
+        let g1 = genesis(&d1);
+        let g2 = genesis(&d2);
+        let mut pair = pairing(&d1, &d2, &d1.public, &g1.event_hash(), &g2.event_hash());
+        if let IdentityEvent::Pairing {
+            transfer_signature_b,
+            ..
+        } = &mut pair
+        {
+            *transfer_signature_b = vec![];
+        }
+        let err = fold(&[g1, g2, pair]).unwrap_err();
+        assert_eq!(err, FoldError::BadSignature { index: 2 });
+    }
+
+    #[test]
+    fn a_conflicting_genesis_is_rejected() {
+        // A device is defined by its genesis: a second genesis for d1 carrying a
+        // different transfer commitment must not overwrite the first.
+        let d1 = Device::new();
+        let g1 = genesis(&d1);
+        let impostor = IdentityEvent::Genesis {
+            device_key: d1.public.clone(),
+            transfer_commitment: vec![0xbb; 32],
+        };
+        let err = fold(&[g1, impostor]).unwrap_err();
+        assert_eq!(err, FoldError::ConflictingGenesis { index: 1 });
+    }
+
+    #[test]
+    fn an_unpair_without_a_valid_transfer_signature_is_rejected() {
+        // d1 un-pairs d2 but signs the transfer proof with its device key.
+        let d1 = Device::new();
+        let d2 = Device::new();
+        let g1 = genesis(&d1);
+        let g2 = genesis(&d2);
+        let pair12 = pairing(&d1, &d2, &d1.public, &g1.event_hash(), &g2.event_hash());
+        let h_pair12 = pair12.event_hash();
+        let signing = IdentityEvent::Unpair {
+            parent: h_pair12.clone(),
+            target: d2.public.clone(),
+            signer: d1.public.clone(),
+            signature: vec![],
+            transfer_signature: vec![],
+        }
+        .signing_bytes()
+        .expect("an un-pair always has signing bytes");
+        let unpair = IdentityEvent::Unpair {
+            parent: h_pair12,
+            target: d2.public.clone(),
+            signer: d1.public.clone(),
+            signature: sign(&d1.key, &signing),
+            // Forgery: device key, not transfer key.
+            transfer_signature: sign(&d1.key, &signing),
+        };
+        let err = fold(&[g1, g2, pair12, unpair]).unwrap_err();
+        assert_eq!(err, FoldError::BadSignature { index: 3 });
     }
 }

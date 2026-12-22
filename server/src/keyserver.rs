@@ -243,53 +243,79 @@ mod tests {
 
     use super::*;
 
-    /// A test device: its signing key plus encoded public key.
+    /// A test device: its device signing key, its transfer signing key, and the
+    /// encoded public keys for both.
     struct Device {
         key: DeviceSigningKey,
         public: Vec<u8>,
+        transfer_key: DeviceSigningKey,
+        transfer_public: Vec<u8>,
     }
 
     impl Device {
         fn new() -> Self {
             let key = generate_signing_key();
             let public = public_key_bytes(&key);
-            Self { key, public }
+            let transfer_key = generate_signing_key();
+            let transfer_public = public_key_bytes(&transfer_key);
+            Self {
+                key,
+                public,
+                transfer_key,
+                transfer_public,
+            }
         }
     }
 
     fn genesis(d: &Device) -> IdentityEvent {
         IdentityEvent::Genesis {
             device_key: d.public.clone(),
-            transfer_commitment: vec![0xaa; 32],
+            transfer_commitment: d.transfer_public.clone(),
         }
     }
 
     /// A pairing merge-commit joining `a` and `b` with `root` named, co-signed.
     fn pairing(a: &Device, b: &Device, root: &Device, h1: &[u8], h2: &[u8]) -> IdentityEvent {
-        let build = |signature_a: Vec<u8>, signature_b: Vec<u8>| IdentityEvent::Pairing {
+        let build = |signature_a: Vec<u8>,
+                     signature_b: Vec<u8>,
+                     transfer_signature_a: Vec<u8>,
+                     transfer_signature_b: Vec<u8>| IdentityEvent::Pairing {
             parents: [h1.to_vec(), h2.to_vec()],
             device_a: a.public.clone(),
             device_b: b.public.clone(),
             root: root.public.clone(),
             signature_a,
             signature_b,
+            transfer_signature_a,
+            transfer_signature_b,
         };
-        let signing = build(vec![], vec![])
+        let signing = build(vec![], vec![], vec![], vec![])
             .signing_bytes()
             .expect("pairing signs");
-        build(sign(&a.key, &signing), sign(&b.key, &signing))
+        build(
+            sign(&a.key, &signing),
+            sign(&b.key, &signing),
+            sign(&a.transfer_key, &signing),
+            sign(&b.transfer_key, &signing),
+        )
     }
 
     /// An un-pair of `target` signed by `signer`.
     fn unpair(signer: &Device, target: &Device, parent: &[u8]) -> IdentityEvent {
-        let build = |signature: Vec<u8>| IdentityEvent::Unpair {
+        let build = |signature: Vec<u8>, transfer_signature: Vec<u8>| IdentityEvent::Unpair {
             parent: parent.to_vec(),
             target: target.public.clone(),
             signer: signer.public.clone(),
             signature,
+            transfer_signature,
         };
-        let signing = build(vec![]).signing_bytes().expect("un-pair signs");
-        build(sign(&signer.key, &signing))
+        let signing = build(vec![], vec![])
+            .signing_bytes()
+            .expect("un-pair signs");
+        build(
+            sign(&signer.key, &signing),
+            sign(&signer.transfer_key, &signing),
+        )
     }
 
     /// A fresh temp DB + pool. The tempdir is returned so it outlives the pool.

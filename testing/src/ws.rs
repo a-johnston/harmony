@@ -46,9 +46,10 @@ impl TestClient {
     pub async fn connect_with_version(addr: SocketAddr, version: u32) -> Result<TestClient> {
         let signing_key = generate_signing_key();
         let public_key = public_key_bytes(&signing_key);
-        // A lone genesis is the whole chain for a single-device test client. The
-        // transfer commitment is a dummy — the server stores it but nothing here
-        // verifies a transfer signature.
+        // A lone genesis is the whole chain for a single-device test client. A
+        // genesis carries no transfer signature, so there is nothing for the fold
+        // to verify here; the commitment is stored but unused until this device
+        // pairs (which this client never does).
         let genesis = IdentityEvent::Genesis {
             device_key: public_key,
             transfer_commitment: vec![0; 32],
