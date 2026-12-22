@@ -9,8 +9,10 @@
 //! confirmations this library requires, moves protocol blobs between devices,
 //! and renders results. Nothing security-bearing lives in the front end.
 
+mod connection;
 mod device;
 mod pairing;
 
+pub use connection::{Connection, ConnectionEvent, ConnectionUpdate, IdentityInfo};
 pub use device::{setup_device, Device};
 pub use pairing::{PairingError, PairingSession, PeerInfo, RootChoice};
