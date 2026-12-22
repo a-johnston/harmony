@@ -1,0 +1,16 @@
+[package]
+name = "harmony-client-lib"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+# The frontend-agnostic client library: device identity, the pairing exchange,
+# and signing of identity events. Pure — no UI, no I/O, no async — so the
+# security-critical client logic can be analyzed and tested in isolation, the
+# same way the identity kernel's fold is. A dioxus (or other) front end is a
+# thin layer that calls into this crate and supplies the secret, the
+# confirmations, and the transport for protocol blobs.
+
+[dependencies]
+harmony-identity = { path = "../identity" }
+harmony-crypto = { path = "../crypto" }

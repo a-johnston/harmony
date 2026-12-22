@@ -1,0 +1,14 @@
+//! Harmony client library — the frontend-agnostic client-side logic.
+//!
+//! This crate holds the security-critical client behavior: device identity
+//! (setup and the transfer-key derivation), the pairing exchange, and signing
+//! of identity events. It is deliberately pure — no UI framework, no I/O, no
+//! async runtime — so the logic can be analyzed and tested in isolation, the
+//! same way the identity kernel's fold is. A dioxus (or other) front end is a
+//! thin layer over this crate: it collects the device secret, surfaces the
+//! confirmations this library requires, moves protocol blobs between devices,
+//! and renders results. Nothing security-bearing lives in the front end.
+
+mod device;
+
+pub use device::{setup_device, Device};

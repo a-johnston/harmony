@@ -1,0 +1,254 @@
+//! Device identity: setup from a secret, and signing of identity events.
+
+use harmony_identity::{DevicePublicKey, EventHash, IdentityEvent, TransferCommitment};
+
+/// A device's identity: its signing keys, public keys, genesis, and current head.
+///
+/// The device key and transfer key are held in memory for signing; the secret
+/// itself is never stored by this library. Persistence and secure storage of
+/// the keys are the caller's responsibility.
+pub struct Device {
+    /// The device's ML-DSA signing key (private).
+    signing_key: harmony_crypto::DeviceSigningKey,
+    /// The device's public key — the identity kernel's `device_key`.
+    public_key: DevicePublicKey,
+    /// The device's transfer signing key (private), derived from the secret.
+    transfer_key: harmony_crypto::DeviceSigningKey,
+    /// The transfer key's public half, committed in the genesis.
+    transfer_public: TransferCommitment,
+    /// The device's unsigned genesis event.
+    genesis: IdentityEvent,
+    /// The device's current head: the event its next commit extends.
+    head: EventHash,
+}
+
+impl Device {
+    /// The device's public key.
+    pub fn public_key(&self) -> &DevicePublicKey {
+        &self.public_key
+    }
+
+    /// The device's transfer-key commitment (the public half of its transfer key).
+    pub fn transfer_public(&self) -> &TransferCommitment {
+        &self.transfer_public
+    }
+
+    /// The device's genesis event.
+    pub fn genesis(&self) -> &IdentityEvent {
+        &self.genesis
+    }
+
+    /// The device's current head — the event its next commit extends.
+    pub fn head(&self) -> &EventHash {
+        &self.head
+    }
+
+    /// Sign an un-pair of `target`, chained off the device's current head.
+    ///
+    /// The fold still enforces that the signer is authorized and the target is
+    /// not the root; this only produces a correctly-signed event.
+    pub fn sign_unpair(&self, target: DevicePublicKey) -> IdentityEvent {
+        let parent = self.head.clone();
+        let signing = IdentityEvent::Unpair {
+            parent: parent.clone(),
+            target: target.clone(),
+            signer: self.public_key.clone(),
+            signature: vec![],
+            transfer_signature: vec![],
+        }
+        .signing_bytes()
+        .expect("an un-pair always has signing bytes");
+        IdentityEvent::Unpair {
+            parent,
+            target,
+            signer: self.public_key.clone(),
+            signature: harmony_crypto::sign(&self.signing_key, &signing),
+            transfer_signature: harmony_crypto::sign(&self.transfer_key, &signing),
+        }
+    }
+
+    /// Sign a root transfer to `new_root`, chained off the device's current head.
+    ///
+    /// The fold enforces that only the current root may do this.
+    pub fn sign_root_transfer(&self, new_root: DevicePublicKey) -> IdentityEvent {
+        let parent = self.head.clone();
+        let signing = IdentityEvent::RootTransfer {
+            parent: parent.clone(),
+            new_root: new_root.clone(),
+            signer: self.public_key.clone(),
+            signature: vec![],
+            transfer_signature: vec![],
+        }
+        .signing_bytes()
+        .expect("a root transfer always has signing bytes");
+        IdentityEvent::RootTransfer {
+            parent,
+            new_root,
+            signer: self.public_key.clone(),
+            signature: harmony_crypto::sign(&self.signing_key, &signing),
+            transfer_signature: harmony_crypto::sign(&self.transfer_key, &signing),
+        }
+    }
+
+    /// Record that `event` is now the device's latest event, advancing the head.
+    ///
+    /// Call this once an event the device produced (or accepted) is part of its
+    /// history, so the next commit chains off it.
+    pub fn record_event(&mut self, event: &IdentityEvent) {
+        self.head = event.event_hash();
+    }
+}
+
+/// Set up a new device from its secret.
+///
+/// Generates a fresh ML-DSA-44 device key, derives the transfer key as
+/// `Argon2id(secret, device_key)`, and builds the unsigned genesis committing
+/// the transfer public key. The secret is used here and never stored.
+pub fn setup_device(secret: &[u8]) -> Device {
+    let signing_key = harmony_crypto::generate_signing_key();
+    let public_key = harmony_crypto::public_key_bytes(&signing_key);
+    let transfer_key = harmony_crypto::transfer_key_from_secret(secret, &public_key);
+    let transfer_public = harmony_crypto::public_key_bytes(&transfer_key);
+    let genesis = IdentityEvent::Genesis {
+        device_key: public_key.clone(),
+        transfer_commitment: transfer_public.clone(),
+    };
+    let head = genesis.event_hash();
+    Device {
+        signing_key,
+        public_key,
+        transfer_key,
+        transfer_public,
+        genesis,
+        head,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmony_identity::fold;
+
+    #[test]
+    fn setup_device_produces_a_genesis_the_fold_accepts() {
+        let device = setup_device(b"a device secret");
+        let state = fold(&[device.genesis().clone()]).expect("a lone genesis folds");
+        assert_eq!(state.root, *device.public_key());
+        assert!(state.authorized.contains(device.public_key()));
+    }
+
+    #[test]
+    fn genesis_commits_to_the_derived_transfer_key() {
+        let device = setup_device(b"a device secret");
+        match device.genesis() {
+            IdentityEvent::Genesis {
+                device_key,
+                transfer_commitment,
+            } => {
+                assert_eq!(device_key, device.public_key());
+                assert_eq!(transfer_commitment, device.transfer_public());
+            }
+            other => panic!("expected a genesis, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_transfer_key_is_derived_from_the_secret_and_device_key() {
+        // Same secret, two setups: the device keys are random, so the transfer
+        // keys (bound to the device key) differ.
+        let d1 = setup_device(b"same secret");
+        let d2 = setup_device(b"same secret");
+        assert_ne!(d1.public_key(), d2.public_key());
+        assert_ne!(
+            d1.transfer_public(),
+            d2.transfer_public(),
+            "transfer key is bound to the random device key"
+        );
+    }
+
+    #[test]
+    fn the_head_starts_at_the_genesis() {
+        let device = setup_device(b"a device secret");
+        assert_eq!(device.head(), &device.genesis().event_hash());
+    }
+
+    #[test]
+    fn sign_unpair_is_signed_by_both_keys_over_the_current_head() {
+        let device = setup_device(b"a device secret");
+        let target = vec![9u8; harmony_crypto::PUBLIC_KEY_LEN];
+        let unpair = device.sign_unpair(target.clone());
+        match &unpair {
+            IdentityEvent::Unpair {
+                parent,
+                target: t,
+                signer,
+                signature,
+                transfer_signature,
+            } => {
+                assert_eq!(parent, device.head());
+                assert_eq!(t, &target);
+                assert_eq!(signer, device.public_key());
+                let signing = IdentityEvent::Unpair {
+                    parent: parent.clone(),
+                    target: t.clone(),
+                    signer: signer.clone(),
+                    signature: vec![],
+                    transfer_signature: vec![],
+                }
+                .signing_bytes()
+                .expect("an un-pair always has signing bytes");
+                assert!(harmony_crypto::verify(
+                    device.public_key(),
+                    &signing,
+                    signature
+                ));
+                assert!(harmony_crypto::verify(
+                    device.transfer_public(),
+                    &signing,
+                    transfer_signature
+                ));
+            }
+            other => panic!("expected an un-pair, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sign_root_transfer_is_signed_by_both_keys_over_the_current_head() {
+        let device = setup_device(b"a device secret");
+        let new_root = vec![7u8; harmony_crypto::PUBLIC_KEY_LEN];
+        let transfer = device.sign_root_transfer(new_root.clone());
+        match &transfer {
+            IdentityEvent::RootTransfer {
+                parent,
+                new_root: nr,
+                signer,
+                signature,
+                transfer_signature,
+            } => {
+                assert_eq!(parent, device.head());
+                assert_eq!(nr, &new_root);
+                assert_eq!(signer, device.public_key());
+                let signing = IdentityEvent::RootTransfer {
+                    parent: parent.clone(),
+                    new_root: nr.clone(),
+                    signer: signer.clone(),
+                    signature: vec![],
+                    transfer_signature: vec![],
+                }
+                .signing_bytes()
+                .expect("a root transfer always has signing bytes");
+                assert!(harmony_crypto::verify(
+                    device.public_key(),
+                    &signing,
+                    signature
+                ));
+                assert!(harmony_crypto::verify(
+                    device.transfer_public(),
+                    &signing,
+                    transfer_signature
+                ));
+            }
+            other => panic!("expected a root transfer, got {other:?}"),
+        }
+    }
+}

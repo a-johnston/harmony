@@ -784,6 +784,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-client-lib"
+version = "0.1.0"
+dependencies = [
+ "harmony-crypto",
+ "harmony-identity",
+]
+
+[[package]]
 name = "harmony-crypto"
 version = "0.1.0"
 dependencies = [
