@@ -103,41 +103,39 @@ Considered and deferred, not prioritized: per-message signing with the device ke
 
 Device keys are **ML-DSA** (FIPS 204, lattice-based), not Ed25519 / 256-bit ECC. The Dec 2026 NSA advisory treats 256-bit elliptic curves (P-256, Curve25519/X25519/Ed25519) as likely broken or significantly weakened by classical, AI-driven cryptanalysis; ML-DSA is unaffected. The parameter set (ML-DSA-44, ~128-bit) is the single point of change in the `crypto` crate.
 
-As briefly mentioned above, user identity is tied to device identity, and devices can sign for one another to chain them and allow multiple devices to authenticate as a given user. There is no central server which authenticates user logins and no way to recover an account from a password if all devices are lost. The first device used to join a server is considered the "root" device for that server, and so connecting from other devices requires that device to be paired to the original device. For example, if we have device A, device B, user U1 and server S1, we might see the flow:
+As briefly mentioned above, user identity is tied to device identity: devices sign for one another to authorize further devices to authenticate as a given user. There is no central server which authenticates user logins and no way to recover an account from a password if all devices are lost.
 
-- A connects to S1, registers a new user U1
-  - S1 tracks A's public key as U1's root device
-- B connects to S1, no existing user
-- B scans a qr / copies a code from A or vice versa to pair the two devices
-  - A now carries a signed pairing from B and vice versa
-- B reconnects to S1, advertises its own key and the signed pairing from A
-  - S1 recognizes A's signature and allows B to connect as U1
-  - S1 associates B with U1, but keeps A as the "root" device
+Each device, at setup — before it is shared with any server or linked to another — allocates its identity anchor. It generates an ML-DSA keypair; the user enters a **per-device secret** (see Device secret); the device derives a **transfer key** from that secret bound to the device key (a memory-hard KDF) and commits its public half; and it emits a **genesis event** naming the device key and the transfer-key commitment. The genesis is an unsigned trust anchor — there is no earlier key to sign with — and it is the moment the device is most trusted: it attests only to itself and makes no claim about any other device.
 
-If we extend this to a second server S2 and a second user U2:
+A user's authorization history is a **hash-chained event log forming a DAG**. Every event is content-addressed and links to its parent by hash, so editing, dropping, or reordering any event breaks every descendant's link and makes a fork point locatable. Above the genesis events sit three kinds of signed event:
 
-- B connects to S2 and registers a new user U2
-  - S2 associates U2 with B as the root device
-- A connects to S2 and connects as U2
-  - A already carries B's signed pairing, which S2 recognizes
-  - S2 associates A with U2 but keeps B as the "root" device
+- **Pairing** is a **merge-commit** that joins two device histories. It carries **two parents** — the effective heads of the two chains being joined, possibly just two genesis events — and **explicitly names the root device** as of that moment. It is **co-signed by both devices**, so the named root is non-disputable. Anchored to specific parent hashes, it cannot be re-added after a later un-pair: re-pairing would need a new event with different parents, and the original signatures will not verify against it.
+- **Un-pair** revokes a device.
+- **Root transfer** moves the root to another device; only the current root may sign it.
+
+**Authorization is reachability.** The server folds the log into an authorization graph (nodes are device keys, an edge where one device authorized another) and treats the devices **reachable from the root** as the ones associated with the user. Un-pairing removes a device and isolates anything reachable only through it — transitive un-pair falls out of reachability, with no explicit descendant events — and a later edge from the root re-authorizes an isolated device. Authorization is a property of the *current* graph, not a one-way blacklist. An event is accepted only if its signer was reachable from the root **at the moment the server accepted it**, so an event from an already-unpaired device is rejected even if it was signed while the signer was still authorized.
+
+For example, with device A, device B, user U1 and server S1: A connects and presents its genesis; S1, seeing A's key for the first time, creates U1 rooted at A. B is set up (its own genesis) and pairs with A out-of-band; the pairing merge-commit joins their histories and names A as root. When B reconnects and presents the merged history, S1 folds it — A is root, both are reachable — and associates B with U1. Presenting the same events to a second server S2 creates an unrelated user U2: devices and pairings are shared across servers, but user identity is per-server.
 
 Pairings are device-level, not scoped to a single server: a pairing created on one server is the same pairing presented on another. The two users U1 and U2 remain unrelated; only the devices and their pairings are shared.
 
+**The server holds the full graph; each device holds a view.** Devices pair out-of-band and sync opportunistically — device-to-device events do not necessarily pass through any single server — so divergent views are normal, not exceptional. Each device presents a chain that is a *subset* of the full graph the server tracks, and the server is always merging divergent views. The server's stored history is authoritative: it folds the union of what it has stored and what a device presents, so a device cannot hide a revocation or slip in a conflicting event by omitting what the server already knows.
+
 #### Device secret
 
-Each user also holds a secret — a password or passphrase — that is never stored on any device and never kept in memory outside a signing or unwrapping operation. It serves two purposes:
+Each device carries its own secret — a password or passphrase — entered when the device is set up. It is never stored on the device and never kept in memory outside a signing or unwrapping operation. If the user chooses to reuse one secret across devices, that is their choice; the design neither requires nor depends on it. The secret serves two purposes:
 
 - Unwrapping device key material on devices that cannot store it in a system keychain (symmetric decryption of the local key store).
-- Authorizing pairing and root-device transfer events.
+- Deriving the device's **transfer key**, bound to the device key by a memory-hard KDF. The transfer key's public half is committed in the device's genesis, and pairing and root-transfer events are additionally signed by the transfer key — proving the approver knows the secret, not merely controls the device. A thief with an unlocked device has the device key but not the secret-derived key, so cannot produce that second signature.
 
 This is the weakest part of the design and is treated as such. What it buys: a thief with a stolen, unlocked device can use the existing session, but cannot pair new devices or migrate the root device without the secret — the account can be used but not taken. What it does not buy: a stolen unlocked device remains usable until a revocation propagates (below), and a thief who learns the secret has everything. There is no centralized login here, so there is no centralized revocation either; that window is accepted.
 
-#### Revocation and precedence
+#### Revocation
 
-- A device can un-pair from another device; each server tracks the un-pair entries that its own devices present.
-- The root device's statements take precedence. If A presents "B is unpaired", the server rejects B's connection even if B advertises a pairing signed by A. A non-root device can never sever the root or override the root's revocations.
-- A client pushes its current un-pair/revocation state to each server when it connects. Until some device carrying the updated state reconnects, a server may still accept a device that has been unpaired. This window is inherent to having no central revocation service, and is accepted; the device secret limits what a thief can do inside it.
+- A device can un-pair another device; the un-pair is an event in the log. Because authorization is reachability from the root, removing a device also isolates anything reachable only through it — transitive un-pair falls out of the graph, with no explicit descendant events — and a later edge from the root re-authorizes an isolated device.
+- The server's stored history is authoritative. A device presenting a chain that omits a revocation the server has already accepted is rejected: the server folds the union of stored and presented events, so a revocation cannot be hidden by omission.
+- The root cannot be un-paired, and only the root can move the root (by transfer). An event is accepted only if its signer was reachable from the root at the moment of acceptance, so events signed by an already-unpaired device are rejected.
+- Until some device carrying the updated chain reconnects, a server that has not yet seen a revocation may still accept the unpaired device. This window is inherent to having no central revocation service, and is accepted; the device secret limits what a thief can do inside it.
 
 Un-pairing severs the chain but does not move root: after A un-pairs from B, A can still connect as U1, but B remains the root device for U2 on S2, so A cannot connect as U2 until root is migrated or reassigned.
 
@@ -145,7 +143,7 @@ Un-pairing severs the chain but does not move root: after A un-pairs from B, A c
 
 Migration is for moving between devices the user still controls — a phone lost but the PC in hand, or intentionally transferring off a device that will be wiped or sold. It is not a takeover defense: a thief holding the root device's key can sign a transfer message indistinguishable from the real root's. The device secret is what stops this, since transfers require it.
 
-Mechanism: during pairing, alongside the pairing message, a root-transfer message signed by both devices is added to the chain. Servers tracking the old root switch to the new root the next time either device connects (both carry the signed message). In practice it's easier to lose a phone than an entire PC, so making the PC the root device for both users is the safer default.
+Mechanism: a root transfer is an event in the log signed by the current root, naming the device that becomes the new root. Servers tracking the old root switch to the new root the next time either device connects and presents the updated chain. In practice it's easier to lose a phone than an entire PC, so making the PC the root device for both users is the safer default.
 
 #### Account recovery
 
@@ -170,9 +168,9 @@ The split is the point: `messages` is optimized for the chat read path (fast, pe
 
 **Identity**
 
-- `devices` — each device's public key and the user/server it is associated with.
-- `users` — the per-server identity: the root device and the set of currently authorized devices.
-- `pairing_chain` — the raw, append-only record of signed pairing / un-pair / root-transfer entries, stored as immutable signed blobs with a version field (old entries are never re-encoded). A derived projection (current root + authorized device set) is cached so validation and the admin "pick a prior device" query do not re-fold the chain on every connect. The chain is the source of truth; the projection is a cache.
+- `devices` — each device's public key, the user it is currently authorized for (`user_id`, a cached projection), and its committed transfer-key public half. M1 mapped a device to a user via `users.root_device_key` alone; M4 adds paired devices.
+- `users` — the per-server identity. `root_device_key` is the cached projection of the folded chain's root; the chain is the source of truth.
+- `pairing_chain` — the raw, append-only **event log** of a user's device authorization: a per-device genesis event naming the device key and transfer commitment, then signed pairing (merge-commit) / un-pair / root-transfer events, each hash-chained to its parent. Stored content-addressed (one row per event, deduplicated by `event_hash`) as immutable blobs with a format version; old entries are never re-encoded, and the fold replays a user's events in acceptance order. The current root and authorized device set are cached in `users.root_device_key` / `devices.user_id` so validation and the admin "pick a prior device" query do not re-fold on every connect. The chain is the source of truth; the projections are caches.
 - `dm_keys` (keyserver) — each user's public DM key, served to other users so they can encrypt DMs to them. The matching private key material lives on the user's devices (shared via pairing), never on the server.
 
 **Access and structure**
@@ -197,7 +195,7 @@ The wire protocol is a single long-lived WebSocket connection per device carryin
 
 #### Connection and auth handshake
 
-On connect the device proves possession of its keypair (challenge-response) and presents its **full pairing chain**. The chain is presented on every connect, not only by non-root devices: it also carries un-pair/revocation entries, so presenting it is how a device propagates its current revocation state to the server (see Revocation and precedence). The server validates the chain against the device keys it has tracked for that user and replies with the device's identity (root plus paired devices), the users it may act as, and a resume token. The resume token is reserved for a future cheap-resume optimization; v1 always does a full reconnect + summary (see Sync). The protocol version is negotiated here.
+On connect the device proves possession of its keypair (challenge-response), then presents its **full identity chain** — its genesis and the events after it, up to its current head. The chain is presented on every connect, not only by non-root devices: it also carries un-pair/revocation events, so presenting it is how a device propagates its current revocation state to the server (see Revocation). The server folds the presented chain against the history it has already stored for that user, resolves the device to a user, and replies with `AuthOk` (the user id) and an `IdentityState` — the folded root and the set of device keys the server associates with the user. The client renders only this server-confirmed identity (true state). The protocol version is negotiated in the `Auth` frame.
 
 #### Messages and ordering
 
