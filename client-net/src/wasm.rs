@@ -11,6 +11,7 @@
 //! `wasm32-unknown-unknown`.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
 use futures_channel::{mpsc, oneshot};
@@ -108,6 +109,9 @@ pub struct WebConnection {
     event_rx: mpsc::UnboundedReceiver<ConnectionEvent>,
     user_id: UserId,
     identity: IdentityInfo,
+    /// Peer DM public keys fetched for `send_dm`, by user id. Caching keeps the
+    /// key out of the front end's hands and avoids a refetch on every message.
+    dm_keys: Mutex<HashMap<UserId, Vec<u8>>>,
 }
 
 impl WebConnection {
@@ -270,6 +274,7 @@ impl WebConnection {
             event_rx,
             user_id,
             identity,
+            dm_keys: Mutex::new(HashMap::new()),
         })
     }
 
@@ -357,15 +362,34 @@ impl WebConnection {
         }
     }
 
-    /// Send a direct message: seal `plaintext` to `peer_public`'s user in
-    /// `channel_id` and return the receipt for the message. The first send for
-    /// the channel also transmits the one-time key agreement.
+    /// The peer's published DM key, fetched once per peer and cached. This is
+    /// what keeps key material out of the front end: `send_dm` is given the
+    /// peer's user id and resolves the key here, inside the transport, so no
+    /// key ever crosses the UI boundary.
+    async fn dm_key(&self, peer: UserId) -> Result<Vec<u8>> {
+        {
+            let cache = self.dm_keys.lock().unwrap();
+            if let Some(key) = cache.get(&peer) {
+                return Ok(key.clone());
+            }
+        }
+        let key = self.fetch_dm_key(peer).await?;
+        self.dm_keys.lock().unwrap().insert(peer, key.clone());
+        Ok(key)
+    }
+
+    /// Send a direct message to `peer` in `channel_id`. The transport resolves
+    /// the peer's published DM key (fetching and caching it), seals `plaintext`
+    /// under the channel's send agreement, and returns the receipt for the
+    /// message; the first send for a channel also transmits the one-time key
+    /// agreement. The caller names the peer by user id and never touches a key.
     pub async fn send_dm(
         &self,
         channel_id: ChannelId,
-        peer_public: Vec<u8>,
+        peer: UserId,
         plaintext: &str,
     ) -> Result<SendReceipt> {
+        let peer_public = self.dm_key(peer).await?;
         match self
             .rpc(Rpc::SendDm {
                 channel_id,
