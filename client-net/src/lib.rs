@@ -35,6 +35,9 @@ pub(crate) fn frame_request_id(frame: &Frame) -> RequestId {
         Frame::VoiceJoin { request_id, .. } => *request_id,
         Frame::VoiceLeave { request_id, .. } => *request_id,
         Frame::VoiceMembers { request_id, .. } => *request_id,
+        Frame::PublishDmKey { request_id, .. } => *request_id,
+        Frame::FetchDmKey { request_id, .. } => *request_id,
+        Frame::OpenDm { request_id, .. } => *request_id,
         other => panic!("frame is not a correlated request: {other:?}"),
     }
 }
@@ -49,6 +52,8 @@ pub(crate) fn correlated_request_id(event: &ConnectionEvent) -> Option<RequestId
         ConnectionEvent::VoiceMembersReceived { request_id, .. } => Some(*request_id),
         ConnectionEvent::ChannelsReceived { request_id, .. } => Some(*request_id),
         ConnectionEvent::ChannelCreated { request_id, .. } => Some(*request_id),
+        ConnectionEvent::DmKeyReceived { request_id, .. } => Some(*request_id),
+        ConnectionEvent::DmChannelOpened { request_id, .. } => Some(*request_id),
         ConnectionEvent::RequestFailed { request_id, .. } => Some(*request_id),
         _ => None,
     }

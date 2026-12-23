@@ -107,6 +107,22 @@ pub enum ConnectionEvent {
         channel: ChannelInfo,
     },
 
+    // --- direct messages (M6) ---
+    /// A user's published DM key, in response to `FetchDmKey`. The signature
+    /// authenticates the key against the user's device key; verify it before
+    /// trusting the key to encrypt a DM.
+    DmKeyReceived {
+        request_id: RequestId,
+        user_id: UserId,
+        public_key: Vec<u8>,
+        signature: Vec<u8>,
+    },
+    /// The dm channel id for a peer, in response to `OpenDm`.
+    DmChannelOpened {
+        request_id: RequestId,
+        channel_id: ChannelId,
+    },
+
     // --- Server-pushed events ---
     /// A new message appeared in a channel the client follows.
     MessageReceived(Message),
@@ -340,6 +356,36 @@ impl<'d> Connection<'d> {
                     }],
                 }
             }
+            Frame::DmKeyReceived {
+                request_id,
+                user_id,
+                public_key,
+                signature,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::DmKeyReceived {
+                        request_id,
+                        user_id,
+                        public_key,
+                        signature,
+                    }],
+                }
+            }
+            Frame::DmChannel {
+                request_id,
+                channel_id,
+            } => {
+                self.pending.remove(&request_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::DmChannelOpened {
+                        request_id,
+                        channel_id,
+                    }],
+                }
+            }
             // The reconnect summary is a server push (no request id); it arrives
             // right after the handshake completes.
             Frame::SyncSummary { channels } => ConnectionUpdate {
@@ -469,6 +515,38 @@ impl<'d> Connection<'d> {
             kind: kind.to_string(),
             name: name.to_string(),
         }
+    }
+
+    /// Publish this device's DM public key (signed by the device key) so others
+    /// can encrypt DMs to this user. The server stores it and serves it to
+    /// peers; the signature lets fetchers authenticate it.
+    pub fn publish_dm_key(&mut self) -> Frame {
+        debug_assert!(self.is_connected(), "publish_dm_key before connected");
+        let request_id = self.begin_request();
+        Frame::PublishDmKey {
+            request_id,
+            public_key: self.device.dm_public_bytes(),
+            signature: self.device.sign_dm_public_key(),
+        }
+    }
+
+    /// Fetch another user's published DM key, to encrypt a DM to them. The
+    /// response carries the key and its authenticating signature.
+    pub fn fetch_dm_key(&mut self, user_id: UserId) -> Frame {
+        debug_assert!(self.is_connected(), "fetch_dm_key before connected");
+        let request_id = self.begin_request();
+        Frame::FetchDmKey {
+            request_id,
+            user_id,
+        }
+    }
+
+    /// Open (or resume) the direct-message channel with `peer`. Both directions
+    /// resolve to the same channel.
+    pub fn open_dm(&mut self, peer: UserId) -> Frame {
+        debug_assert!(self.is_connected(), "open_dm before connected");
+        let request_id = self.begin_request();
+        Frame::OpenDm { request_id, peer }
     }
 
     /// Request to send a message. The server assigns its `position_seq` and
@@ -1015,6 +1093,81 @@ mod tests {
                 assert_eq!(channels[0].last_read, Some(40));
             }
             other => panic!("expected SyncSummaryReceived, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dm_key_and_channel_rpcs_are_correlated() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        // PublishDmKey carries the device's DM public key + a signature over it.
+        let frame = conn.publish_dm_key();
+        let (public_key, signature) = match &frame {
+            Frame::PublishDmKey {
+                public_key,
+                signature,
+                ..
+            } => (public_key.clone(), signature.clone()),
+            other => panic!("expected PublishDmKey, got {other:?}"),
+        };
+        assert_eq!(&public_key, &device.dm_public_bytes());
+        assert!(harmony_crypto::dm::verify_dm_public_key(
+            device.public_key(),
+            &public_key,
+            &signature
+        ));
+
+        // FetchDmKey -> DmKeyReceived
+        let frame = conn.fetch_dm_key(8);
+        let rid = match &frame {
+            Frame::FetchDmKey {
+                request_id,
+                user_id,
+            } => {
+                assert_eq!(*user_id, 8);
+                *request_id
+            }
+            other => panic!("expected FetchDmKey, got {other:?}"),
+        };
+        let update = conn.handle(Frame::DmKeyReceived {
+            request_id: rid,
+            user_id: 8,
+            public_key: vec![1, 2, 3],
+            signature: vec![4, 5, 6],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::DmKeyReceived {
+                user_id,
+                public_key,
+                signature,
+                ..
+            }] => {
+                assert_eq!(*user_id, 8);
+                assert_eq!(public_key, &vec![1, 2, 3]);
+                assert_eq!(signature, &vec![4, 5, 6]);
+            }
+            other => panic!("expected DmKeyReceived, got {other:?}"),
+        }
+
+        // OpenDm -> DmChannel
+        let frame = conn.open_dm(8);
+        let rid = match &frame {
+            Frame::OpenDm { request_id, peer } => {
+                assert_eq!(*peer, 8);
+                *request_id
+            }
+            other => panic!("expected OpenDm, got {other:?}"),
+        };
+        let update = conn.handle(Frame::DmChannel {
+            request_id: rid,
+            channel_id: 42,
+        });
+        match &update.events[..] {
+            [ConnectionEvent::DmChannelOpened { channel_id, .. }] => {
+                assert_eq!(*channel_id, 42);
+            }
+            other => panic!("expected DmChannelOpened, got {other:?}"),
         }
     }
 }

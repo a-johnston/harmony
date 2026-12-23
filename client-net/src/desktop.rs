@@ -50,6 +50,13 @@ enum Rpc {
     VoiceMembers {
         channel_id: ChannelId,
     },
+    PublishDmKey,
+    FetchDmKey {
+        user_id: UserId,
+    },
+    OpenDm {
+        peer: UserId,
+    },
 }
 
 /// A command from the front end to the connection's I/O task.
@@ -176,6 +183,11 @@ impl DesktopConnection {
                                     Rpc::VoiceMembers { channel_id } => {
                                         connection.voice_members(channel_id)
                                     }
+                                    Rpc::PublishDmKey => connection.publish_dm_key(),
+                                    Rpc::FetchDmKey { user_id } => {
+                                        connection.fetch_dm_key(user_id)
+                                    }
+                                    Rpc::OpenDm { peer } => connection.open_dm(peer),
                                 };
                                 (frame, Some(reply))
                             }
@@ -412,5 +424,35 @@ impl DesktopConnection {
             payload,
         })
         .await
+    }
+
+    /// Publish this device's DM public key so peers can encrypt DMs to it. The
+    /// server stores it and replies with the generic `Ack`.
+    pub async fn publish_dm_key(&self) -> Result<()> {
+        match self.rpc(Rpc::PublishDmKey).await? {
+            ConnectionEvent::ReadAcknowledged { .. } => Ok(()),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Fetch a peer's published DM key, used to encrypt a DM to them. The
+    /// accompanying signature (see [`ConnectionEvent::DmKeyReceived`])
+    /// authenticates it.
+    pub async fn fetch_dm_key(&self, user_id: UserId) -> Result<Vec<u8>> {
+        match self.rpc(Rpc::FetchDmKey { user_id }).await? {
+            ConnectionEvent::DmKeyReceived { public_key, .. } => Ok(public_key),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Open (or resume) the DM channel with a peer; returns its id.
+    pub async fn open_dm(&self, peer: UserId) -> Result<ChannelId> {
+        match self.rpc(Rpc::OpenDm { peer }).await? {
+            ConnectionEvent::DmChannelOpened { channel_id, .. } => Ok(channel_id),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
     }
 }

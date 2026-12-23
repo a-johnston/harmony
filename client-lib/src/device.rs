@@ -24,6 +24,10 @@ pub struct Device {
     /// transfers), in the order they were recorded, not including the genesis.
     /// Presented to the server as the device's identity chain on connect.
     history: Vec<IdentityEvent>,
+    /// The device's DM key pair (ML-KEM-768). The public half is published to
+    /// the keyserver so others can encrypt DMs to this user; the secret half
+    /// recovers DM key agreements so this device can read them.
+    dm_keypair: harmony_crypto::dm::DmKeyPair,
 }
 
 impl Device {
@@ -35,6 +39,19 @@ impl Device {
     /// The device's transfer-key commitment (the public half of its transfer key).
     pub fn transfer_public(&self) -> &TransferCommitment {
         &self.transfer_public
+    }
+
+    /// This device's DM public key (the ML-KEM encapsulation key). Publish it
+    /// to the keyserver so others can encrypt DMs to this user.
+    pub fn dm_public_bytes(&self) -> Vec<u8> {
+        self.dm_keypair.public_bytes()
+    }
+
+    /// Sign this device's DM public key with the device key (domain-separated),
+    /// so a keyserver substituting the KEM key would also have to forge the
+    /// ML-DSA signature. The signature travels with the published key.
+    pub fn sign_dm_public_key(&self) -> Vec<u8> {
+        harmony_crypto::dm::sign_dm_public_key(&self.signing_key, &self.dm_keypair.public_bytes())
     }
 
     /// The device's genesis event.
@@ -146,6 +163,7 @@ pub fn setup_device(secret: &[u8]) -> Device {
         transfer_commitment: transfer_public.clone(),
     };
     let head = genesis.event_hash();
+    let dm_keypair = harmony_crypto::dm::DmKeyPair::generate();
     Device {
         signing_key,
         public_key,
@@ -154,6 +172,7 @@ pub fn setup_device(secret: &[u8]) -> Device {
         genesis,
         head,
         history: Vec::new(),
+        dm_keypair,
     }
 }
 
@@ -306,6 +325,19 @@ mod tests {
         assert!(harmony_crypto::verify(
             device.public_key(),
             &nonce,
+            &signature
+        ));
+    }
+
+    #[test]
+    fn the_dm_keypair_is_generated_and_its_public_key_signs() {
+        let device = setup_device(b"a device secret");
+        let dm_public = device.dm_public_bytes();
+        assert!(!dm_public.is_empty());
+        let signature = device.sign_dm_public_key();
+        assert!(harmony_crypto::dm::verify_dm_public_key(
+            device.public_key(),
+            &dm_public,
             &signature
         ));
     }
