@@ -83,6 +83,14 @@ pub fn signing_key_from_seed(seed: &[u8; TRANSFER_SEED_LEN]) -> DeviceSigningKey
     DeviceSigningKey::from_seed(&Seed::from(*seed))
 }
 
+/// The 32-byte seed of a signing key — its private key material. Persist it to
+/// store a key and rebuild it later with [`signing_key_from_seed`]; `generate`
+/// draws a random seed and `from_seed` rebuilds from it, so every key (device
+/// or transfer) round-trips through its seed.
+pub fn signing_key_seed(signing_key: &DeviceSigningKey) -> Vec<u8> {
+    signing_key.to_seed().as_slice().to_vec()
+}
+
 /// Derive a device's transfer signing key from its secret and device key.
 ///
 /// `transfer_seed = Argon2id(secret, salt = device_key)`, then an ML-DSA-44

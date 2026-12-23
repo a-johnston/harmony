@@ -173,6 +173,72 @@ impl Device {
         chain.extend(self.history.iter().cloned());
         chain
     }
+
+    /// Serialize this device — including its raw private key material — to bytes
+    /// for persistence and recovery export. Rebuild with [`Device::from_bytes`].
+    ///
+    /// The output contains private keys (the signing and transfer seeds and the
+    /// DM secret), so the caller is responsible for storing it safely.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let persisted = PersistedDevice {
+            signing_seed: harmony_crypto::signing_key_seed(&self.signing_key),
+            transfer_seed: harmony_crypto::signing_key_seed(&self.transfer_key),
+            public_key: self.public_key.clone(),
+            transfer_public: self.transfer_public.clone(),
+            genesis: self.genesis.clone(),
+            head: self.head.clone(),
+            history: self.history.clone(),
+            dm_public: self.dm_keypair.public_bytes(),
+            dm_secret: self.dm_keypair.secret_bytes(),
+        };
+        bincode::serialize(&persisted).expect("a PersistedDevice is always serializable")
+    }
+
+    /// Rebuild a [`Device`] from bytes produced by [`Device::to_bytes`], failing
+    /// only if the bytes are malformed or a key has the wrong length.
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let persisted: PersistedDevice = bincode::deserialize(bytes)?;
+        let signing_seed: [u8; 32] = persisted
+            .signing_seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("signing seed must be 32 bytes"))?;
+        let transfer_seed: [u8; 32] = persisted
+            .transfer_seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("transfer seed must be 32 bytes"))?;
+        Ok(Device {
+            signing_key: harmony_crypto::signing_key_from_seed(&signing_seed),
+            public_key: persisted.public_key,
+            transfer_key: harmony_crypto::signing_key_from_seed(&transfer_seed),
+            transfer_public: persisted.transfer_public,
+            genesis: persisted.genesis,
+            head: persisted.head,
+            history: persisted.history,
+            dm_keypair: harmony_crypto::dm::DmKeyPair::from_bytes(
+                &persisted.dm_public,
+                &persisted.dm_secret,
+            )?,
+        })
+    }
+}
+
+/// The persisted / exportable form of a [`Device`]: every private key reduced
+/// to its seed (or, for the DM keypair, its public and secret bytes), plus the
+/// public commitments, the identity chain, and the head. bincode over this is
+/// the byte form [`Device::to_bytes`] writes and [`Device::from_bytes`] reads.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedDevice {
+    signing_seed: Vec<u8>,
+    transfer_seed: Vec<u8>,
+    public_key: Vec<u8>,
+    transfer_public: Vec<u8>,
+    genesis: IdentityEvent,
+    head: Vec<u8>,
+    history: Vec<IdentityEvent>,
+    dm_public: Vec<u8>,
+    dm_secret: Vec<u8>,
 }
 
 /// Set up a new device from its secret.
@@ -207,6 +273,33 @@ pub fn setup_device(secret: &[u8]) -> Device {
 mod tests {
     use super::*;
     use harmony_identity::fold;
+
+    #[test]
+    fn a_device_round_trips_through_its_bytes() {
+        let mut device = setup_device(b"a device secret");
+        let event = device.sign_unpair(vec![9u8; harmony_crypto::PUBLIC_KEY_LEN]);
+        device.record_event(&event);
+
+        let bytes = device.to_bytes();
+        let restored = Device::from_bytes(&bytes).expect("a device round-trips");
+
+        assert_eq!(restored.public_key(), device.public_key());
+        assert_eq!(restored.transfer_public(), device.transfer_public());
+        assert_eq!(restored.dm_public_bytes(), device.dm_public_bytes());
+        assert_eq!(restored.head(), device.head());
+        assert_eq!(restored.identity_chain(), device.identity_chain());
+        let nonce = [3u8; 32];
+        assert!(harmony_crypto::verify(
+            restored.public_key(),
+            &nonce,
+            &restored.sign_challenge(&nonce)
+        ));
+    }
+
+    #[test]
+    fn from_bytes_rejects_malformed_input() {
+        assert!(Device::from_bytes(&[0u8; 4]).is_err());
+    }
 
     #[test]
     fn setup_device_produces_a_genesis_the_fold_accepts() {
