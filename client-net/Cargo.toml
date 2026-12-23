@@ -34,6 +34,10 @@ harmony-client-lib = { path = "../client-lib" }
 harmony-protocol = { path = "../protocol" }
 anyhow = "1"
 futures-util = { version = "0.3", features = ["sink"] }
+# The joined-server registry is persisted like the device (see `store`), so it
+# uses the same serde/bincode stack client-lib uses for `Device`.
+serde = { workspace = true }
+bincode = { workspace = true }
 
 # Desktop transport.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"], optional = true }

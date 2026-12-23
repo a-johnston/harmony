@@ -2748,6 +2748,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bincode",
  "futures-channel",
  "futures-util",
  "getrandom 0.4.4",
@@ -2756,6 +2757,7 @@ dependencies = [
  "harmony-protocol",
  "harmony-server",
  "js-sys",
+ "serde",
  "sqlx",
  "tempfile",
  "tokio",

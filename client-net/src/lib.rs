@@ -68,11 +68,14 @@ mod wasm;
 mod pairing;
 // Device persistence: a device file (desktop) or localStorage (web).
 mod store;
+// The client-side list of servers the user has joined.
+mod registry;
 
 #[cfg(feature = "desktop")]
 pub use desktop::DesktopConnection;
 #[cfg(not(target_arch = "wasm32"))]
 pub use pairing::{read_blob, write_blob, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB};
+pub use registry::{JoinedServer, ServerEntryId, ServerRegistry};
 pub use store::{load_device, load_or_create_device, save_device};
 #[cfg(feature = "wasm")]
 pub use wasm::WebConnection;
