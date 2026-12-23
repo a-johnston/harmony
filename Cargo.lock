@@ -2732,6 +2732,8 @@ dependencies = [
 name = "harmony-client-lib"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
  "bincode",
  "harmony-crypto",
  "harmony-identity",

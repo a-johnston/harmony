@@ -11,8 +11,10 @@
 
 mod connection;
 mod device;
+mod dm;
 mod pairing;
 
 pub use connection::{Connection, ConnectionEvent, ConnectionUpdate, IdentityInfo};
 pub use device::{setup_device, Device};
+pub use dm::{dm_content_kind, DmContentKind, DmKeyAgreement, DM_NONCE_LEN};
 pub use pairing::{PairingError, PairingSession, PeerInfo, RootChoice};
