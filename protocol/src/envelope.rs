@@ -51,6 +51,33 @@ pub enum Frame {
         channels: Vec<ChannelSummary>,
     },
 
+    // ---- DM keyserver (M6): publish / fetch users' public DM keys ----
+    /// Client -> server: publish (or rotate) this user's public DM key, with the
+    /// owner's ML-DSA signature over it. The server stores it and serves it to
+    /// other users so they can encrypt DMs to them; it does not verify the
+    /// signature (a trusted keyserver — DESIGN.md -> Trust model). The key is
+    /// bound to the authenticated connection's user, so a user can only publish
+    /// their own.
+    PublishDmKey {
+        request_id: RequestId,
+        public_key: Vec<u8>,
+        signature: Vec<u8>,
+    },
+    /// Client -> server: fetch another user's published DM key (and its
+    /// authentication signature) in order to encrypt a DM to them.
+    FetchDmKey {
+        request_id: RequestId,
+        user_id: UserId,
+    },
+    /// Server -> client: the requested user's DM key. If they have not published
+    /// one, the request is rejected with an `Error` instead.
+    DmKeyReceived {
+        request_id: RequestId,
+        user_id: UserId,
+        public_key: Vec<u8>,
+        signature: Vec<u8>,
+    },
+
     // ---- client -> server: RPC requests ----
     /// Prove possession of a device key and declare the wire protocol version.
     /// For a new device this registers the user (single-device identity in M1).
@@ -545,6 +572,29 @@ mod tests {
                     user_id: 7,
                     requested_at: 1_000,
                 }],
+            },
+        ] {
+            assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn dm_key_frames_round_trip() {
+        for frame in [
+            Frame::PublishDmKey {
+                request_id: 1,
+                public_key: vec![0xab; 1184],
+                signature: vec![0xcd; 2420],
+            },
+            Frame::FetchDmKey {
+                request_id: 3,
+                user_id: 4,
+            },
+            Frame::DmKeyReceived {
+                request_id: 5,
+                user_id: 6,
+                public_key: vec![0xab; 32],
+                signature: vec![0xcd; 64],
             },
         ] {
             assert_eq!(decode(&encode(&frame)).unwrap(), frame);
