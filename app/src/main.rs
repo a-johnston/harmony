@@ -85,6 +85,24 @@ fn display_name(author: UserId) -> String {
     format!("User {author}")
 }
 
+/// Up to two letters for a server's rail icon (first letter of each of the
+/// first two words), so the server list reads as icons rather than full names.
+fn server_initials(name: &str) -> String {
+    let mut initials = String::new();
+    for word in name.split_whitespace() {
+        if let Some(c) = word.chars().next() {
+            initials.push(c.to_uppercase().next().unwrap_or(c));
+        }
+        if initials.chars().count() >= 2 {
+            break;
+        }
+    }
+    if initials.is_empty() {
+        initials.push('?');
+    }
+    initials
+}
+
 /// Everything the UI renders, keyed by server so many deployments show side by
 /// side. The pool task mutates it; `app` reads a snapshot each render.
 #[derive(Clone, Default)]
@@ -363,6 +381,10 @@ fn app() -> Element {
     // 'static), and `let` bindings are not allowed inside `rsx!`.
     let servers: Vec<(ServerEntryId, String)> =
         st.servers.iter().map(|s| (s.id, s.name.clone())).collect();
+    let selected_server_name: String = selected_server
+        .and_then(|sid| servers.iter().find(|(id, _)| *id == sid))
+        .map(|(_, name)| name.clone())
+        .unwrap_or_default();
     let channels: Vec<(ChannelId, String)> = selected_server
         .and_then(|sid| st.channels_by_server.get(&sid))
         .map(|chs| chs.iter().map(|ch| (ch.id, channel_label(ch))).collect())
@@ -394,16 +416,14 @@ fn app() -> Element {
                             let tx = cmd_tx.read();
                             platform::send(&tx, UiCommand::SelectServer(id));
                         },
-                        "{name}"
+                        "{server_initials(&name)}"
                     }
                 }
             }
             // Channel list for the selected server.
             nav { class: "channels",
-                if let Some(sid) = selected_server {
-                    if let Some(uid) = st.user_id_by_server.get(&sid) {
-                        p { class: "channels-heading", "user {uid}" }
-                    }
+                if selected_server.is_some() {
+                    p { class: "channels-heading", "{selected_server_name}" }
                     button {
                         class: "refresh",
                         onclick: move |_| {

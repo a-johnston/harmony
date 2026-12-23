@@ -78,7 +78,8 @@ body {
     background: var(--server-bg);
     color: var(--text);
     cursor: pointer;
-    font-size: 12px;
+    font-size: 15px;
+    font-weight: 600;
     overflow: hidden;
 }
 
@@ -103,9 +104,10 @@ body {
 }
 
 .channels-heading {
-    font-size: 12px;
-    color: var(--text-muted);
-    padding: 4px 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+    padding: 4px 8px 8px;
 }
 
 .channel,
