@@ -296,6 +296,7 @@ impl<'d> Connection<'d> {
                 messages,
             } => {
                 self.pending.remove(&request_id);
+                let messages = self.process_dm_history(messages);
                 ConnectionUpdate {
                     outgoing: vec![],
                     events: vec![ConnectionEvent::HistoryReceived {
@@ -466,14 +467,24 @@ impl<'d> Connection<'d> {
     /// key-agreement envelope is recovered into a [`DmKeyAgreement`] cached for
     /// the channel, and a message envelope is opened under it and surfaced with
     /// its plaintext content. Other channels pass through unchanged.
-    fn on_new_message(&mut self, mut message: Message) -> ConnectionUpdate {
+    fn on_new_message(&mut self, message: Message) -> ConnectionUpdate {
         if !self.dm_channels.contains(&message.channel_id) {
             return ConnectionUpdate {
                 outgoing: vec![],
                 events: vec![ConnectionEvent::MessageReceived(message)],
             };
         }
-        match dm_content_kind(&message.content) {
+        // The sender's own messages echo back through the broadcast; the sender
+        // already has them and cannot open them under a *received* agreement,
+        // so skip rather than fail and avoid caching a wrong agreement.
+        if Some(message.author) == self.user_id {
+            return ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![],
+            };
+        }
+        let kind = dm_content_kind(&message.content);
+        match kind {
             Ok(DmContentKind::KeyAgreement) => {
                 if let Ok(ka) = self.device.recover_dm_key_agreement(&message.content) {
                     self.dm_recv_agreements.insert(message.channel_id, ka);
@@ -483,33 +494,69 @@ impl<'d> Connection<'d> {
                     events: vec![],
                 }
             }
-            Ok(DmContentKind::Message) => {
-                // Decrypt under the channel's recovered agreement. Empty AAD for
-                // now; binding the channel id is a hardening follow-up.
-                let plaintext = self
-                    .dm_recv_agreements
-                    .get(&message.channel_id)
-                    .and_then(|ka| ka.open(&message.content, b"").ok())
-                    .and_then(|bytes| String::from_utf8(bytes).ok());
-                match plaintext {
-                    Some(text) => {
-                        message.content = text;
-                        ConnectionUpdate {
-                            outgoing: vec![],
-                            events: vec![ConnectionEvent::MessageReceived(message)],
-                        }
-                    }
-                    None => ConnectionUpdate {
-                        outgoing: vec![],
-                        events: vec![],
-                    },
-                }
-            }
+            Ok(DmContentKind::Message) => ConnectionUpdate {
+                outgoing: vec![],
+                events: self
+                    .decrypt_dm_message(message)
+                    .into_iter()
+                    .map(ConnectionEvent::MessageReceived)
+                    .collect(),
+            },
             Err(_) => ConnectionUpdate {
                 outgoing: vec![],
                 events: vec![],
             },
         }
+    }
+
+    /// Decrypt a dm message envelope under the channel's recovered agreement,
+    /// returning it with plaintext content, or `None` if it cannot be opened.
+    /// Empty AAD for now; binding the channel id is a hardening follow-up.
+    fn decrypt_dm_message(&self, mut message: Message) -> Option<Message> {
+        let plaintext = self
+            .dm_recv_agreements
+            .get(&message.channel_id)
+            .and_then(|ka| ka.open(&message.content, b"").ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok())?;
+        message.content = plaintext;
+        Some(message)
+    }
+
+    /// Decrypt a page of dm-channel history. History is newest-first, so a key
+    /// agreement can appear *after* the messages it protects; recover agreements
+    /// in a first pass, then decrypt messages in a second. The sender's own
+    /// messages and the key agreements themselves are not surfaced (the sender
+    /// already has its own; agreements are control material). Non-dm pages pass
+    /// through unchanged.
+    fn process_dm_history(&mut self, messages: Vec<Message>) -> Vec<Message> {
+        let is_dm = messages
+            .first()
+            .is_some_and(|m| self.dm_channels.contains(&m.channel_id));
+        if !is_dm {
+            return messages;
+        }
+        for m in messages.iter() {
+            if Some(m.author) == self.user_id {
+                continue;
+            }
+            if let Ok(DmContentKind::KeyAgreement) = dm_content_kind(&m.content) {
+                if let Ok(ka) = self.device.recover_dm_key_agreement(&m.content) {
+                    self.dm_recv_agreements.insert(m.channel_id, ka);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(messages.len());
+        for m in messages {
+            if Some(m.author) == self.user_id {
+                continue;
+            }
+            if let Ok(DmContentKind::Message) = dm_content_kind(&m.content) {
+                if let Some(decrypted) = self.decrypt_dm_message(m) {
+                    out.push(decrypted);
+                }
+            }
+        }
+        out
     }
 
     /// Answer the server's challenge with `Auth` (the device key over the nonce)
@@ -1268,7 +1315,7 @@ mod tests {
         let dm_message = |id: MessageId, content: String| Message {
             id,
             channel_id: 5,
-            author: 7,
+            author: 8,
             position_seq: id,
             revision_seq: 1,
             content,
@@ -1295,6 +1342,61 @@ mod tests {
                 assert_eq!(m.content, "secret meeting");
             }
             other => panic!("expected a decrypted MessageReceived, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dm_history_is_decrypted_on_load() {
+        let bob = setup_device(b"bob secret");
+        let mut conn = connected(&bob);
+
+        // Bob opens the dm channel with user 8; it is tracked as a dm channel.
+        let open = conn.open_dm(8);
+        let rid = match &open {
+            Frame::OpenDm { request_id, .. } => *request_id,
+            other => panic!("expected OpenDm, got {other:?}"),
+        };
+        conn.handle(Frame::DmChannel {
+            request_id: rid,
+            channel_id: 5,
+        });
+
+        // Alice (user 8) establishes a key agreement to Bob's public key and
+        // seals a message under it.
+        let alice_ka = DmKeyAgreement::establish(&bob.dm_public_bytes(), 1).unwrap();
+        let ka_env = alice_ka.key_agreement_envelope().unwrap();
+        let sealed = alice_ka
+            .seal(&[0; DM_NONCE_LEN], b"history secret", b"")
+            .unwrap();
+
+        let dm_msg = |id: MessageId, content: String| Message {
+            id,
+            channel_id: 5,
+            author: 8,
+            position_seq: id,
+            revision_seq: 1,
+            content,
+            created_at: 0,
+            edited_at: None,
+        };
+
+        // Request a page, then deliver it newest-first: the message (position 2)
+        // precedes the key agreement (position 1) that protects it.
+        let fetch = conn.fetch_history(5, 0, 50);
+        let fetch_rid = match &fetch {
+            Frame::History { request_id, .. } => *request_id,
+            other => panic!("expected History, got {other:?}"),
+        };
+        let update = conn.handle(Frame::HistoryOk {
+            request_id: fetch_rid,
+            messages: vec![dm_msg(2, sealed), dm_msg(1, ka_env)],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::HistoryReceived { messages, .. }] => {
+                assert_eq!(messages.len(), 1, "the key agreement is not surfaced");
+                assert_eq!(messages[0].content, "history secret");
+            }
+            other => panic!("expected HistoryReceived, got {other:?}"),
         }
     }
 }
