@@ -118,7 +118,9 @@ fn correlatable_id(frame: &Frame) -> Option<RequestId> {
         | Frame::ListAuditEvents { request_id, .. }
         | Frame::VoiceJoin { request_id, .. }
         | Frame::VoiceLeave { request_id, .. }
-        | Frame::VoiceMembers { request_id, .. } => Some(*request_id),
+        | Frame::VoiceMembers { request_id, .. }
+        | Frame::PublishDmKey { request_id, .. }
+        | Frame::FetchDmKey { request_id, .. } => Some(*request_id),
         // Fire-and-forget or server->client: nothing to correlate with.
         Frame::Signal { .. } => None,
         _ => None,
@@ -1161,6 +1163,43 @@ async fn dispatch(
             }))
             .await?;
         }
+        Frame::PublishDmKey {
+            request_id,
+            public_key,
+            signature,
+        } => {
+            // The key is bound to the authenticated connection's user, so a
+            // user can only publish (or rotate) their own DM key. The server
+            // stores it without verifying the signature — a trusted keyserver;
+            // recipients verify it themselves.
+            if let Err(e) = state
+                .db
+                .store_dm_key(user_id, &public_key, &signature)
+                .await
+            {
+                reject(sink, request_id, e).await?;
+                return Ok(());
+            }
+            sink.send(bin(&Frame::Ack { request_id })).await?;
+        }
+        Frame::FetchDmKey {
+            request_id,
+            user_id: target,
+        } => match state.db.get_dm_key(target).await {
+            Ok(Some((public_key, signature))) => {
+                sink.send(bin(&Frame::DmKeyReceived {
+                    request_id,
+                    user_id: target,
+                    public_key,
+                    signature,
+                }))
+                .await?;
+            }
+            Ok(None) => {
+                reject(sink, request_id, "no DM key published for that user").await?;
+            }
+            Err(e) => reject(sink, request_id, e).await?,
+        },
         other => {
             sink.send(bin(&Frame::Error {
                 request_id: None,

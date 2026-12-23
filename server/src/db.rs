@@ -536,6 +536,47 @@ impl Db {
         Ok(updated > 0)
     }
 
+    /// Store (or replace) a user's public DM key and its authentication
+    /// signature — the keyserver's store for M6 E2EE DMs. Upsert: publishing
+    /// again rotates the key. The server does not verify the signature (it is a
+    /// trusted keyserver; recipients verify it themselves).
+    pub async fn store_dm_key(
+        &self,
+        user_id: UserId,
+        public_key: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO dm_keys (user_id, public_key, auth_signature, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(user_id) DO UPDATE SET \
+               public_key = excluded.public_key, \
+               auth_signature = excluded.auth_signature, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(user_id as i64)
+        .bind(public_key)
+        .bind(signature)
+        .bind(now_millis())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A user's published DM key and its authentication signature, if any.
+    pub async fn get_dm_key(&self, user_id: UserId) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let row = sqlx::query("SELECT public_key, auth_signature FROM dm_keys WHERE user_id = ?")
+            .bind(user_id as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| {
+            (
+                r.get::<Vec<u8>, _>("public_key"),
+                r.get::<Vec<u8>, _>("auth_signature"),
+            )
+        }))
+    }
+
     /// Append one row to the audit log (M5). Best-effort by contract: callers
     /// treat a failed write as non-fatal, because the action being recorded
     /// already happened.

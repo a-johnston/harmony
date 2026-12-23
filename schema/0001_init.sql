@@ -169,3 +169,16 @@ CREATE TABLE IF NOT EXISTS mutes (
     muted_at   INTEGER NOT NULL,
     expires_at INTEGER
 );
+
+-- dm_keys (M6): the keyserver's store of each user's public DM key, served to
+-- other users so they can encrypt DMs to them (DESIGN.md -> Trust model). The
+-- matching private key material lives on the user's devices (shared via
+-- pairing), never on the server. `auth_signature` is the owner's ML-DSA
+-- signature over `public_key`; the server stores and serves it but does not
+-- verify it (a trusted keyserver — recipients verify it themselves).
+CREATE TABLE IF NOT EXISTS dm_keys (
+    user_id        INTEGER PRIMARY KEY REFERENCES users(id),
+    public_key     BLOB NOT NULL,
+    auth_signature BLOB NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
