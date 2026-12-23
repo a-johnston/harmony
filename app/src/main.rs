@@ -13,7 +13,7 @@
 //! single-thread executor, which has no `tokio::select!`).
 
 use dioxus::prelude::*;
-use harmony_client_lib::{setup_device, ConnectionEvent};
+use harmony_client_lib::ConnectionEvent;
 use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
 
 /// The device secret for this dev client. It only seeds the transfer-key
@@ -124,7 +124,13 @@ fn start_connection(
     // (RefCell-based), and `spawn` runs the future on the current scope's
     // executor without a `Send` bound. It maps to a local spawn on web too.
     spawn(async move {
-        let device = setup_device(DEVICE_SECRET);
+        let device = match harmony_client_net::load_or_create_device(DEVICE_SECRET) {
+            Ok(d) => d,
+            Err(e) => {
+                status.set(format!("device load failed: {e}"));
+                return;
+            }
+        };
         let addr: std::net::SocketAddr = SERVER.parse().expect("valid server addr");
         let mut conn = match harmony_client_net::DesktopConnection::connect(addr, device).await {
             Ok(c) => c,
@@ -212,7 +218,13 @@ fn start_connection(
     // on wasm it runs on the single-thread executor — the cross-target
     // equivalent of `tokio::spawn` on desktop.
     spawn(async move {
-        let device = setup_device(DEVICE_SECRET);
+        let device = match harmony_client_net::load_or_create_device(DEVICE_SECRET) {
+            Ok(d) => d,
+            Err(e) => {
+                status.set(format!("device load failed: {e}"));
+                return;
+            }
+        };
         let mut conn = match harmony_client_net::WebConnection::connect(SERVER, device).await {
             Ok(c) => c,
             Err(e) => {

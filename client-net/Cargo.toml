@@ -26,6 +26,7 @@ wasm = [
     "dep:web-sys",
     "dep:js-sys",
     "dep:futures-channel",
+    "dep:base64",
 ]
 
 [dependencies]
@@ -42,9 +43,10 @@ tokio-tungstenite = { version = "0.30", optional = true }
 gloo-net = { version = "0.8", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
-web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType"], optional = true }
+web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType", "Window", "Storage"], optional = true }
 js-sys = { version = "0.3", optional = true }
 futures-channel = { version = "0.3", optional = true }
+base64 = { version = "0.22", optional = true }
 
 # `sha2 -> digest -> crypto-common` pulls `getrandom`, which does not build for
 # wasm32 unless its `wasm_js` feature is on (it then sources randomness from

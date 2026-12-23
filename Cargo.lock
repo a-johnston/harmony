@@ -2747,6 +2747,7 @@ name = "harmony-client-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures-channel",
  "futures-util",
  "getrandom 0.4.4",
