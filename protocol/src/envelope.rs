@@ -77,6 +77,20 @@ pub enum Frame {
         public_key: Vec<u8>,
         signature: Vec<u8>,
     },
+    /// Client -> server: open (or resume) the direct-message channel with
+    /// another user. The server finds the existing `dm` channel for the pair or
+    /// creates it and replies with its id; both directions resolve to the same
+    /// channel.
+    OpenDm {
+        request_id: RequestId,
+        peer: UserId,
+    },
+    /// Server -> client: the `dm` channel id for the requested peer, in
+    /// response to `OpenDm`.
+    DmChannel {
+        request_id: RequestId,
+        channel_id: ChannelId,
+    },
 
     // ---- client -> server: RPC requests ----
     /// Prove possession of a device key and declare the wire protocol version.
@@ -595,6 +609,14 @@ mod tests {
                 user_id: 6,
                 public_key: vec![0xab; 32],
                 signature: vec![0xcd; 64],
+            },
+            Frame::OpenDm {
+                request_id: 6,
+                peer: 7,
+            },
+            Frame::DmChannel {
+                request_id: 8,
+                channel_id: 9,
             },
         ] {
             assert_eq!(decode(&encode(&frame)).unwrap(), frame);
