@@ -20,7 +20,7 @@
 
 #[cfg(feature = "desktop")]
 mod desktop {
-    use crate::registry::{ServerEntryId, ServerRegistry};
+    use crate::registry::{JoinedServer, ServerEntryId, ServerRegistry};
     use anyhow::{anyhow, Context, Result};
     use harmony_client_lib::{ConnectionEvent, Device};
     use harmony_protocol::UserId;
@@ -34,6 +34,7 @@ mod desktop {
     pub struct ServerPool {
         conns: HashMap<ServerEntryId, DesktopConnection>,
         event_rx: mpsc::Receiver<(ServerEntryId, ConnectionEvent)>,
+        event_tx: mpsc::Sender<(ServerEntryId, ConnectionEvent)>,
     }
 
     impl ServerPool {
@@ -45,30 +46,42 @@ mod desktop {
         /// reached or its address is malformed.
         pub async fn connect_all(registry: &ServerRegistry, device: Device) -> Result<Self> {
             let (event_tx, event_rx) = mpsc::channel(256);
-            let mut conns = HashMap::new();
+            let mut pool = Self {
+                conns: HashMap::new(),
+                event_rx,
+                event_tx,
+            };
             for srv in registry.list() {
-                let addr: SocketAddr = srv.address.parse().with_context(|| {
-                    format!("server {} has an invalid address {:?}", srv.id, srv.address)
-                })?;
-                let mut conn = DesktopConnection::connect(addr, device.clone())
-                    .await
-                    .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
-                let id = srv.id;
-                if let Some(mut events) = conn.take_event_stream() {
-                    let tx = event_tx.clone();
-                    tokio::spawn(async move {
-                        while let Some(event) = events.recv().await {
-                            // A send fails only once the pool's receiver is
-                            // gone; the connection is then useless, so stop.
-                            if tx.send((id, event)).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-                conns.insert(id, conn);
+                pool.connect_one(srv, &device).await?;
             }
-            Ok(Self { conns, event_rx })
+            Ok(pool)
+        }
+
+        /// Connect `device` to one more server and start forwarding its server
+        /// pushes into the pool's merged stream — the "join a server" path used
+        /// after the pool is already running.
+        pub async fn connect_one(&mut self, srv: &JoinedServer, device: &Device) -> Result<()> {
+            let addr: SocketAddr = srv.address.parse().with_context(|| {
+                format!("server {} has an invalid address {:?}", srv.id, srv.address)
+            })?;
+            let mut conn = DesktopConnection::connect(addr, device.clone())
+                .await
+                .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
+            let id = srv.id;
+            if let Some(mut events) = conn.take_event_stream() {
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(event) = events.recv().await {
+                        // A send fails only once the pool's receiver is gone;
+                        // the connection is then useless, so stop.
+                        if tx.send((id, event)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            self.conns.insert(id, conn);
+            Ok(())
         }
 
         /// The next server push from any connected server, tagged with which
@@ -104,7 +117,7 @@ mod desktop {
 
 #[cfg(feature = "wasm")]
 mod wasm {
-    use crate::registry::{ServerEntryId, ServerRegistry};
+    use crate::registry::{JoinedServer, ServerEntryId, ServerRegistry};
     use anyhow::{anyhow, Context, Result};
     use futures_channel::mpsc;
     use futures_util::StreamExt;
@@ -119,6 +132,7 @@ mod wasm {
     pub struct ServerPool {
         conns: HashMap<ServerEntryId, WebConnection>,
         event_rx: mpsc::UnboundedReceiver<(ServerEntryId, ConnectionEvent)>,
+        event_tx: mpsc::UnboundedSender<(ServerEntryId, ConnectionEvent)>,
     }
 
     impl ServerPool {
@@ -129,25 +143,37 @@ mod wasm {
         /// a `host:port`, futures channels, `spawn_local`).
         pub async fn connect_all(registry: &ServerRegistry, device: Device) -> Result<Self> {
             let (event_tx, event_rx) = mpsc::unbounded();
-            let mut conns = HashMap::new();
+            let mut pool = Self {
+                conns: HashMap::new(),
+                event_rx,
+                event_tx,
+            };
             for srv in registry.list() {
-                let mut conn = WebConnection::connect(&srv.address, device.clone())
-                    .await
-                    .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
-                let id = srv.id;
-                if let Some(mut events) = conn.take_event_stream() {
-                    let tx = event_tx.clone();
-                    spawn_local(async move {
-                        while let Some(event) = events.next().await {
-                            if tx.unbounded_send((id, event)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-                conns.insert(id, conn);
+                pool.connect_one(srv, &device).await?;
             }
-            Ok(Self { conns, event_rx })
+            Ok(pool)
+        }
+
+        /// Connect `device` to one more server and start forwarding its server
+        /// pushes into the pool's merged stream — the web twin of
+        /// [`connect_one`][Self::connect_one].
+        pub async fn connect_one(&mut self, srv: &JoinedServer, device: &Device) -> Result<()> {
+            let mut conn = WebConnection::connect(&srv.address, device.clone())
+                .await
+                .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
+            let id = srv.id;
+            if let Some(mut events) = conn.take_event_stream() {
+                let tx = self.event_tx.clone();
+                spawn_local(async move {
+                    while let Some(event) = events.next().await {
+                        if tx.unbounded_send((id, event)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            self.conns.insert(id, conn);
+            Ok(())
         }
 
         /// The next server push from any connected server, tagged with which

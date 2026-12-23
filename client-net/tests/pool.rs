@@ -74,3 +74,55 @@ async fn a_pool_connects_to_every_server_and_tags_events_by_server() -> Result<(
     assert!(seen.contains(&id_b), "saw an event tagged with server B");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pool_can_join_servers_after_starting_empty() -> Result<()> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let addr_a = spawn_server(&tmp, "a").await?;
+    let addr_b = spawn_server(&tmp, "b").await?;
+
+    // Start with an empty registry, then join servers one at a time — the
+    // "join a server" path a running client uses.
+    let device = setup_device(b"a client-net pool secret");
+    let mut registry = ServerRegistry::new();
+    let mut pool = timeout(STEP, ServerPool::connect_all(&registry, device.clone()))
+        .await
+        .expect("connect_all timed out")?;
+    assert_eq!(pool.server_ids().count(), 0, "the pool started empty");
+
+    let id_a = registry.add("alpha", addr_a.to_string());
+    let id_b = registry.add("beta", addr_b.to_string());
+    timeout(
+        STEP,
+        pool.connect_one(registry.get(id_a).expect("entry a"), &device),
+    )
+    .await
+    .expect("connect_one A timed out")?;
+    timeout(
+        STEP,
+        pool.connect_one(registry.get(id_b).expect("entry b"), &device),
+    )
+    .await
+    .expect("connect_one B timed out")?;
+
+    assert!(pool.conn(id_a).is_some(), "joined server A");
+    assert!(pool.conn(id_b).is_some(), "joined server B");
+
+    let mut seen = HashSet::new();
+    for _ in 0..8 {
+        if seen.len() == 2 {
+            break;
+        }
+        let (id, event) = timeout(STEP, pool.next_event())
+            .await
+            .expect("next_event timed out")?;
+        assert!(
+            matches!(event, ConnectionEvent::SyncSummaryReceived { .. }),
+            "a freshly joined server's first push is the reconnect summary, got {event:?}"
+        );
+        seen.insert(id);
+    }
+    assert!(seen.contains(&id_a), "saw an event tagged with server A");
+    assert!(seen.contains(&id_b), "saw an event tagged with server B");
+    Ok(())
+}
