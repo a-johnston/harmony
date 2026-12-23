@@ -1,52 +1,55 @@
 //! Harmony front end: a thin dioxus shell over `harmony-client-net` /
 //! `harmony-client-lib`. All protocol and connection logic lives in those
-//! crates; this file only renders events and routes UI commands to the
-//! background connection task.
+//! crates; this file only renders state and routes UI commands to the
+//! background pool task.
 //!
 //! One codebase, two targets (PLAN.md -> "dioxus (desktop + web/WASM), sharing
 //! one codebase"): the `desktop` feature builds a native app on
 //! [`DesktopConnection`](harmony_client_net::DesktopConnection) (tokio), the
-//! `web` feature builds a browser app on [`WebConnection`](harmony_client_net::WebConnection) (wasm). The two
-//! transports expose the same API, so the UI below is shared; only the command
-//! channel and the event/command loop are cfg'd, because the targets run on
-//! different executors (tokio's multi-thread runtime vs the wasm
-//! single-thread executor, which has no `tokio::select!`).
+//! `web` feature builds a browser app on [`WebConnection`](harmony_client_net::WebConnection) (wasm).
+//! Both are driven through the same [`ServerPool`](harmony_client_net::ServerPool), so the UI is
+//! shared; only the pool bootstrap and the select/channel primitives are cfg'd,
+//! because the targets run on different executors (tokio's multi-thread runtime
+//! vs the wasm single-thread executor, which has no `tokio::select!`).
+//!
+//! The client joins many independent servers (DESIGN.md): one device, one
+//! *unrelated* user per server. [`ServerPool`] holds an always-on connection to
+//! each joined server and merges their server pushes into one stream tagged by
+//! server; this shell keeps channels and messages per server and renders the
+//! server list -> channel list -> message pane.
 
 use dioxus::prelude::*;
 use harmony_client_lib::ConnectionEvent;
+use harmony_client_net::{JoinedServer, ServerEntryId, ServerPool};
 use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
+use std::collections::HashMap;
 
 /// The device secret for this dev client. It only seeds the transfer-key
-/// derivation; the device's *signing* identity — and therefore the user id the
-/// server assigns — is generated fresh on every launch (persistence is a
-/// follow-up). So two browser tabs are already two distinct users, which is
-/// enough to exercise direct messages between them.
+/// derivation; the device's *signing* identity — and therefore the user id each
+/// server assigns — comes from the persisted device (so a reload reuses the
+/// same identity on every server instead of minting new users).
 const DEVICE_SECRET: &[u8] = b"harmony dev client secret";
 
-/// The server this dev client connects to. A settings screen / persistence is a
-/// follow-up; for now the client targets a locally running server. Desktop
-/// takes a bare `host:port` (the transport builds the `ws://` URL); the web
-/// transport takes the full WebSocket URL.
+/// The local dev server seeded into the registry on first run. A settings /
+/// join-server screen is a follow-up; for now the client targets a locally
+/// running server. Desktop takes a bare `host:port`; web takes the full
+/// WebSocket URL.
 #[cfg(feature = "desktop")]
 const SERVER: &str = "127.0.0.1:9000";
 #[cfg(feature = "web")]
 const SERVER: &str = "ws://127.0.0.1:9000";
 
-/// A command from the UI to the background connection task. The task owns the
-/// connection, so every action that touches it is routed here.
+/// A command from the UI to the background pool task. The task owns the pool,
+/// so every action that touches it is routed here.
 enum UiCommand {
+    /// Switch to a server: load its channel list.
+    SelectServer(ServerEntryId),
+    /// Switch to a channel within the selected server: load its history.
     SelectChannel(ChannelId),
+    /// Send `text` to a channel of the selected server.
     Send(ChannelId, String),
-    /// Re-read the channel list. The server's `OpenDm` replies only to the
-    /// opener, so the other participant discovers a dm by refreshing.
+    /// Re-read the selected server's channel list.
     RefreshChannels,
-    /// Direct message to `peer`: open (or resume) the dm channel and send
-    /// `text`. The transport resolves the peer's dm key, so the app never
-    /// handles key material.
-    SendDm {
-        peer: UserId,
-        text: String,
-    },
 }
 
 fn channel_label(ch: &ChannelInfo) -> String {
@@ -59,8 +62,26 @@ fn channel_label(ch: &ChannelInfo) -> String {
     }
 }
 
+/// Everything the UI renders, keyed by server so many deployments show side by
+/// side. The pool task mutates it; `app` reads a snapshot each render.
+#[derive(Clone, Default)]
+struct AppState {
+    /// The joined servers, in registry order (the server list).
+    servers: Vec<JoinedServer>,
+    selected_server: Option<ServerEntryId>,
+    selected_channel: Option<ChannelId>,
+    /// Channel list per server, filled when a server is selected.
+    channels_by_server: HashMap<ServerEntryId, Vec<ChannelInfo>>,
+    /// Message history per (server, channel), filled when a channel is selected
+    /// and extended live by server pushes.
+    messages_by_channel: HashMap<(ServerEntryId, ChannelId), Vec<Message>>,
+    /// The user id each server assigned this device.
+    user_id_by_server: HashMap<ServerEntryId, UserId>,
+    status: String,
+}
+
 /// The command channel + send helper, per target. The UI holds the sender (in a
-/// signal) and the connection task owns the receiver; both targets use the same
+/// signal) and the pool task owns the receiver; both targets use the same
 /// shape, only the channel implementation differs (tokio vs futures-channel).
 #[cfg(feature = "desktop")]
 mod platform {
@@ -75,7 +96,7 @@ mod platform {
     }
 
     /// Best-effort send from a UI event handler: the channel is only full if the
-    /// connection task is wedged, in which case dropping the command is the
+    /// pool task is wedged, in which case dropping the command is the
     /// least-surprising behaviour for a dev shell.
     pub fn send(tx: &CmdSender, cmd: UiCommand) {
         let _ = tx.try_send(cmd);
@@ -99,93 +120,129 @@ mod platform {
     }
 }
 
-/// Connect, then drive the connection from a background task: surface server
-/// pushes (new messages) into the `messages` signal and execute UI commands
-/// (select a channel -> load its history; send -> put a message on the wire).
-///
-/// Desktop flavour: tokio runtime, `tokio::select!`, tokio channel.
-#[cfg(feature = "desktop")]
-fn start_connection(
-    cmd_rx: platform::CmdReceiver,
-    channels: Signal<Vec<ChannelInfo>>,
-    messages: Signal<Vec<Message>>,
-    selected: Signal<Option<ChannelId>>,
-    my_id: Signal<Option<UserId>>,
-    status: Signal<String>,
-) {
-    let mut cmd_rx = cmd_rx;
-    let mut channels = channels;
-    let mut messages = messages;
-    let mut selected = selected;
-    let mut my_id = my_id;
-    let mut status = status;
-
-    // dioxus's `spawn` (not `tokio::spawn`): the captured `Signal`s are !Send
-    // (RefCell-based), and `spawn` runs the future on the current scope's
-    // executor without a `Send` bound. It maps to a local spawn on web too.
-    spawn(async move {
-        let device = match harmony_client_net::load_or_create_device(DEVICE_SECRET) {
-            Ok(d) => d,
-            Err(e) => {
-                status.set(format!("device load failed: {e}"));
-                return;
-            }
-        };
-        let addr: std::net::SocketAddr = SERVER.parse().expect("valid server addr");
-        let mut conn = match harmony_client_net::DesktopConnection::connect(addr, device).await {
-            Ok(c) => c,
-            Err(e) => {
-                status.set(format!("connect failed: {e}"));
-                return;
-            }
-        };
-        status.set("connected".into());
-        my_id.set(Some(conn.user_id()));
-        // Publish this device's dm key so peers can encrypt DMs to it. The
-        // transport signs and sends it; the app never touches the key.
-        let _ = conn.publish_dm_key().await;
-        if let Ok(chs) = conn.list_channels().await {
-            channels.set(chs);
+/// Load-or-create the device, load-or-seed the registry, connect the pool to
+/// every server, and seed the UI state. Returns `None` (having set `status`) if
+/// anything upstream failed, so the caller can stop.
+async fn bootstrap(state: &mut Signal<AppState>) -> Option<ServerPool> {
+    use harmony_client_net::{load_or_create_device, load_registry, save_registry};
+    let device = match load_or_create_device(DEVICE_SECRET) {
+        Ok(d) => d,
+        Err(e) => {
+            state.write().status = format!("device load failed: {e}");
+            return None;
         }
+    };
+    let mut registry = match load_registry() {
+        Ok(r) => r,
+        Err(e) => {
+            state.write().status = format!("registry load failed: {e}");
+            return None;
+        }
+    };
+    // First run: seed the local dev server so there is something to show.
+    if registry.list().is_empty() {
+        registry.add("Local", SERVER);
+        let _ = save_registry(&registry);
+    }
+    let pool = match ServerPool::connect_all(&registry, device).await {
+        Ok(p) => p,
+        Err(e) => {
+            state.write().status = format!("connect failed: {e}");
+            return None;
+        }
+    };
+    {
+        let mut st = state.write();
+        st.servers = registry.list().to_vec();
+        st.status = "connected".into();
+        st.selected_server = registry.list().first().map(|s| s.id);
+    }
+    for srv in registry.list() {
+        if let Some(uid) = pool.user_id(srv.id) {
+            state.write().user_id_by_server.insert(srv.id, uid);
+        }
+    }
+    // Load the selected server's channels up front.
+    let selected = state.read().selected_server;
+    if let Some(sid) = selected {
+        if let Some(conn) = pool.conn(sid) {
+            if let Ok(chs) = conn.list_channels().await {
+                state.write().channels_by_server.insert(sid, chs);
+            }
+        }
+    }
+    Some(pool)
+}
 
+/// Fold a server push into the UI state: a new message extends the history of
+/// the (server, channel) it arrived in, but only if that channel is loaded.
+fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut Signal<AppState>) {
+    if let Ok((server_id, ConnectionEvent::MessageReceived(msg))) = ev {
+        let mut st = state.write();
+        if let Some(msgs) = st.messages_by_channel.get_mut(&(server_id, msg.channel_id)) {
+            msgs.push(msg);
+        }
+    }
+}
+
+/// Connect the pool to every joined server, then drive it from a background
+/// task. Desktop flavour: tokio runtime, `tokio::select!`, tokio channel.
+#[cfg(feature = "desktop")]
+fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
+    let mut cmd_rx = cmd_rx;
+    let mut state = state;
+
+    // dioxus's `spawn` (not `tokio::spawn`): the captured `Signal` is !Send
+    // (RefCell-based), and `spawn` runs the future on the current scope's
+    // executor without a `Send` bound.
+    spawn(async move {
+        let Some(mut pool) = bootstrap(&mut state).await else {
+            return;
+        };
         loop {
             tokio::select! {
-                // Server pushes: surface new messages live.
-                event = conn.next_event() => {
-                    if let Ok(ConnectionEvent::MessageReceived(msg)) = event {
-                        messages.write().push(msg);
-                    }
-                }
-                // UI commands: select a channel (load its history), send, or
-                // manage direct messages.
+                ev = pool.next_event() => route_event(ev, &mut state),
                 cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
                     match cmd {
-                        Some(UiCommand::SelectChannel(ch)) => {
-                            selected.set(Some(ch));
-                            if let Ok(hist) = conn.fetch_history(ch, 0, 50).await {
-                                messages.set(hist);
-                            }
-                        }
-                        Some(UiCommand::Send(ch, content)) => {
-                            let _ = conn.send_message(ch, &content).await;
-                        }
-                        Some(UiCommand::RefreshChannels) => {
-                            if let Ok(chs) = conn.list_channels().await {
-                                channels.set(chs);
-                            }
-                        }
-                        Some(UiCommand::SendDm { peer, text }) => {
-                            // Open (or resume) the dm, seal+send it under the
-                            // transport-resolved peer key, then re-read the list
-                            // so the new dm channel shows up.
-                            if let Ok(channel) = conn.open_dm(peer).await {
-                                let _ = conn.send_dm(channel, peer, &text).await;
+                        UiCommand::SelectServer(id) => {
+                            state.write().selected_server = Some(id);
+                            state.write().selected_channel = None;
+                            if let Some(conn) = pool.conn(id) {
                                 if let Ok(chs) = conn.list_channels().await {
-                                    channels.set(chs);
+                                    state.write().channels_by_server.insert(id, chs);
                                 }
                             }
                         }
-                        None => break,
+                        UiCommand::SelectChannel(ch) => {
+                            state.write().selected_channel = Some(ch);
+                            let selected = state.read().selected_server;
+                            if let Some(sid) = selected {
+                                if let Some(conn) = pool.conn(sid) {
+                                    if let Ok(hist) = conn.fetch_history(ch, 0, 50).await {
+                                        state.write().messages_by_channel.insert((sid, ch), hist);
+                                    }
+                                }
+                            }
+                        }
+                        UiCommand::Send(ch, text) => {
+                            let selected = state.read().selected_server;
+                            if let Some(sid) = selected {
+                                if let Some(conn) = pool.conn(sid) {
+                                    let _ = conn.send_message(ch, &text).await;
+                                }
+                            }
+                        }
+                        UiCommand::RefreshChannels => {
+                            let selected = state.read().selected_server;
+                            if let Some(sid) = selected {
+                                if let Some(conn) = pool.conn(sid) {
+                                    if let Ok(chs) = conn.list_channels().await {
+                                        state.write().channels_by_server.insert(sid, chs);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -193,95 +250,67 @@ fn start_connection(
     });
 }
 
-/// Web flavour: wasm single-thread executor (`spawn_local`), `futures_util::select!`
-/// (tokio's `select!` needs a tokio runtime, which wasm32 doesn't have), and the
-/// futures-channel command stream. The loop body mirrors the desktop one.
+/// Web flavour: wasm single-thread executor (`spawn` -> spawn_local),
+/// `futures_util::select!` (tokio's needs a tokio runtime, which wasm32 lacks),
+/// and the futures-channel command stream. Mirrors the desktop loop.
 #[cfg(feature = "web")]
-fn start_connection(
-    cmd_rx: platform::CmdReceiver,
-    channels: Signal<Vec<ChannelInfo>>,
-    messages: Signal<Vec<Message>>,
-    selected: Signal<Option<ChannelId>>,
-    my_id: Signal<Option<UserId>>,
-    status: Signal<String>,
-) {
+fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     use futures_util::{select, FutureExt, StreamExt};
-
     let mut cmd_rx = cmd_rx;
-    let mut channels = channels;
-    let mut messages = messages;
-    let mut selected = selected;
-    let mut my_id = my_id;
-    let mut status = status;
+    let mut state = state;
 
-    // dioxus's `spawn`: no `Send` bound (the captured `Signal`s are !Send), and
-    // on wasm it runs on the single-thread executor — the cross-target
-    // equivalent of `tokio::spawn` on desktop.
+    // dioxus's `spawn`: no `Send` bound; on wasm it runs on the single-thread
+    // executor — the cross-target equivalent of `tokio::spawn`.
     spawn(async move {
-        let device = match harmony_client_net::load_or_create_device(DEVICE_SECRET) {
-            Ok(d) => d,
-            Err(e) => {
-                status.set(format!("device load failed: {e}"));
-                return;
-            }
+        let Some(mut pool) = bootstrap(&mut state).await else {
+            return;
         };
-        let mut conn = match harmony_client_net::WebConnection::connect(SERVER, device).await {
-            Ok(c) => c,
-            Err(e) => {
-                status.set(format!("connect failed: {e}"));
-                return;
-            }
-        };
-        status.set("connected".into());
-        my_id.set(Some(conn.user_id()));
-        // Publish this device's dm key so peers can encrypt DMs to it. The
-        // transport signs and sends it; the app never touches the key.
-        let _ = conn.publish_dm_key().await;
-        if let Ok(chs) = conn.list_channels().await {
-            channels.set(chs);
-        }
-
         loop {
-            // `futures_util::select!` (unlike tokio's) requires each branch
-            // future to be `FusedFuture`, hence the `.fuse()` calls.
+            // `futures_util::select!` requires each branch future to be a
+            // `FusedFuture`, hence the `.fuse()` calls.
             select! {
-                // Server pushes: surface new messages live.
-                event = conn.next_event().fuse() => {
-                    if let Ok(ConnectionEvent::MessageReceived(msg)) = event {
-                        messages.write().push(msg);
-                    }
-                }
-                // UI commands: select a channel (load its history), send, or
-                // manage direct messages. A closed channel yields `None` and
-                // ends the loop.
+                ev = pool.next_event().fuse() => route_event(ev, &mut state),
                 cmd = cmd_rx.next().fuse() => {
+                    let Some(cmd) = cmd else { break };
                     match cmd {
-                        Some(UiCommand::SelectChannel(ch)) => {
-                            selected.set(Some(ch));
-                            if let Ok(hist) = conn.fetch_history(ch, 0, 50).await {
-                                messages.set(hist);
-                            }
-                        }
-                        Some(UiCommand::Send(ch, content)) => {
-                            let _ = conn.send_message(ch, &content).await;
-                        }
-                        Some(UiCommand::RefreshChannels) => {
-                            if let Ok(chs) = conn.list_channels().await {
-                                channels.set(chs);
-                            }
-                        }
-                        Some(UiCommand::SendDm { peer, text }) => {
-                            // Open (or resume) the dm, seal+send it under the
-                            // transport-resolved peer key, then re-read the list
-                            // so the new dm channel shows up.
-                            if let Ok(channel) = conn.open_dm(peer).await {
-                                let _ = conn.send_dm(channel, peer, &text).await;
+                        UiCommand::SelectServer(id) => {
+                            state.write().selected_server = Some(id);
+                            state.write().selected_channel = None;
+                            if let Some(conn) = pool.conn(id) {
                                 if let Ok(chs) = conn.list_channels().await {
-                                    channels.set(chs);
+                                    state.write().channels_by_server.insert(id, chs);
                                 }
                             }
                         }
-                        None => break,
+                        UiCommand::SelectChannel(ch) => {
+                            state.write().selected_channel = Some(ch);
+                            let selected = state.read().selected_server;
+                            if let Some(sid) = selected {
+                                if let Some(conn) = pool.conn(sid) {
+                                    if let Ok(hist) = conn.fetch_history(ch, 0, 50).await {
+                                        state.write().messages_by_channel.insert((sid, ch), hist);
+                                    }
+                                }
+                            }
+                        }
+                        UiCommand::Send(ch, text) => {
+                            let selected = state.read().selected_server;
+                            if let Some(sid) = selected {
+                                if let Some(conn) = pool.conn(sid) {
+                                    let _ = conn.send_message(ch, &text).await;
+                                }
+                            }
+                        }
+                        UiCommand::RefreshChannels => {
+                            let selected = state.read().selected_server;
+                            if let Some(sid) = selected {
+                                if let Some(conn) = pool.conn(sid) {
+                                    if let Ok(chs) = conn.list_channels().await {
+                                        state.write().channels_by_server.insert(sid, chs);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -290,94 +319,113 @@ fn start_connection(
 }
 
 fn app() -> Element {
-    let channels = use_signal(Vec::<ChannelInfo>::new);
-    let messages = use_signal(Vec::<Message>::new);
-    let selected = use_signal(|| None::<ChannelId>);
-    let status = use_signal(|| "connecting...".to_string());
-    let my_id = use_signal(|| None::<UserId>);
+    let state = use_signal(AppState::default);
     let mut draft = use_signal(String::new);
-    let mut dm_peer = use_signal(String::new);
-    let mut dm_text = use_signal(String::new);
 
-    // Command channel: the UI sends commands, the connection task owns the
-    // connection and executes them. `Signal` is `Copy`, so the sender can be
-    // read from any event handler.
+    // Command channel: the UI sends commands, the pool task owns the pool and
+    // executes them. `Signal` is `Copy`, so the sender is readable from any
+    // event handler.
     let (cmd_tx, cmd_rx) = platform::channel();
     let cmd_tx = use_signal(|| cmd_tx);
 
     use_hook(move || {
-        start_connection(cmd_rx, channels, messages, selected, my_id, status);
+        start_pool(cmd_rx, state);
     });
 
-    let who = match my_id() {
-        Some(id) => format!("you are user {id}"),
-        None => "connecting...".to_string(),
+    // An owned snapshot for this render (Signal derefs to `Fn() -> T`).
+    let st = state();
+    let selected_server = st.selected_server;
+    // Owned (id, label) pairs: the onclick closures capture a Copy id rather
+    // than a reference into this render's snapshot (event handlers must be
+    // 'static), and `let` bindings are not allowed inside `rsx!`.
+    let servers: Vec<(ServerEntryId, String)> =
+        st.servers.iter().map(|s| (s.id, s.name.clone())).collect();
+    let channels: Vec<(ChannelId, String)> = selected_server
+        .and_then(|sid| st.channels_by_server.get(&sid))
+        .map(|chs| chs.iter().map(|ch| (ch.id, channel_label(ch))).collect())
+        .unwrap_or_default();
+    let messages: Vec<Message> = match (selected_server, st.selected_channel) {
+        (Some(sid), Some(ch)) => st
+            .messages_by_channel
+            .get(&(sid, ch))
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
     };
+    let who = selected_server
+        .and_then(|sid| st.user_id_by_server.get(&sid).copied())
+        .map(|id| format!("you are user {id}"))
+        .unwrap_or_else(|| "connecting...".to_string());
+    // Owned copy for the Send handler: event handlers must be 'static, so they
+    // capture values, not references into this render's snapshot.
+    let send_channel = st.selected_channel;
 
     rsx! {
-        div {
-            h1 { "Harmony" }
-            p { "{status}" }
-            p { "{who}" }
-            div {
-                span { "dm to user " }
-                input {
-                    value: "{dm_peer}",
-                    oninput: move |e| dm_peer.set(e.value()),
-                    placeholder: "user id",
-                }
-                input {
-                    value: "{dm_text}",
-                    oninput: move |e| dm_text.set(e.value()),
-                    placeholder: "message",
-                }
-                button {
-                    onclick: move |_| {
-                        if let Ok(peer) = dm_peer().parse::<UserId>() {
+        div { class: "app",
+            // Server list (leftmost column).
+            nav { class: "servers",
+                for (id, name) in servers {
+                    button {
+                        class: if selected_server == Some(id) { "server active" } else { "server" },
+                        onclick: move |_| {
                             let tx = cmd_tx.read();
-                            platform::send(&tx, UiCommand::SendDm { peer, text: dm_text() });
-                        }
-                    },
-                    "Send DM"
+                            platform::send(&tx, UiCommand::SelectServer(id));
+                        },
+                        "{name}"
+                    }
                 }
             }
-            button {
-                onclick: move |_| {
-                    let tx = cmd_tx.read();
-                    platform::send(&tx, UiCommand::RefreshChannels);
-                },
-                "Refresh channels"
-            }
-            ul {
-                for ch in channels() {
-                    li {
+            // Channel list for the selected server.
+            nav { class: "channels",
+                if let Some(sid) = selected_server {
+                    if let Some(uid) = st.user_id_by_server.get(&sid) {
+                        p { class: "channels-heading", "user {uid}" }
+                    }
+                    button {
+                        class: "refresh",
+                        onclick: move |_| {
+                            let tx = cmd_tx.read();
+                            platform::send(&tx, UiCommand::RefreshChannels);
+                        },
+                        "Refresh"
+                    }
+                    for (ch_id, label) in channels {
                         button {
+                            class: if st.selected_channel == Some(ch_id) { "channel active" } else { "channel" },
                             onclick: move |_| {
                                 let tx = cmd_tx.read();
-                                platform::send(&tx, UiCommand::SelectChannel(ch.id));
+                                platform::send(&tx, UiCommand::SelectChannel(ch_id));
                             },
-                            "{channel_label(&ch)}"
+                            "{label}"
                         }
                     }
                 }
             }
-            ul {
-                for msg in messages() {
-                    li { "{msg.content}" }
-                }
-            }
-            input {
-                value: "{draft}",
-                oninput: move |e| draft.set(e.value()),
-            }
-            button {
-                onclick: move |_| {
-                    if let Some(ch) = selected() {
-                        let tx = cmd_tx.read();
-                        platform::send(&tx, UiCommand::Send(ch, draft()));
+            // Message pane for the selected (server, channel).
+            main { class: "main",
+                p { class: "status", "{st.status}" }
+                p { class: "who", "{who}" }
+                div { class: "messages",
+                    for msg in messages.iter() {
+                        div { class: "message", "{msg.content}" }
                     }
-                },
-                "Send"
+                }
+                input {
+                    class: "draft",
+                    value: "{draft}",
+                    oninput: move |e| draft.set(e.value()),
+                    placeholder: "Message",
+                }
+                button {
+                    class: "send",
+                    onclick: move |_| {
+                        if let Some(ch) = send_channel {
+                            let tx = cmd_tx.read();
+                            platform::send(&tx, UiCommand::Send(ch, draft()));
+                        }
+                    },
+                    "Send"
+                }
             }
         }
     }

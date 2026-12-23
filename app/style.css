@@ -1,0 +1,156 @@
+/* Harmony's minimal chat layout: server list | channel list | message pane.
+   Full theming (light/dark, per-device customisation) is a phase-3 concern;
+   this is just enough to make the multi-server skeleton read as a chat app. */
+
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+html,
+body {
+    height: 100%;
+}
+
+body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #1e1f22;
+    color: #dbdee1;
+}
+
+.app {
+    display: flex;
+    height: 100vh;
+    width: 100vw;
+}
+
+/* Server list (leftmost column). */
+.servers {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 8px;
+    background: #1e1f22;
+    width: 72px;
+    flex-shrink: 0;
+}
+
+.server {
+    width: 48px;
+    height: 48px;
+    border: none;
+    border-radius: 50%;
+    background: #313338;
+    color: #dbdee1;
+    cursor: pointer;
+    font-size: 12px;
+    overflow: hidden;
+}
+
+.server:hover {
+    border-radius: 16px;
+}
+
+.server.active {
+    background: #5865f2;
+    color: #fff;
+}
+
+/* Channel list for the selected server. */
+.channels {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 12px 8px;
+    background: #2b2d31;
+    width: 200px;
+    flex-shrink: 0;
+}
+
+.channels-heading {
+    font-size: 12px;
+    color: #949ba4;
+    padding: 4px 8px;
+}
+
+.channel,
+.refresh {
+    text-align: left;
+    border: none;
+    background: transparent;
+    color: #949ba4;
+    padding: 6px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 14px;
+}
+
+.channel:hover,
+.refresh:hover {
+    background: #35373c;
+    color: #dbdee1;
+}
+
+.channel.active {
+    background: #3f4147;
+    color: #fff;
+}
+
+/* Message pane for the selected (server, channel). */
+.main {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    background: #313338;
+    min-width: 0;
+}
+
+.status,
+.who {
+    font-size: 12px;
+    color: #949ba4;
+    padding: 4px 16px;
+}
+
+.messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.message {
+    padding: 2px 0;
+    font-size: 15px;
+}
+
+.draft {
+    margin: 8px 16px;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 8px;
+    background: #383a40;
+    color: #dbdee1;
+    font-size: 15px;
+}
+
+.draft:focus {
+    outline: 1px solid #5865f2;
+}
+
+.send {
+    margin: 0 16px 12px;
+    padding: 8px 16px;
+    border: none;
+    border-radius: 4px;
+    background: #5865f2;
+    color: #fff;
+    cursor: pointer;
+}
+
+.send:hover {
+    background: #4752c4;
+}
