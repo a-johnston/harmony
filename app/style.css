@@ -1,6 +1,40 @@
-/* Harmony's minimal chat layout: server list | channel list | message pane.
-   Full theming (light/dark, per-device customisation) is a phase-3 concern;
-   this is just enough to make the multi-server skeleton read as a chat app. */
+/* Harmony's chat layout: server list | channel list | message pane.
+   Colours are themed with CSS custom properties. Dark is the default palette;
+   `prefers-color-scheme: light` swaps in a light palette. Per-device
+   customisation is a later concern. */
+
+:root {
+    --rail-bg: #1e1f22;
+    --panel-bg: #2b2d31;
+    --chat-bg: #313338;
+    --server-bg: #313338;
+    --hover-bg: #35373c;
+    --active-bg: #3f4147;
+    --draft-bg: #383a40;
+    --text: #dbdee1;
+    --text-strong: #ffffff;
+    --text-muted: #949ba4;
+    --accent: #5865f2;
+    --accent-hover: #4752c4;
+    --on-accent: #ffffff;
+}
+
+@media (prefers-color-scheme: light) {
+    :root {
+        --rail-bg: #e3e5e8;
+        --panel-bg: #f2f3f5;
+        --chat-bg: #ffffff;
+        --server-bg: #ffffff;
+        --hover-bg: #e0e1e4;
+        --active-bg: #dcdee1;
+        --draft-bg: #ebedef;
+        --text: #2e3338;
+        --text-strong: #060607;
+        --text-muted: #5c5e66;
+        --accent: #5865f2;
+        --accent-hover: #4752c4;
+    }
+}
 
 * {
     box-sizing: border-box;
@@ -15,8 +49,8 @@ body {
 
 body {
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    background: #1e1f22;
-    color: #dbdee1;
+    background: var(--rail-bg);
+    color: var(--text);
 }
 
 .app {
@@ -31,7 +65,7 @@ body {
     flex-direction: column;
     gap: 8px;
     padding: 12px 8px;
-    background: #1e1f22;
+    background: var(--rail-bg);
     width: 72px;
     flex-shrink: 0;
 }
@@ -41,8 +75,8 @@ body {
     height: 48px;
     border: none;
     border-radius: 50%;
-    background: #313338;
-    color: #dbdee1;
+    background: var(--server-bg);
+    color: var(--text);
     cursor: pointer;
     font-size: 12px;
     overflow: hidden;
@@ -53,8 +87,8 @@ body {
 }
 
 .server.active {
-    background: #5865f2;
-    color: #fff;
+    background: var(--accent);
+    color: var(--on-accent);
 }
 
 /* Channel list for the selected server. */
@@ -63,14 +97,14 @@ body {
     flex-direction: column;
     gap: 2px;
     padding: 12px 8px;
-    background: #2b2d31;
+    background: var(--panel-bg);
     width: 200px;
     flex-shrink: 0;
 }
 
 .channels-heading {
     font-size: 12px;
-    color: #949ba4;
+    color: var(--text-muted);
     padding: 4px 8px;
 }
 
@@ -79,7 +113,7 @@ body {
     text-align: left;
     border: none;
     background: transparent;
-    color: #949ba4;
+    color: var(--text-muted);
     padding: 6px 8px;
     border-radius: 4px;
     cursor: pointer;
@@ -88,13 +122,13 @@ body {
 
 .channel:hover,
 .refresh:hover {
-    background: #35373c;
-    color: #dbdee1;
+    background: var(--hover-bg);
+    color: var(--text);
 }
 
 .channel.active {
-    background: #3f4147;
-    color: #fff;
+    background: var(--active-bg);
+    color: var(--text-strong);
 }
 
 /* Message pane for the selected (server, channel). */
@@ -102,14 +136,14 @@ body {
     display: flex;
     flex-direction: column;
     flex: 1;
-    background: #313338;
+    background: var(--chat-bg);
     min-width: 0;
 }
 
 .status,
 .who {
     font-size: 12px;
-    color: #949ba4;
+    color: var(--text-muted);
     padding: 4px 16px;
 }
 
@@ -148,18 +182,18 @@ body {
 
 .message-author {
     font-weight: 600;
-    color: #fff;
+    color: var(--text-strong);
     font-size: 15px;
 }
 
 .message-time {
     font-size: 12px;
-    color: #949ba4;
+    color: var(--text-muted);
 }
 
 .message-content {
     font-size: 15px;
-    color: #dbdee1;
+    color: var(--text);
     word-break: break-word;
 }
 
@@ -168,13 +202,17 @@ body {
     padding: 10px 12px;
     border: none;
     border-radius: 8px;
-    background: #383a40;
-    color: #dbdee1;
+    background: var(--draft-bg);
+    color: var(--text);
     font-size: 15px;
 }
 
+.draft::placeholder {
+    color: var(--text-muted);
+}
+
 .draft:focus {
-    outline: 1px solid #5865f2;
+    outline: 1px solid var(--accent);
 }
 
 .send {
@@ -182,11 +220,11 @@ body {
     padding: 8px 16px;
     border: none;
     border-radius: 4px;
-    background: #5865f2;
-    color: #fff;
+    background: var(--accent);
+    color: var(--on-accent);
     cursor: pointer;
 }
 
 .send:hover {
-    background: #4752c4;
+    background: var(--accent-hover);
 }
