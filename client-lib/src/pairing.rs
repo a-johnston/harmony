@@ -63,6 +63,8 @@ pub enum PairingError {
     WrongStage,
     /// The pairing is not complete yet.
     NotComplete,
+    /// The DM keypair enrollment (wrapping or unwrapping) failed.
+    DmEnrollment,
 }
 
 impl std::fmt::Display for PairingError {
@@ -72,6 +74,7 @@ impl std::fmt::Display for PairingError {
             Self::BadSignature => write!(f, "a pairing signature did not verify"),
             Self::WrongStage => write!(f, "the pairing session was used out of order"),
             Self::NotComplete => write!(f, "the pairing is not complete yet"),
+            Self::DmEnrollment => write!(f, "the DM keypair enrollment failed to wrap or unwrap"),
         }
     }
 }
@@ -84,6 +87,9 @@ struct Offer {
     device_public: DevicePublicKey,
     transfer_commitment: TransferCommitment,
     head: EventHash,
+    /// The joiner's ephemeral ML-KEM wrapping public key; the anchor wraps the
+    /// user's DM keypair to it so the joiner can be enrolled into the user's DMs.
+    dm_wrapping_public: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +100,8 @@ struct Accept {
     root: DevicePublicKey,
     signature: Vec<u8>,
     transfer_signature: Vec<u8>,
+    /// The user's DM keypair, wrapped to the joiner's wrapping key (enrollment).
+    dm_enrollment: crate::dm::DmEnrollment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +220,14 @@ pub struct PairingSession<'d> {
     my_sigs: Option<(Vec<u8>, Vec<u8>)>,
     /// The counterparty's `(device_signature, transfer_signature)`.
     peer_sigs: Option<(Vec<u8>, Vec<u8>)>,
+    /// Joiner: the ephemeral wrapping keypair generated for this enrollment; its
+    /// secret half recovers the enrolled DM keypair from the accept.
+    wrapping_keypair: Option<crate::dm::DmKeyPair>,
+    /// Anchor: the joiner's wrapping public key (from its offer), to wrap the
+    /// user's DM keypair to.
+    peer_dm_wrapping_public: Option<Vec<u8>>,
+    /// Joiner: the user's DM keypair, unwrapped from the accept (enrollment).
+    enrolled_dm_keypair: Option<crate::dm::DmKeyPair>,
 }
 
 impl<'d> PairingSession<'d> {
@@ -238,17 +254,26 @@ impl<'d> PairingSession<'d> {
             root: None,
             my_sigs: None,
             peer_sigs: None,
+            wrapping_keypair: None,
+            peer_dm_wrapping_public: None,
+            enrolled_dm_keypair: None,
         }
     }
 
     /// Joiner: create the `Offer` blob to send to the anchor.
     pub fn create_offer(&mut self) -> Result<Vec<u8>, PairingError> {
         self.require(Role::Joiner, Stage::Init)?;
+        // An ephemeral wrapping keypair for this enrollment: the anchor wraps the
+        // user's DM keypair to the public half; the secret half (held here)
+        // recovers it from the accept.
+        let wrapping = crate::dm::DmKeyPair::generate();
         let offer = Offer {
             device_public: self.device.public_key().clone(),
             transfer_commitment: self.device.transfer_public().clone(),
             head: self.device.head().clone(),
+            dm_wrapping_public: wrapping.public_bytes(),
         };
+        self.wrapping_keypair = Some(wrapping);
         self.stage = Stage::OfferDone;
         Ok(seal(OFFER_TAG, &offer))
     }
@@ -267,6 +292,7 @@ impl<'d> PairingSession<'d> {
         self.peer_public = Some(offer.device_public);
         self.peer_transfer = Some(offer.transfer_commitment);
         self.peer_head = Some(offer.head);
+        self.peer_dm_wrapping_public = Some(offer.dm_wrapping_public);
         self.stage = Stage::OfferDone;
         Ok(info)
     }
@@ -290,6 +316,17 @@ impl<'d> PairingSession<'d> {
         let (device_sig, transfer_sig) = self.device.sign_pairing(&signing);
         self.my_sigs = Some((device_sig.clone(), transfer_sig.clone()));
 
+        // Enroll the joiner into the user's DMs: wrap this device's DM keypair
+        // to the joiner's wrapping key.
+        let wrapping_public = self
+            .peer_dm_wrapping_public
+            .as_ref()
+            .ok_or(PairingError::WrongStage)?;
+        let dm_enrollment = self
+            .device
+            .wrap_dm_keypair(wrapping_public)
+            .map_err(|_| PairingError::DmEnrollment)?;
+
         let accept = Accept {
             device_public: self.device.public_key().clone(),
             transfer_commitment: self.device.transfer_public().clone(),
@@ -297,6 +334,7 @@ impl<'d> PairingSession<'d> {
             root,
             signature: device_sig,
             transfer_signature: transfer_sig,
+            dm_enrollment,
         };
         self.stage = Stage::AcceptDone;
         Ok(seal(ACCEPT_TAG, &accept))
@@ -330,6 +368,16 @@ impl<'d> PairingSession<'d> {
             return Err(PairingError::BadSignature);
         }
 
+        // Enroll: unwrap the user's DM keypair with our wrapping secret, before
+        // committing any state.
+        let wrapping = self
+            .wrapping_keypair
+            .as_ref()
+            .ok_or(PairingError::WrongStage)?;
+        let dm_keypair =
+            crate::dm::unwrap_dm_keypair(&wrapping.secret_bytes(), &accept.dm_enrollment)
+                .map_err(|_| PairingError::DmEnrollment)?;
+
         let info = PeerInfo {
             device_public: accept.device_public.clone(),
             fingerprint: fingerprint(&accept.device_public, &accept.transfer_commitment),
@@ -340,8 +388,17 @@ impl<'d> PairingSession<'d> {
         self.peer_head = Some(accept.head);
         self.root = Some(accept.root);
         self.peer_sigs = Some((accept.signature, accept.transfer_signature));
+        self.enrolled_dm_keypair = Some(dm_keypair);
         self.stage = Stage::AcceptDone;
         Ok(info)
+    }
+
+    /// Joiner: the user's DM keypair recovered during enrollment. Available
+    /// after [`PairingSession::process_accept`]; the front end sets it on the
+    /// device (via [`Device::set_dm_keypair`]) so the new device can decrypt the
+    /// user's DMs.
+    pub fn enrolled_dm_keypair(&self) -> Option<&crate::dm::DmKeyPair> {
+        self.enrolled_dm_keypair.as_ref()
     }
 
     /// Joiner: create the `Confirm` blob (the joiner's two signatures over the
@@ -573,6 +630,45 @@ mod tests {
         assert!(
             !state.authorized.contains(joiner.public_key()),
             "the joiner is un-paired"
+        );
+    }
+
+    #[test]
+    fn enrollment_gives_the_joiner_the_users_dm_keypair() {
+        let anchor = setup_device(b"anchor secret");
+        let mut joiner = setup_device(b"joiner secret");
+
+        // Drive the exchange, keeping the joiner's session to read the enrolled
+        // keypair.
+        let mut a = PairingSession::anchor(&anchor, RootChoice::Anchor);
+        let mut j = PairingSession::joiner(&joiner);
+        let offer = j.create_offer().expect("offer");
+        a.process_offer(&offer).expect("process offer");
+        let accept = a.create_accept().expect("accept");
+        j.process_accept(&accept).expect("process accept");
+        let confirm = j.create_confirm().expect("confirm");
+        a.process_confirm(&confirm).expect("process confirm");
+
+        // The joiner enrolled the anchor's DM public key ...
+        let enrolled = j
+            .enrolled_dm_keypair()
+            .expect("enrolled dm keypair")
+            .clone();
+        assert_eq!(enrolled.public_bytes(), anchor.dm_public_bytes());
+
+        // ... and after adopting it, opens a DM sealed to the user's (the
+        // anchor's) DM public key.
+        joiner.set_dm_keypair(enrolled);
+        let sender =
+            crate::DmKeyAgreement::establish(&anchor.dm_public_bytes(), 1).expect("establish");
+        let ka_env = sender.key_agreement_envelope().expect("ka envelope");
+        let sealed = sender
+            .seal(&[0; crate::DM_NONCE_LEN], b"secret meeting", b"")
+            .expect("seal");
+        let recovered = joiner.recover_dm_key_agreement(&ka_env).expect("recover");
+        assert_eq!(
+            recovered.open(&sealed, b"").expect("open"),
+            b"secret meeting"
         );
     }
 }

@@ -64,6 +64,23 @@ impl Device {
         crate::dm::DmKeyAgreement::recover(&self.dm_keypair.secret_bytes(), key_agreement)
     }
 
+    /// Wrap this device's DM keypair to a recipient's ML-KEM wrapping public key,
+    /// enrolling a newly paired device into the user's DMs. The recipient
+    /// unwraps it with its wrapping secret (see [`crate::dm::unwrap_dm_keypair`]).
+    pub fn wrap_dm_keypair(
+        &self,
+        recipient_wrapping_public: &[u8],
+    ) -> anyhow::Result<crate::dm::DmEnrollment> {
+        crate::dm::wrap_dm_keypair(&self.dm_keypair, recipient_wrapping_public)
+    }
+
+    /// Replace this device's DM keypair. After enrollment, a newly paired device
+    /// adopts the user's DM keypair (so it can decrypt the user's DMs) in place
+    /// of the one [`setup_device`] generated.
+    pub fn set_dm_keypair(&mut self, keypair: harmony_crypto::dm::DmKeyPair) {
+        self.dm_keypair = keypair;
+    }
+
     /// The device's genesis event.
     pub fn genesis(&self) -> &IdentityEvent {
         &self.genesis

@@ -16,6 +16,9 @@
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose, Engine as _};
+/// Re-exported so the pairing exchange (and front ends) can name the user's DM
+/// keypair type without depending on `harmony-crypto` directly.
+pub use harmony_crypto::dm::DmKeyPair;
 use harmony_crypto::dm::{
     dm_decapsulate, dm_decrypt, dm_encapsulate, dm_encrypt, SHARED_SECRET_LEN,
 };
@@ -158,6 +161,56 @@ impl DmKeyAgreement {
     }
 }
 
+/// Domain separation for the enrollment wrap, distinct from the message and
+/// key-auth domains so a wrapped enrollment blob can never be confused with (or
+/// replayed as) other DM crypto.
+const ENROLLMENT_DOMAIN: &[u8] = b"harmony/dm-enrollment/v1";
+
+/// A user's DM keypair, wrapped for enrollment of a newly paired device.
+///
+/// The pairing blobs are authenticated but **not** encrypted, so the anchor
+/// encapsulates to the joiner's ephemeral ML-KEM wrapping key and symmetrically
+/// wraps the keypair; only the joiner — holding the wrapping secret — can
+/// unwrap it. The public half rides along so the joiner reconstructs a whole
+/// [`DmKeyPair`] (it is published anyway, not secret).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DmEnrollment {
+    /// The ML-KEM encapsulated key for the joiner's wrapping public key.
+    pub ct: Vec<u8>,
+    /// The nonce for the symmetric wrap.
+    pub nonce: [u8; DM_NONCE_LEN],
+    /// The user's DM keypair (public ++ secret), wrapped under the wrapping secret.
+    pub wrapped: Vec<u8>,
+}
+
+/// Wrap `keypair` to a recipient's ML-KEM wrapping public key (the anchor side
+/// of enrollment). Each call encapsulates afresh, so the wrapping secret — and
+/// thus the fixed nonce — is unique per enrollment.
+pub fn wrap_dm_keypair(
+    keypair: &DmKeyPair,
+    recipient_wrapping_public: &[u8],
+) -> Result<DmEnrollment> {
+    let (ct, wrapping_shared) = dm_encapsulate(recipient_wrapping_public)?;
+    let payload = bincode::serialize(&(keypair.public_bytes(), keypair.secret_bytes()))?;
+    let nonce = [0u8; DM_NONCE_LEN];
+    let wrapped = dm_encrypt(&wrapping_shared, &nonce, ENROLLMENT_DOMAIN, &payload)?;
+    Ok(DmEnrollment { ct, nonce, wrapped })
+}
+
+/// Unwrap an enrolled DM keypair with the joiner's wrapping secret (the joiner
+/// side of enrollment), reconstructing the user's [`DmKeyPair`].
+pub fn unwrap_dm_keypair(wrapping_secret: &[u8], enrollment: &DmEnrollment) -> Result<DmKeyPair> {
+    let wrapping_shared = dm_decapsulate(wrapping_secret, &enrollment.ct)?;
+    let payload = dm_decrypt(
+        &wrapping_shared,
+        &enrollment.nonce,
+        ENROLLMENT_DOMAIN,
+        &enrollment.wrapped,
+    )?;
+    let (public, secret): (Vec<u8>, Vec<u8>) = bincode::deserialize(&payload)?;
+    DmKeyPair::from_bytes(&public, &secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +303,28 @@ mod tests {
         };
         sealed.replace_range(mid..mid + 1, &replacement.to_string());
         assert!(ka.open(&sealed, b"").is_err());
+    }
+
+    #[test]
+    fn enrollment_wrap_unwrap_round_trips() {
+        let user = DmKeyPair::generate();
+        let joiner_wrapping = DmKeyPair::generate();
+        let enrollment = wrap_dm_keypair(&user, &joiner_wrapping.public_bytes()).expect("wrap");
+        // The joiner unwraps with its wrapping secret ...
+        let recovered =
+            unwrap_dm_keypair(&joiner_wrapping.secret_bytes(), &enrollment).expect("unwrap");
+        // ... and recovers the user's whole DM keypair.
+        assert_eq!(recovered.public_bytes(), user.public_bytes());
+        assert_eq!(recovered.secret_bytes(), user.secret_bytes());
+    }
+
+    #[test]
+    fn enrollment_with_the_wrong_wrapping_secret_fails() {
+        let user = DmKeyPair::generate();
+        let joiner_wrapping = DmKeyPair::generate();
+        let mallory_wrapping = DmKeyPair::generate();
+        let enrollment = wrap_dm_keypair(&user, &joiner_wrapping.public_bytes()).expect("wrap");
+        // Mallory has the enrollment blob but not the joiner's wrapping secret.
+        assert!(unwrap_dm_keypair(&mallory_wrapping.secret_bytes(), &enrollment).is_err());
     }
 }

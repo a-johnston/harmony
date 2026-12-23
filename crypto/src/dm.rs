@@ -48,6 +48,7 @@ const DM_KEY_AUTH_DOMAIN: &[u8] = b"harmony/dm-public-key/v1";
 /// The public half is published to the keyserver; the secret half is stored on
 /// the device and shared to the user's other devices via pairing. Both
 /// serialize to bytes at the boundary (fixed-size arrays underneath).
+#[derive(Clone)]
 pub struct DmKeyPair {
     encapsulation: EncapsulationKey<DmKem>,
     decapsulation: DecapsulationKey<DmKem>,
