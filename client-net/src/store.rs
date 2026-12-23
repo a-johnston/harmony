@@ -1,34 +1,41 @@
-//! Device persistence: keep a device's identity across restarts.
+//! Client-side persistence: the device identity and the joined-server registry.
 //!
-//! A [`Device`] holds raw key material (its signing and transfer seeds and its
-//! DM secret), so this is the client's most sensitive stored data. The desktop
-//! transport keeps it in a file under the user's home; the web transport keeps
-//! it in `localStorage` (base64-encoded — localStorage is string-keyed).
+//! Both are state the client must keep across restarts, and both are stored the
+//! same way: the desktop transport keeps them as files under the user's home
+//! (`~/.harmony/device.bin`, `~/.harmony/servers.bin`); the web transport keeps
+//! them in `localStorage` (base64-encoded — localStorage is string-keyed), under
+//! `harmony-device` and `harmony-servers`.
 //!
-//! Neither store is strongly encrypted at rest: a plaintext store trades
-//! exposure risk for a chat-app UX that does not prompt for a passphrase on
-//! every launch (and web `localStorage` cannot be protected from XSS anyway).
-//! The portable *recovery blob* — export / import, where an optional passphrase
-//! encrypts the key material — is the off-device path; see the milestone
-//! ledger. Key material never leaves the device through this module.
+//! The device store holds raw key material (signing and transfer seeds, the DM
+//! secret), so it is the client's most sensitive stored data. Neither store is
+//! strongly encrypted at rest: a plaintext store trades exposure risk for a
+//! chat-app UX that does not prompt for a passphrase on every launch (and web
+//! `localStorage` cannot be protected from XSS anyway). The portable *recovery
+//! blob* — export / import, where an optional passphrase encrypts the key
+//! material — is the off-device path for the device; see the milestone ledger.
+//! Key material never leaves the device through this module. The registry holds
+//! no secrets — only server names and addresses.
 
 use anyhow::Result;
 use harmony_client_lib::{setup_device, Device};
 
-/// The `localStorage` key the web device blob is stored under.
-#[cfg(feature = "wasm")]
-const DEVICE_KEY: &str = "harmony-device";
+use crate::registry::ServerRegistry;
+
+/// Storage item names. On desktop an item `name` is the file
+/// `~/.harmony/{name}.bin`; on web it is the `localStorage` key `harmony-{name}`.
+const DEVICE_ITEM: &str = "device";
+const REGISTRY_ITEM: &str = "servers";
 
 /// Load the persisted device, if one exists.
 pub fn load_device() -> Result<Option<Device>> {
-    platform::load_bytes()?
+    platform::load_bytes(DEVICE_ITEM)?
         .map(|bytes| Device::from_bytes(&bytes))
         .transpose()
 }
 
 /// Persist `device` so the next launch reuses the same identity.
 pub fn save_device(device: &Device) -> Result<()> {
-    platform::save_bytes(&device.to_bytes())
+    platform::save_bytes(DEVICE_ITEM, &device.to_bytes())
 }
 
 /// Load the persisted device, or create a fresh one from `secret` and persist
@@ -44,33 +51,49 @@ pub fn load_or_create_device(secret: &[u8]) -> Result<Device> {
     Ok(device)
 }
 
-/// Desktop: a device file under `~/.harmony`.
+/// Load the persisted joined-server registry, or an empty one if nothing has
+/// been saved yet.
+pub fn load_registry() -> Result<ServerRegistry> {
+    Ok(platform::load_bytes(REGISTRY_ITEM)?
+        .map(|bytes| ServerRegistry::from_bytes(&bytes))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// Persist the joined-server registry so the next launch sees the same list.
+pub fn save_registry(registry: &ServerRegistry) -> Result<()> {
+    platform::save_bytes(REGISTRY_ITEM, &registry.to_bytes())
+}
+
+/// Desktop: item files under `~/.harmony`.
 #[cfg(feature = "desktop")]
 mod platform {
     use anyhow::{Context, Result};
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    /// Where the desktop device file lives: `~/.harmony/device.bin`.
-    fn device_path() -> Result<PathBuf> {
+    /// Where a stored item lives: `~/.harmony/{name}.bin`.
+    fn item_path(name: &str) -> Result<PathBuf> {
         let home =
-            std::env::var("HOME").context("HOME is not set; cannot locate device storage")?;
-        Ok(PathBuf::from(home).join(".harmony").join("device.bin"))
+            std::env::var("HOME").context("HOME is not set; cannot locate client storage")?;
+        Ok(PathBuf::from(home)
+            .join(".harmony")
+            .join(format!("{name}.bin")))
     }
 
-    pub fn load_bytes() -> Result<Option<Vec<u8>>> {
-        read_file(&device_path()?)
+    pub fn load_bytes(name: &str) -> Result<Option<Vec<u8>>> {
+        read_file(&item_path(name)?)
     }
 
-    pub fn save_bytes(bytes: &[u8]) -> Result<()> {
-        write_file(bytes, &device_path()?)
+    pub fn save_bytes(name: &str, bytes: &[u8]) -> Result<()> {
+        write_file(bytes, &item_path(name)?)
     }
 
     fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
         match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("read device file {}", path.display())),
+            Err(e) => Err(e).with_context(|| format!("read item file {}", path.display())),
         }
     }
 
@@ -78,17 +101,18 @@ mod platform {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        fs::write(path, bytes).with_context(|| format!("write device file {}", path.display()))
+        fs::write(path, bytes).with_context(|| format!("write item file {}", path.display()))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::registry::ServerRegistry;
 
         #[test]
-        fn a_device_file_round_trips() {
+        fn an_item_file_round_trips() {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let path = tmp.path().join("device.bin");
+            let path = tmp.path().join("item.bin");
             let bytes = vec![1u8, 2, 3, 4, 5];
             write_file(&bytes, &path).expect("write");
             assert_eq!(
@@ -98,15 +122,29 @@ mod platform {
         }
 
         #[test]
-        fn a_missing_device_file_reads_as_none() {
+        fn a_missing_item_file_reads_as_none() {
             let tmp = tempfile::tempdir().expect("tempdir");
             let path = tmp.path().join("absent.bin");
             assert!(read_file(&path).expect("read missing").is_none());
         }
+
+        #[test]
+        fn a_registry_round_trips_through_the_file_layer() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("servers.bin");
+            let mut registry = ServerRegistry::new();
+            registry.add("alpha", "127.0.0.1:9000");
+            registry.add("beta", "127.0.0.1:9001");
+            // The same composition save_registry / load_registry perform.
+            write_file(&registry.to_bytes(), &path).expect("write");
+            let bytes = read_file(&path).expect("read").expect("item was written");
+            let loaded = ServerRegistry::from_bytes(&bytes).expect("deserialize");
+            assert_eq!(loaded, registry);
+        }
     }
 }
 
-/// Web: the device blob in `localStorage`, base64-encoded.
+/// Web: item blobs in `localStorage`, base64-encoded.
 #[cfg(feature = "wasm")]
 mod platform {
     use anyhow::{anyhow, Result};
@@ -118,24 +156,29 @@ mod platform {
         web_sys::window().and_then(|w| w.local_storage().ok().flatten())
     }
 
-    pub fn load_bytes() -> Result<Option<Vec<u8>>> {
+    /// The `localStorage` key an item is stored under.
+    fn key(name: &str) -> String {
+        format!("harmony-{name}")
+    }
+
+    pub fn load_bytes(name: &str) -> Result<Option<Vec<u8>>> {
         let Some(storage) = storage() else {
             return Ok(None);
         };
-        let Some(b64) = storage.get_item(super::DEVICE_KEY).ok().flatten() else {
+        let Some(b64) = storage.get_item(&key(name)).ok().flatten() else {
             return Ok(None);
         };
         let bytes = general_purpose::STANDARD
             .decode(&b64)
-            .map_err(|e| anyhow!("stored device blob is not valid base64: {e}"))?;
+            .map_err(|e| anyhow!("stored blob {} is not valid base64: {e}", key(name)))?;
         Ok(Some(bytes))
     }
 
-    pub fn save_bytes(bytes: &[u8]) -> Result<()> {
+    pub fn save_bytes(name: &str, bytes: &[u8]) -> Result<()> {
         let storage = storage().ok_or_else(|| anyhow!("no web storage available"))?;
         let b64 = general_purpose::STANDARD.encode(bytes);
         storage
-            .set_item(super::DEVICE_KEY, &b64)
+            .set_item(&key(name), &b64)
             .map_err(|e| anyhow!("localStorage write failed: {e:?}"))?;
         Ok(())
     }
