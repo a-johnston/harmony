@@ -54,6 +54,16 @@ impl Device {
         harmony_crypto::dm::sign_dm_public_key(&self.signing_key, &self.dm_keypair.public_bytes())
     }
 
+    /// Recover a DM key agreement from its envelope using this device's DM
+    /// secret, so the device can open DMs sealed to it. The secret stays inside
+    /// the device; the caller gets back a [`DmKeyAgreement`] to open messages.
+    pub fn recover_dm_key_agreement(
+        &self,
+        key_agreement: &str,
+    ) -> anyhow::Result<crate::dm::DmKeyAgreement> {
+        crate::dm::DmKeyAgreement::recover(&self.dm_keypair.secret_bytes(), key_agreement)
+    }
+
     /// The device's genesis event.
     pub fn genesis(&self) -> &IdentityEvent {
         &self.genesis

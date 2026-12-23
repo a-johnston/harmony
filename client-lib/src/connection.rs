@@ -10,7 +10,7 @@
 //! Keeping it pure (no I/O, no async) means the whole handshake is testable
 //! without a server, and the same code drives a desktop or a web transport.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use harmony_identity::DevicePublicKey;
 use harmony_protocol::{
@@ -19,6 +19,7 @@ use harmony_protocol::{
 };
 
 use crate::device::Device;
+use crate::dm::{dm_content_kind, DmContentKind, DmKeyAgreement};
 
 /// Where the connection is in its lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +169,12 @@ pub struct Connection<'d> {
     identity: Option<IdentityInfo>,
     next_request_id: RequestId,
     pending: HashSet<RequestId>,
+    /// dm channels this connection has opened or resumed via `OpenDm`; their
+    /// messages are decrypted rather than passed through as ciphertext.
+    dm_channels: HashSet<ChannelId>,
+    /// Received dm key agreements by channel, recovered from key-agreement
+    /// envelopes so the channel's incoming messages can be opened.
+    dm_recv_agreements: HashMap<ChannelId, DmKeyAgreement>,
 }
 
 impl<'d> Connection<'d> {
@@ -180,6 +187,8 @@ impl<'d> Connection<'d> {
             identity: None,
             next_request_id: 1,
             pending: HashSet::new(),
+            dm_channels: HashSet::new(),
+            dm_recv_agreements: HashMap::new(),
         }
     }
 
@@ -378,6 +387,7 @@ impl<'d> Connection<'d> {
                 channel_id,
             } => {
                 self.pending.remove(&request_id);
+                self.dm_channels.insert(channel_id);
                 ConnectionUpdate {
                     outgoing: vec![],
                     events: vec![ConnectionEvent::DmChannelOpened {
@@ -411,36 +421,94 @@ impl<'d> Connection<'d> {
 
     /// Translate a server-pushed event into a front-end event.
     fn on_event(&mut self, event: Event) -> ConnectionUpdate {
-        let event = match event {
-            Event::NewMessage(message) => ConnectionEvent::MessageReceived(*message),
-            Event::Edited(message) => ConnectionEvent::MessageEdited(*message),
+        match event {
+            Event::NewMessage(message) => self.on_new_message(*message),
+            Event::Edited(message) => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::MessageEdited(*message)],
+            },
             Event::Deleted {
                 message_id,
                 position_seq,
                 revision_seq,
-            } => ConnectionEvent::MessageDeleted {
-                message_id,
-                position_seq,
-                revision_seq,
+            } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::MessageDeleted {
+                    message_id,
+                    position_seq,
+                    revision_seq,
+                }],
             },
             Event::VoiceMemberJoined {
                 user_id,
                 channel_id,
-            } => ConnectionEvent::VoiceMemberJoined {
-                user_id,
-                channel_id,
+            } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::VoiceMemberJoined {
+                    user_id,
+                    channel_id,
+                }],
             },
             Event::VoiceMemberLeft {
                 user_id,
                 channel_id,
-            } => ConnectionEvent::VoiceMemberLeft {
-                user_id,
-                channel_id,
+            } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::VoiceMemberLeft {
+                    user_id,
+                    channel_id,
+                }],
             },
-        };
-        ConnectionUpdate {
-            outgoing: vec![],
-            events: vec![event],
+        }
+    }
+
+    /// Handle an incoming message. Messages in a dm channel are decrypted: a
+    /// key-agreement envelope is recovered into a [`DmKeyAgreement`] cached for
+    /// the channel, and a message envelope is opened under it and surfaced with
+    /// its plaintext content. Other channels pass through unchanged.
+    fn on_new_message(&mut self, mut message: Message) -> ConnectionUpdate {
+        if !self.dm_channels.contains(&message.channel_id) {
+            return ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::MessageReceived(message)],
+            };
+        }
+        match dm_content_kind(&message.content) {
+            Ok(DmContentKind::KeyAgreement) => {
+                if let Ok(ka) = self.device.recover_dm_key_agreement(&message.content) {
+                    self.dm_recv_agreements.insert(message.channel_id, ka);
+                }
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![],
+                }
+            }
+            Ok(DmContentKind::Message) => {
+                // Decrypt under the channel's recovered agreement. Empty AAD for
+                // now; binding the channel id is a hardening follow-up.
+                let plaintext = self
+                    .dm_recv_agreements
+                    .get(&message.channel_id)
+                    .and_then(|ka| ka.open(&message.content, b"").ok())
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                match plaintext {
+                    Some(text) => {
+                        message.content = text;
+                        ConnectionUpdate {
+                            outgoing: vec![],
+                            events: vec![ConnectionEvent::MessageReceived(message)],
+                        }
+                    }
+                    None => ConnectionUpdate {
+                        outgoing: vec![],
+                        events: vec![],
+                    },
+                }
+            }
+            Err(_) => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![],
+            },
         }
     }
 
@@ -651,6 +719,7 @@ impl<'d> Connection<'d> {
 mod tests {
     use super::*;
     use crate::device::setup_device;
+    use crate::dm::{DmKeyAgreement, DM_NONCE_LEN};
     use harmony_protocol::SdpKind;
 
     #[test]
@@ -1168,6 +1237,64 @@ mod tests {
                 assert_eq!(*channel_id, 42);
             }
             other => panic!("expected DmChannelOpened, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dm_messages_are_decrypted_on_receive() {
+        let bob = setup_device(b"bob secret");
+        let mut conn = connected(&bob);
+
+        // Bob opens the dm channel with user 7; the server's DmChannel makes
+        // Bob track it, so its messages are decrypted rather than passed through.
+        let open = conn.open_dm(7);
+        let rid = match &open {
+            Frame::OpenDm { request_id, .. } => *request_id,
+            other => panic!("expected OpenDm, got {other:?}"),
+        };
+        conn.handle(Frame::DmChannel {
+            request_id: rid,
+            channel_id: 5,
+        });
+
+        // Alice (elsewhere) establishes a key agreement to Bob's public key and
+        // seals a message under it.
+        let alice_ka = DmKeyAgreement::establish(&bob.dm_public_bytes(), 1).unwrap();
+        let ka_env = alice_ka.key_agreement_envelope().unwrap();
+        let sealed = alice_ka
+            .seal(&[0; DM_NONCE_LEN], b"secret meeting", b"")
+            .unwrap();
+
+        let dm_message = |id: MessageId, content: String| Message {
+            id,
+            channel_id: 5,
+            author: 7,
+            position_seq: id,
+            revision_seq: 1,
+            content,
+            created_at: 0,
+            edited_at: None,
+        };
+
+        // The key agreement arrives first: it is cached, surfacing no event.
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            1, ka_env,
+        )))));
+        assert!(
+            update.events.is_empty(),
+            "a key agreement surfaces no message"
+        );
+
+        // The sealed message then decrypts to its plaintext.
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            2, sealed,
+        )))));
+        match &update.events[..] {
+            [ConnectionEvent::MessageReceived(m)] => {
+                assert_eq!(m.channel_id, 5);
+                assert_eq!(m.content, "secret meeting");
+            }
+            other => panic!("expected a decrypted MessageReceived, got {other:?}"),
         }
     }
 }

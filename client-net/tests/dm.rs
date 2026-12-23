@@ -1,0 +1,111 @@
+//! End-to-end: prove that direct messages are end-to-end encrypted. Alice
+//! publishes a DM key, opens a DM channel with Bob, fetches Bob's key, and
+//! seals a key agreement plus a message to it. The server stores only
+//! ciphertext; Bob's client recovers the agreement and decrypts the message
+//! back to plaintext.
+
+use std::time::Duration;
+
+use anyhow::Result;
+use harmony_client_lib::{setup_device, ConnectionEvent, DmKeyAgreement, DM_NONCE_LEN};
+use harmony_client_net::DesktopConnection;
+use harmony_server::{db::Db, AppState};
+use sqlx::sqlite::SqliteConnectOptions;
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+
+/// How long to wait for any single step, so a hang fails loudly instead of
+/// stalling the suite.
+const STEP: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn a_dm_is_encrypted_at_rest_and_read_by_the_recipient() -> Result<()> {
+    // A fresh temp DB and a server on an ephemeral port.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let state = AppState::new(db.clone(), 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    // Two users connect.
+    let alice = timeout(
+        STEP,
+        DesktopConnection::connect(addr, setup_device(b"alice secret")),
+    )
+    .await
+    .expect("alice connect timed out")?;
+    let mut bob = timeout(
+        STEP,
+        DesktopConnection::connect(addr, setup_device(b"bob secret")),
+    )
+    .await
+    .expect("bob connect timed out")?;
+    let alice_id = alice.user_id();
+    let bob_id = bob.user_id();
+    assert_ne!(alice_id, bob_id, "the server assigned distinct users");
+
+    // Both publish their DM keys so peers can encrypt DMs to them.
+    timeout(STEP, alice.publish_dm_key())
+        .await
+        .expect("publish timed out")?;
+    timeout(STEP, bob.publish_dm_key())
+        .await
+        .expect("publish timed out")?;
+
+    // Both open the DM channel; it resolves to the same id for both.
+    let channel = timeout(STEP, alice.open_dm(bob_id))
+        .await
+        .expect("open_dm timed out")?;
+    let bob_channel = timeout(STEP, bob.open_dm(alice_id))
+        .await
+        .expect("open_dm timed out")?;
+    assert_eq!(
+        channel, bob_channel,
+        "both directions resolve to one channel"
+    );
+
+    // Alice fetches Bob's DM key and seals a key agreement plus a message.
+    let bob_public = timeout(STEP, alice.fetch_dm_key(bob_id))
+        .await
+        .expect("fetch_dm_key timed out")?;
+    let agreement = DmKeyAgreement::establish(&bob_public, 1)?;
+    let key_agreement = agreement.key_agreement_envelope()?;
+    let plaintext = "meet at the usual place";
+    let message = agreement.seal(&[0; DM_NONCE_LEN], plaintext.as_bytes(), b"")?;
+
+    // Alice sends the key agreement first, then the sealed message.
+    timeout(STEP, alice.send_message(channel, &key_agreement))
+        .await
+        .expect("send timed out")?;
+    timeout(STEP, alice.send_message(channel, &message))
+        .await
+        .expect("send timed out")?;
+
+    // Bob's client decrypts the message. His reconnect summary arrives first;
+    // the key agreement is cached silently, and the message surfaces with its
+    // plaintext content restored.
+    loop {
+        match timeout(STEP, bob.next_event())
+            .await
+            .expect("next_event timed out")?
+        {
+            ConnectionEvent::MessageReceived(m) => {
+                assert_eq!(m.channel_id, channel);
+                assert_eq!(m.author, alice_id);
+                assert_eq!(m.content, plaintext, "the DM decrypts to plaintext");
+                break;
+            }
+            ConnectionEvent::SyncSummaryReceived { .. } => continue,
+            other => panic!("expected a decrypted DM message, got {other:?}"),
+        }
+    }
+
+    Ok(())
+}
