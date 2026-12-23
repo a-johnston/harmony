@@ -12,6 +12,8 @@
 //! level. The server only ever sees public keys and signatures; private key
 //! material stays on the device (see DESIGN.md -> Device secret).
 
+pub mod dm;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use ml_dsa::{
     EncodedVerifyingKey, Generate, Keypair, MlDsa44, Seed, Signature, Signer, Verifier,

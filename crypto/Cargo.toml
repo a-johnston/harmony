@@ -7,3 +7,9 @@ license = "AGPL-3.0-only"
 [dependencies]
 ml-dsa = "0.1"
 argon2 = "0.5"
+anyhow = "1"
+# M6 (E2EE DMs): post-quantum key encapsulation + a fast symmetric AEAD.
+# Same RustCrypto family as ml-dsa/argon2. `getrandom` turns on the OS-RNG
+# keygen/encapsulate convenience methods (FIPS 203 keys need fresh randomness).
+ml-kem = { version = "0.3", features = ["getrandom"] }
+chacha20poly1305 = "0.11"
