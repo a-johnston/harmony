@@ -12,7 +12,8 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use harmony_permissions::{allows, can_edit_role, perms, Permissions};
 use harmony_protocol::{
-    decode, encode, ChannelInfo, Event, Frame, RequestId, RoleId, UserId, PROTOCOL_VERSION,
+    decode, encode, ChannelInfo, ChannelKind, Event, Frame, RequestId, RoleId, UserId,
+    PROTOCOL_VERSION,
 };
 
 use crate::{db::AccountStatus, AppState, Signals, VoiceChannels};
@@ -532,7 +533,7 @@ async fn dispatch(
                     let detail = format!("{kind} '{name}'");
                     let channel = ChannelInfo {
                         id,
-                        kind,
+                        kind: ChannelKind::from_stored(&kind),
                         name: Some(name),
                     };
                     sink.send(bin(&Frame::ChannelCreated {

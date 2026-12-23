@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 use harmony_identity::DevicePublicKey;
 use harmony_protocol::{
-    Change, ChannelId, ChannelInfo, ChannelSummary, Event, Frame, Message, MessageId, PositionSeq,
-    RequestId, RevisionSeq, SignalPayload, UserId, PROTOCOL_VERSION,
+    Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, Event, Frame, Message, MessageId,
+    PositionSeq, RequestId, RevisionSeq, SignalPayload, UserId, PROTOCOL_VERSION,
 };
 
 use crate::device::Device;
@@ -345,6 +345,13 @@ impl<'d> Connection<'d> {
                 channels,
             } => {
                 self.pending.remove(&request_id);
+                // Track dm channels so their messages decrypt: the client learns
+                // which channels are dms from the list, without opening each one.
+                for ch in &channels {
+                    if ch.kind == ChannelKind::Dm {
+                        self.dm_channels.insert(ch.id);
+                    }
+                }
                 ConnectionUpdate {
                     outgoing: vec![],
                     events: vec![ConnectionEvent::ChannelsReceived {
@@ -1146,7 +1153,7 @@ mod tests {
             request_id: rid,
             channels: vec![ChannelInfo {
                 id: 1,
-                kind: "text".into(),
+                kind: ChannelKind::Text,
                 name: Some("general".into()),
             }],
         });
@@ -1180,7 +1187,7 @@ mod tests {
             request_id: rid,
             channel: ChannelInfo {
                 id: 2,
-                kind: "text".into(),
+                kind: ChannelKind::Text,
                 name: Some("random".into()),
             },
         });
@@ -1398,6 +1405,60 @@ mod tests {
                 assert_eq!(messages[0].content, "history secret");
             }
             other => panic!("expected HistoryReceived, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dm_channels_are_tracked_from_the_channel_list() {
+        let bob = setup_device(b"bob secret");
+        let mut conn = connected(&bob);
+
+        // The channel list marks channel 5 as a dm; the connection tracks it for
+        // decryption without the client having to open it.
+        let list = conn.list_channels();
+        let rid = match &list {
+            Frame::ListChannels { request_id, .. } => *request_id,
+            other => panic!("expected ListChannels, got {other:?}"),
+        };
+        conn.handle(Frame::ChannelsOk {
+            request_id: rid,
+            channels: vec![ChannelInfo {
+                id: 5,
+                kind: ChannelKind::Dm,
+                name: None,
+            }],
+        });
+
+        // A key agreement then a message in that channel now decrypt: the channel
+        // was discovered from the list, not opened.
+        let alice_ka = DmKeyAgreement::establish(&bob.dm_public_bytes(), 1).unwrap();
+        let ka_env = alice_ka.key_agreement_envelope().unwrap();
+        let sealed = alice_ka
+            .seal(&[0; DM_NONCE_LEN], b"discovered", &dm_aad(5))
+            .unwrap();
+        let dm_message = |id: MessageId, content: String| Message {
+            id,
+            channel_id: 5,
+            author: 8,
+            position_seq: id,
+            revision_seq: 1,
+            content,
+            created_at: 0,
+            edited_at: None,
+        };
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            1, ka_env,
+        )))));
+        assert!(
+            update.events.is_empty(),
+            "a key agreement surfaces no message"
+        );
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            2, sealed,
+        )))));
+        match &update.events[..] {
+            [ConnectionEvent::MessageReceived(m)] => assert_eq!(m.content, "discovered"),
+            other => panic!("expected a decrypted MessageReceived, got {other:?}"),
         }
     }
 }

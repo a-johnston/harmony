@@ -14,8 +14,8 @@ use sqlx::Row;
 
 use harmony_permissions::{perms, Permissions};
 use harmony_protocol::{
-    AuditEvent, BanInfo, Change, ChannelId, ChannelInfo, ChannelSummary, InviteInfo, Message,
-    MessageId, PendingUser, PositionSeq, RevisionSeq, RoleId, RoleInfo, UserId,
+    AuditEvent, BanInfo, Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, InviteInfo,
+    Message, MessageId, PendingUser, PositionSeq, RevisionSeq, RoleId, RoleInfo, UserId,
 };
 
 /// The canonical schema, re-applied on every connect (all `IF NOT EXISTS`).
@@ -698,7 +698,7 @@ impl Db {
             .iter()
             .map(|row| ChannelInfo {
                 id: row.get::<i64, _>("id") as u64,
-                kind: row.get::<String, _>("kind"),
+                kind: ChannelKind::from_stored(&row.get::<String, _>("kind")),
                 name: row.get::<Option<String>, _>("name"),
             })
             .collect())

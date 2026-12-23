@@ -46,12 +46,34 @@ pub struct Message {
     pub edited_at: Option<i64>,
 }
 
-/// A channel as the client sees it. Per-channel visibility gating is deferred;
-/// every connected user sees every channel.
+/// The kind of a channel. `Dm` channels are end-to-end encrypted and
+/// participants-only; clients use the kind to identify them (and track them for
+/// decryption) without opening each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ChannelKind {
+    Text,
+    Voice,
+    Dm,
+}
+
+impl ChannelKind {
+    /// Map a channel-kind string — as stored by the server and sent by clients
+    /// — to the enum. Unknown kinds map to [`ChannelKind::Text`].
+    pub fn from_stored(s: &str) -> ChannelKind {
+        match s {
+            "dm" => ChannelKind::Dm,
+            "voice" => ChannelKind::Voice,
+            _ => ChannelKind::Text,
+        }
+    }
+}
+
+/// A channel as the client sees it. Dm channels are listed only for their two
+/// participants; other channels are visible to every connected user.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChannelInfo {
     pub id: ChannelId,
-    pub kind: String,
+    pub kind: ChannelKind,
     pub name: Option<String>,
 }
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use harmony_client_lib::{setup_device, ConnectionEvent};
 use harmony_client_net::DesktopConnection;
+use harmony_protocol::ChannelKind;
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
 use tokio::net::TcpListener;
@@ -57,7 +58,7 @@ async fn a_client_connects_lists_creates_and_sends_over_a_live_server() -> Resul
         .await
         .expect("create_channel timed out")?;
     assert_eq!(channel.name.as_deref(), Some("general"));
-    assert_eq!(channel.kind, "text");
+    assert_eq!(channel.kind, ChannelKind::Text);
 
     // List channels; the new one is there.
     let channels = timeout(STEP, client.list_channels())
