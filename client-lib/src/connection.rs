@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use anyhow::Result;
 use harmony_identity::DevicePublicKey;
 use harmony_protocol::{
     Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, Event, Frame, Message, MessageId,
@@ -20,6 +21,11 @@ use harmony_protocol::{
 
 use crate::device::Device;
 use crate::dm::{dm_aad, dm_content_kind, DmContentKind, DmKeyAgreement};
+
+/// The secret id for a channel's send key agreement. v1 establishes one
+/// agreement per dm channel per direction, so a fixed id is unambiguous; a
+/// ratchet would vary it to rotate keys.
+const DM_SEND_SECRET_ID: u64 = 1;
 
 /// Where the connection is in its lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +181,9 @@ pub struct Connection<'d> {
     /// Received dm key agreements by channel, recovered from key-agreement
     /// envelopes so the channel's incoming messages can be opened.
     dm_recv_agreements: HashMap<ChannelId, DmKeyAgreement>,
+    /// Send dm key agreements by channel, established on the first send so the
+    /// one-time key agreement is emitted once and later messages reuse it.
+    dm_send_agreements: HashMap<ChannelId, DmKeyAgreement>,
 }
 
 impl<'d> Connection<'d> {
@@ -189,6 +198,7 @@ impl<'d> Connection<'d> {
             pending: HashSet::new(),
             dm_channels: HashSet::new(),
             dm_recv_agreements: HashMap::new(),
+            dm_send_agreements: HashMap::new(),
         }
     }
 
@@ -685,6 +695,39 @@ impl<'d> Connection<'d> {
         }
     }
 
+    /// Send a direct message: seal `plaintext` under the channel's send
+    /// agreement and return the frames to put on the wire, in order.
+    ///
+    /// The first send for a channel also emits the one-time key agreement (so
+    /// the recipient can recover the shared secret); later sends emit only the
+    /// sealed message. The channel id is bound into the message's AAD.
+    pub fn send_dm(
+        &mut self,
+        channel_id: ChannelId,
+        recipient_dm_public: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<Frame>> {
+        debug_assert!(self.is_connected(), "send_dm before connected");
+        let mut frames = Vec::new();
+        // Establish the send agreement once per channel; emit its key agreement
+        // first so the recipient can recover the shared secret. Clone out of the
+        // cache so its borrow ends before the frames are built.
+        let agreement = match self.dm_send_agreements.get(&channel_id).cloned() {
+            Some(agreement) => agreement,
+            None => {
+                let agreement = DmKeyAgreement::establish(recipient_dm_public, DM_SEND_SECRET_ID)?;
+                frames.push(self.send_message(channel_id, &agreement.key_agreement_envelope()?));
+                self.dm_send_agreements
+                    .insert(channel_id, agreement.clone());
+                agreement
+            }
+        };
+        let nonce = harmony_crypto::dm::random_nonce()?;
+        let sealed = agreement.seal(&nonce, plaintext, &dm_aad(channel_id))?;
+        frames.push(self.send_message(channel_id, &sealed));
+        Ok(frames)
+    }
+
     /// Request one page of a channel's history, newest-first, up to `limit`
     /// messages strictly before `before_position`.
     pub fn fetch_history(
@@ -774,7 +817,7 @@ impl<'d> Connection<'d> {
 mod tests {
     use super::*;
     use crate::device::setup_device;
-    use crate::dm::{dm_aad, DmKeyAgreement, DM_NONCE_LEN};
+    use crate::dm::{dm_aad, dm_content_kind, DmContentKind, DmKeyAgreement, DM_NONCE_LEN};
     use harmony_protocol::SdpKind;
 
     #[test]
@@ -1460,5 +1503,45 @@ mod tests {
             [ConnectionEvent::MessageReceived(m)] => assert_eq!(m.content, "discovered"),
             other => panic!("expected a decrypted MessageReceived, got {other:?}"),
         }
+    }
+
+    /// The content of a `Frame::Send`, for asserting on what `send_dm` emits.
+    fn send_content(frame: &Frame) -> String {
+        match frame {
+            Frame::Send { content, .. } => content.clone(),
+            other => panic!("expected a Send frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_dm_emits_the_key_agreement_once_then_seals() {
+        let alice = setup_device(b"alice secret");
+        let bob = setup_device(b"bob secret");
+        let mut conn = connected(&alice);
+
+        // The first send emits the key agreement, then the sealed message.
+        let frames = conn
+            .send_dm(5, &bob.dm_public_bytes(), b"hello dm")
+            .expect("send_dm");
+        assert_eq!(frames.len(), 2, "key agreement then message");
+        let ka_env = send_content(&frames[0]);
+        let sealed = send_content(&frames[1]);
+        assert_eq!(
+            dm_content_kind(&ka_env).unwrap(),
+            DmContentKind::KeyAgreement
+        );
+        assert_eq!(dm_content_kind(&sealed).unwrap(), DmContentKind::Message);
+
+        // Bob recovers the agreement and opens the message under the channel AAD.
+        let bob_ka = bob.recover_dm_key_agreement(&ka_env).expect("recover");
+        assert_eq!(bob_ka.open(&sealed, &dm_aad(5)).unwrap(), b"hello dm");
+
+        // The second send reuses the agreement: only the message is emitted.
+        let frames = conn
+            .send_dm(5, &bob.dm_public_bytes(), b"again")
+            .expect("send_dm");
+        assert_eq!(frames.len(), 1, "the agreement is reused");
+        let sealed2 = send_content(&frames[0]);
+        assert_eq!(bob_ka.open(&sealed2, &dm_aad(5)).unwrap(), b"again");
     }
 }

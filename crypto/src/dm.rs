@@ -168,6 +168,17 @@ pub fn dm_decrypt(
         .map_err(|_| anyhow!("DM decryption failed: bad key, nonce, or tampered content"))
 }
 
+/// A fresh random nonce for sealing a dm message.
+///
+/// Nonces must be unique per (secret, message); 96 random bits make a collision
+/// negligible for any realistic message count, so no per-key counter state is
+/// needed.
+pub fn random_nonce() -> Result<[u8; NONCE_LEN]> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow!("OS RNG unavailable for the DM nonce"))?;
+    Ok(nonce)
+}
+
 /// Sign a DM public key with the owner's device key (domain-separated), so a
 /// keyserver substituting the KEM key would also have to forge the ML-DSA
 /// signature. The signature travels with the published key.
