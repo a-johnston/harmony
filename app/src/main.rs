@@ -62,6 +62,29 @@ fn channel_label(ch: &ChannelInfo) -> String {
     }
 }
 
+/// A deterministic avatar hue per user, spread by the golden angle so nearby
+/// ids do not collide on the same color.
+fn avatar_hue(author: UserId) -> u32 {
+    (author as u32 * 137) % 360
+}
+
+/// `created_at` is unix milliseconds; render a compact UTC HH:MM. Local-time
+/// formatting is a later polish (it would need a date dependency); this needs
+/// none.
+fn message_time(created_at_ms: i64) -> String {
+    let secs = created_at_ms.div_euclid(1000);
+    let hours = secs.div_euclid(3600) % 24;
+    let minutes = secs.div_euclid(60) % 60;
+    format!("{hours:02}:{minutes:02}")
+}
+
+/// A placeholder display name: the server identifies users by device key, not
+/// by name, so until per-server handles / profiles land (phase 4) the client
+/// shows a stable stand-in.
+fn display_name(author: UserId) -> String {
+    format!("User {author}")
+}
+
 /// Everything the UI renders, keyed by server so many deployments show side by
 /// side. The pool task mutates it; `app` reads a snapshot each render.
 #[derive(Clone, Default)]
@@ -407,7 +430,22 @@ fn app() -> Element {
                 p { class: "who", "{who}" }
                 div { class: "messages",
                     for msg in messages.iter() {
-                        div { class: "message", "{msg.content}" }
+                        div { class: "message",
+                            div {
+                                class: "avatar",
+                                style: format!(
+                                    "background: hsl({}, 55%, 45%)",
+                                    avatar_hue(msg.author)
+                                ),
+                            }
+                            div { class: "message-body",
+                                div { class: "message-header",
+                                    span { class: "message-author", "{display_name(msg.author)}" }
+                                    span { class: "message-time", "{message_time(msg.created_at)}" }
+                                }
+                                div { class: "message-content", "{msg.content}" }
+                            }
+                        }
                     }
                 }
                 input {
@@ -422,6 +460,7 @@ fn app() -> Element {
                         if let Some(ch) = send_channel {
                             let tx = cmd_tx.read();
                             platform::send(&tx, UiCommand::Send(ch, draft()));
+                            draft.set(String::new());
                         }
                     },
                     "Send"

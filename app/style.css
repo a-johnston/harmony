@@ -123,8 +123,44 @@ body {
 }
 
 .message {
-    padding: 2px 0;
+    display: flex;
+    gap: 12px;
+    padding: 6px 0;
+}
+
+.avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.message-body {
+    min-width: 0;
+}
+
+.message-header {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.message-author {
+    font-weight: 600;
+    color: #fff;
     font-size: 15px;
+}
+
+.message-time {
+    font-size: 12px;
+    color: #949ba4;
+}
+
+.message-content {
+    font-size: 15px;
+    color: #dbdee1;
+    word-break: break-word;
 }
 
 .draft {
