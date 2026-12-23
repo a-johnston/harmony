@@ -13,6 +13,7 @@
 //! material stays on the device (see DESIGN.md -> Device secret).
 
 pub mod dm;
+pub mod secret_box;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use ml_dsa::{

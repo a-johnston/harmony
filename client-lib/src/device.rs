@@ -2,6 +2,10 @@
 
 use harmony_identity::{DevicePublicKey, EventHash, IdentityEvent, TransferCommitment};
 
+/// Format version of the recovery-blob envelope ([`Device::to_recovery_blob`]).
+/// Bumped if the layout changes in an incompatible way.
+const RECOVERY_BLOB_VERSION: u8 = 1;
+
 /// A device's identity: its signing keys, public keys, genesis, and current head.
 ///
 /// The device key and transfer key are held in memory for signing; the secret
@@ -221,6 +225,68 @@ impl Device {
                 &persisted.dm_secret,
             )?,
         })
+    }
+
+    /// Export a self-contained recovery blob for backup or device transfer.
+    ///
+    /// With `passphrase`, the device bytes are sealed (Argon2id + AEAD) so the
+    /// blob carries no key material in the clear; without one, the bytes are
+    /// stored as-is. The blob is self-describing — [`Device::from_recovery_blob`]
+    /// detects whether a passphrase is required — so an encrypted blob can't be
+    /// silently imported as a plaintext one.
+    pub fn to_recovery_blob(&self, passphrase: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
+        let bytes = self.to_bytes();
+        let mut blob = Vec::with_capacity(2 + bytes.len());
+        blob.push(RECOVERY_BLOB_VERSION);
+        match passphrase {
+            Some(pp) => {
+                blob.push(1);
+                blob.extend_from_slice(&harmony_crypto::secret_box::seal_with_passphrase(
+                    &bytes, pp,
+                )?);
+            }
+            None => {
+                blob.push(0);
+                blob.extend_from_slice(&bytes);
+            }
+        }
+        Ok(blob)
+    }
+
+    /// Restore a device from a blob produced by [`Device::to_recovery_blob`].
+    ///
+    /// Fails if the blob is passphrase-protected and no passphrase was given,
+    /// if the passphrase is wrong, or if the blob is malformed or from an
+    /// unsupported version.
+    pub fn from_recovery_blob(blob: &[u8], passphrase: Option<&[u8]>) -> anyhow::Result<Self> {
+        if blob.len() < 2 {
+            return Err(anyhow::anyhow!("recovery blob is too short"));
+        }
+        let version = blob[0];
+        let encrypted = blob[1];
+        let payload = &blob[2..];
+        if version != RECOVERY_BLOB_VERSION {
+            return Err(anyhow::anyhow!(
+                "unsupported recovery-blob version {version} (expected {RECOVERY_BLOB_VERSION})"
+            ));
+        }
+        let bytes = match encrypted {
+            0 => payload.to_vec(),
+            1 => {
+                let pp = passphrase.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "this recovery blob is passphrase-protected; supply the passphrase"
+                    )
+                })?;
+                harmony_crypto::secret_box::open_with_passphrase(payload, pp)?
+            }
+            other => {
+                return Err(anyhow::anyhow!(
+                    "unknown recovery-blob encryption flag {other}"
+                ));
+            }
+        };
+        Device::from_bytes(&bytes)
     }
 }
 
@@ -460,5 +526,45 @@ mod tests {
             &dm_public,
             &signature
         ));
+    }
+
+    #[test]
+    fn a_device_round_trips_through_a_plaintext_recovery_blob() {
+        let device = setup_device(b"a device secret");
+        let blob = device
+            .to_recovery_blob(None)
+            .expect("export plaintext blob");
+        assert_eq!(blob[0], RECOVERY_BLOB_VERSION);
+        assert_eq!(blob[1], 0, "no passphrase means the plaintext flag");
+        let restored = Device::from_recovery_blob(&blob, None).expect("import");
+        assert_eq!(restored.public_key(), device.public_key());
+        assert_eq!(restored.head(), device.head());
+        assert_eq!(restored.dm_public_bytes(), device.dm_public_bytes());
+    }
+
+    #[test]
+    fn a_device_round_trips_through_an_encrypted_recovery_blob() {
+        let device = setup_device(b"a device secret");
+        let blob = device
+            .to_recovery_blob(Some(b"recovery passphrase"))
+            .expect("export encrypted blob");
+        assert_eq!(blob[1], 1, "a passphrase sets the encrypted flag");
+        // Missing or wrong passphrase must fail; the right one restores it.
+        assert!(Device::from_recovery_blob(&blob, None).is_err());
+        assert!(Device::from_recovery_blob(&blob, Some(b"wrong")).is_err());
+        let restored =
+            Device::from_recovery_blob(&blob, Some(b"recovery passphrase")).expect("import");
+        assert_eq!(restored.public_key(), device.public_key());
+        assert_eq!(restored.dm_public_bytes(), device.dm_public_bytes());
+    }
+
+    #[test]
+    fn a_malformed_or_unknown_recovery_blob_is_rejected() {
+        assert!(Device::from_recovery_blob(&[], None).is_err());
+        assert!(Device::from_recovery_blob(&[1], None).is_err());
+        // Unknown version.
+        assert!(Device::from_recovery_blob(&[9, 0], None).is_err());
+        // Known version, unknown encryption flag.
+        assert!(Device::from_recovery_blob(&[1, 7], None).is_err());
     }
 }
