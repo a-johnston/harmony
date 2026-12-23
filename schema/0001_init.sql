@@ -182,3 +182,14 @@ CREATE TABLE IF NOT EXISTS dm_keys (
     auth_signature BLOB NOT NULL,
     updated_at     INTEGER NOT NULL
 );
+
+-- dm_channels (M6): which two users a `dm`-kind channel connects. The pair is
+-- stored canonically (user_a < user_b) under a UNIQUE constraint, so
+-- (Alice,Bob) and (Bob,Alice) resolve to one channel and find-or-create can
+-- never duplicate it. A dm channel is served only to these two users.
+CREATE TABLE IF NOT EXISTS dm_channels (
+    channel_id  INTEGER PRIMARY KEY REFERENCES channels(id),
+    user_a      INTEGER NOT NULL REFERENCES users(id),
+    user_b      INTEGER NOT NULL REFERENCES users(id),
+    UNIQUE (user_a, user_b)
+);

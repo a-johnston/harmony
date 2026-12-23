@@ -158,3 +158,102 @@ async fn republishing_rotates_the_dm_key() {
         _ => unreachable!(),
     }
 }
+
+/// True if `channel_id` appears in the client's next `ChannelsOk`.
+async fn channel_listed(client: &mut TestClient, want_id: u64, channel_id: u64) -> bool {
+    client
+        .send(&Frame::ListChannels {
+            request_id: want_id,
+        })
+        .await
+        .expect("send ListChannels");
+    match client
+        .recv_until(|f| matches!(f, Frame::ChannelsOk { request_id: rid, .. } if *rid == want_id))
+        .await
+        .expect("recv ChannelsOk")
+    {
+        Frame::ChannelsOk { channels, .. } => channels.iter().any(|ch| ch.id == channel_id),
+        _ => unreachable!(),
+    }
+}
+
+/// The `channel_id` the server returns for an `OpenDm` with `request_id`.
+async fn open_dm(client: &mut TestClient, request_id: u64, peer: u64) -> u64 {
+    client
+        .send(&Frame::OpenDm { request_id, peer })
+        .await
+        .expect("send OpenDm");
+    match client
+        .recv_until(|f| matches!(f, Frame::DmChannel { request_id: rid, .. } if *rid == request_id))
+        .await
+        .expect("recv DmChannel")
+    {
+        Frame::DmChannel { channel_id, .. } => channel_id,
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn open_dm_is_find_or_create_per_pair() {
+    let (_tmp, addr, _db) = spawn_server().await;
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+    let c = TestClient::connect(addr).await.expect("connect C");
+
+    // Opening with B twice resolves to one channel, from both directions.
+    let dm_ab = open_dm(&mut a, 1, b.user_id).await;
+    assert_eq!(dm_ab, open_dm(&mut a, 2, b.user_id).await);
+    assert_eq!(dm_ab, open_dm(&mut b, 3, a.user_id).await);
+
+    // A different pair is a different channel.
+    assert_ne!(dm_ab, open_dm(&mut a, 4, c.user_id).await);
+}
+
+#[tokio::test]
+async fn dm_channel_visibility_is_participant_only() {
+    let (_tmp, addr, _db) = spawn_server().await;
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+    let mut c = TestClient::connect(addr).await.expect("connect C");
+
+    // A opens a DM with B; C is not involved.
+    let dm_ab = open_dm(&mut a, 1, b.user_id).await;
+
+    assert!(
+        channel_listed(&mut a, 2, dm_ab).await,
+        "participant A must see it"
+    );
+    assert!(
+        channel_listed(&mut b, 3, dm_ab).await,
+        "participant B must see it"
+    );
+    assert!(
+        !channel_listed(&mut c, 4, dm_ab).await,
+        "non-participant C must NOT see the dm channel"
+    );
+}
+
+#[tokio::test]
+async fn open_dm_with_self_is_rejected() {
+    let (_tmp, addr, _db) = spawn_server().await;
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    a.send(&Frame::OpenDm {
+        request_id: 1,
+        peer: a.user_id,
+    })
+    .await
+    .expect("send OpenDm");
+    match a
+        .recv_until(|f| matches!(f, Frame::Error { request_id: Some(id), .. } if *id == 1))
+        .await
+        .expect("recv Error")
+    {
+        Frame::Error { message, .. } => {
+            assert!(
+                message.contains("yourself"),
+                "unexpected message: {message:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+}

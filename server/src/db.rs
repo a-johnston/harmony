@@ -645,12 +645,55 @@ impl Db {
         Ok(id as u64)
     }
 
-    /// All channels, in id order. Per-channel visibility gating is deferred;
-    /// every connected user sees every channel.
-    pub async fn list_channels(&self) -> Result<Vec<ChannelInfo>> {
-        let rows = sqlx::query("SELECT id, kind, name FROM channels ORDER BY id ASC")
-            .fetch_all(&self.pool)
+    /// Find or create the `dm` channel between two users. The pair is stored
+    /// canonically (user_a < user_b) so both directions resolve to one channel.
+    /// Runs in a transaction; the single-connection pool serializes concurrent
+    /// opens, and the UNIQUE(user_a, user_b) constraint is the backstop.
+    pub async fn open_dm_channel(&self, a: UserId, b: UserId) -> Result<ChannelId> {
+        let (user_a, user_b) = if a <= b { (a, b) } else { (b, a) };
+        let mut tx = self.pool.begin().await?;
+        if let Some(row) =
+            sqlx::query("SELECT channel_id FROM dm_channels WHERE user_a = ? AND user_b = ?")
+                .bind(user_a as i64)
+                .bind(user_b as i64)
+                .fetch_optional(&mut *tx)
+                .await?
+        {
+            let id = row.get::<i64, _>("channel_id") as u64;
+            tx.commit().await?;
+            return Ok(id);
+        }
+        let channel_id =
+            sqlx::query("INSERT INTO channels (kind, name, created_at) VALUES ('dm', NULL, ?)")
+                .bind(now_millis())
+                .execute(&mut *tx)
+                .await?
+                .last_insert_rowid() as u64;
+        sqlx::query("INSERT INTO dm_channels (channel_id, user_a, user_b) VALUES (?, ?, ?)")
+            .bind(channel_id as i64)
+            .bind(user_a as i64)
+            .bind(user_b as i64)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(channel_id)
+    }
+
+    /// Channels visible to `user_id`, in id order: every non-dm channel, plus
+    /// the dm channels the user participates in (M6). A dm channel is never
+    /// leaked to a non-participant.
+    pub async fn list_channels(&self, user_id: UserId) -> Result<Vec<ChannelInfo>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, name FROM channels c \
+             WHERE c.kind != 'dm' \
+                OR EXISTS (SELECT 1 FROM dm_channels d \
+                           WHERE d.channel_id = c.id AND (d.user_a = ? OR d.user_b = ?)) \
+             ORDER BY id ASC",
+        )
+        .bind(user_id as i64)
+        .bind(user_id as i64)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .iter()
             .map(|row| ChannelInfo {
@@ -836,8 +879,13 @@ impl Db {
                     lr.position_seq AS last_read \
              FROM channels c \
              LEFT JOIN last_read lr ON lr.channel_id = c.id AND lr.user_id = ? \
+             WHERE c.kind != 'dm' \
+                OR EXISTS (SELECT 1 FROM dm_channels d \
+                           WHERE d.channel_id = c.id AND (d.user_a = ? OR d.user_b = ?)) \
              ORDER BY c.id ASC",
         )
+        .bind(user_id as i64)
+        .bind(user_id as i64)
         .bind(user_id as i64)
         .fetch_all(&self.pool)
         .await?;

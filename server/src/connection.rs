@@ -120,7 +120,8 @@ fn correlatable_id(frame: &Frame) -> Option<RequestId> {
         | Frame::VoiceLeave { request_id, .. }
         | Frame::VoiceMembers { request_id, .. }
         | Frame::PublishDmKey { request_id, .. }
-        | Frame::FetchDmKey { request_id, .. } => Some(*request_id),
+        | Frame::FetchDmKey { request_id, .. }
+        | Frame::OpenDm { request_id, .. } => Some(*request_id),
         // Fire-and-forget or server->client: nothing to correlate with.
         Frame::Signal { .. } => None,
         _ => None,
@@ -502,7 +503,7 @@ async fn dispatch(
     }
     match frame {
         // ---- channel management ----
-        Frame::ListChannels { request_id } => match state.db.list_channels().await {
+        Frame::ListChannels { request_id } => match state.db.list_channels(user_id).await {
             Ok(channels) => {
                 sink.send(bin(&Frame::ChannelsOk {
                     request_id,
@@ -1200,6 +1201,25 @@ async fn dispatch(
             }
             Err(e) => reject(sink, request_id, e).await?,
         },
+        Frame::OpenDm { request_id, peer } => {
+            // Opening a DM is a participant action, not channel management, so
+            // it needs no special permission — the per-frame waiting-room gate
+            // already limits it to active users.
+            if peer == user_id {
+                reject(sink, request_id, "cannot open a DM with yourself").await?;
+                return Ok(());
+            }
+            match state.db.open_dm_channel(user_id, peer).await {
+                Ok(channel_id) => {
+                    sink.send(bin(&Frame::DmChannel {
+                        request_id,
+                        channel_id,
+                    }))
+                    .await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
         other => {
             sink.send(bin(&Frame::Error {
                 request_id: None,
