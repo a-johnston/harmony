@@ -11,6 +11,7 @@ const RECOVERY_BLOB_VERSION: u8 = 1;
 /// The device key and transfer key are held in memory for signing; the secret
 /// itself is never stored by this library. Persistence and secure storage of
 /// the keys are the caller's responsibility.
+#[derive(Clone)]
 pub struct Device {
     /// The device's ML-DSA signing key (private).
     signing_key: harmony_crypto::DeviceSigningKey,

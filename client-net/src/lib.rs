@@ -70,11 +70,14 @@ mod pairing;
 mod store;
 // The client-side list of servers the user has joined.
 mod registry;
+// Always-on connections to every joined server, merged into one event stream.
+mod pool;
 
 #[cfg(feature = "desktop")]
 pub use desktop::DesktopConnection;
 #[cfg(not(target_arch = "wasm32"))]
 pub use pairing::{read_blob, write_blob, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB};
+pub use pool::ServerPool;
 pub use registry::{JoinedServer, ServerEntryId, ServerRegistry};
 pub use store::{load_device, load_or_create_device, load_registry, save_device, save_registry};
 #[cfg(feature = "wasm")]

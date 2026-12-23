@@ -96,7 +96,7 @@ enum Command {
 /// correlated response) and read server-pushed events with [`next_event`].
 pub struct DesktopConnection {
     cmd_tx: mpsc::Sender<Command>,
-    event_rx: mpsc::Receiver<ConnectionEvent>,
+    event_rx: Option<mpsc::Receiver<ConnectionEvent>>,
     user_id: UserId,
     identity: IdentityInfo,
     /// Peer DM public keys fetched for `send_dm`, by user id. Caching keeps the
@@ -272,7 +272,7 @@ impl DesktopConnection {
 
         Ok(Self {
             cmd_tx,
-            event_rx,
+            event_rx: Some(event_rx),
             user_id,
             identity,
             dm_keys: Mutex::new(HashMap::new()),
@@ -293,10 +293,18 @@ impl DesktopConnection {
     /// membership, the reconnect summary, or a relayed signal. Correlated RPC
     /// responses are delivered to the RPC call that issued them, not here.
     pub async fn next_event(&mut self) -> Result<ConnectionEvent> {
-        self.event_rx
-            .recv()
-            .await
-            .ok_or_else(|| anyhow!("connection closed"))
+        match self.event_rx.as_mut() {
+            Some(rx) => rx.recv().await.ok_or_else(|| anyhow!("connection closed")),
+            None => Err(anyhow!("the event stream was taken with take_event_stream")),
+        }
+    }
+
+    /// Take the server-push event stream, leaving the connection usable for
+    /// RPCs. A multi-server pool lifts each connection's pushes into one merged
+    /// stream this way while keeping the connection for correlated RPCs; after
+    /// this, [`next_event`](Self::next_event) reports the stream as taken.
+    pub fn take_event_stream(&mut self) -> Option<mpsc::Receiver<ConnectionEvent>> {
+        self.event_rx.take()
     }
 
     /// Issue a correlated RPC and wait for the server's response event.
