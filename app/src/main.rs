@@ -6,8 +6,7 @@
 //! One codebase, two targets (PLAN.md -> "dioxus (desktop + web/WASM), sharing
 //! one codebase"): the `desktop` feature builds a native app on
 //! [`DesktopConnection`](harmony_client_net::DesktopConnection) (tokio), the
-//! `web` feature builds a browser app on
-//! [`WebConnection`](harmony_client_net::WebConnection) (wasm). The two
+//! `web` feature builds a browser app on [`WebConnection`](harmony_client_net::WebConnection) (wasm). The two
 //! transports expose the same API, so the UI below is shared; only the command
 //! channel and the event/command loop are cfg'd, because the targets run on
 //! different executors (tokio's multi-thread runtime vs the wasm
@@ -15,11 +14,13 @@
 
 use dioxus::prelude::*;
 use harmony_client_lib::{setup_device, ConnectionEvent};
-use harmony_protocol::{ChannelId, ChannelInfo, Message};
+use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
 
-/// The device secret for this dev client. Devices are ephemeral (a fresh one
-/// is generated each launch; persistence is a follow-up), so this only seeds
-/// the transfer-key derivation for the current session.
+/// The device secret for this dev client. It only seeds the transfer-key
+/// derivation; the device's *signing* identity — and therefore the user id the
+/// server assigns — is generated fresh on every launch (persistence is a
+/// follow-up). So two browser tabs are already two distinct users, which is
+/// enough to exercise direct messages between them.
 const DEVICE_SECRET: &[u8] = b"harmony dev client secret";
 
 /// The server this dev client connects to. A settings screen / persistence is a
@@ -36,10 +37,26 @@ const SERVER: &str = "ws://127.0.0.1:9000";
 enum UiCommand {
     SelectChannel(ChannelId),
     Send(ChannelId, String),
+    /// Re-read the channel list. The server's `OpenDm` replies only to the
+    /// opener, so the other participant discovers a dm by refreshing.
+    RefreshChannels,
+    /// Direct message to `peer`: open (or resume) the dm channel and send
+    /// `text`. The transport resolves the peer's dm key, so the app never
+    /// handles key material.
+    SendDm {
+        peer: UserId,
+        text: String,
+    },
 }
 
 fn channel_label(ch: &ChannelInfo) -> String {
-    ch.name.clone().unwrap_or_else(|| "(unnamed)".to_string())
+    match ch.kind {
+        // A dm channel carries no name; show its id so it is distinguishable.
+        ChannelKind::Dm => format!("dm #{}", ch.id),
+        ChannelKind::Text | ChannelKind::Voice => {
+            ch.name.clone().unwrap_or_else(|| "(unnamed)".to_string())
+        }
+    }
 }
 
 /// The command channel + send helper, per target. The UI holds the sender (in a
@@ -93,12 +110,14 @@ fn start_connection(
     channels: Signal<Vec<ChannelInfo>>,
     messages: Signal<Vec<Message>>,
     selected: Signal<Option<ChannelId>>,
+    my_id: Signal<Option<UserId>>,
     status: Signal<String>,
 ) {
     let mut cmd_rx = cmd_rx;
     let mut channels = channels;
     let mut messages = messages;
     let mut selected = selected;
+    let mut my_id = my_id;
     let mut status = status;
 
     // dioxus's `spawn` (not `tokio::spawn`): the captured `Signal`s are !Send
@@ -115,6 +134,10 @@ fn start_connection(
             }
         };
         status.set("connected".into());
+        my_id.set(Some(conn.user_id()));
+        // Publish this device's dm key so peers can encrypt DMs to it. The
+        // transport signs and sends it; the app never touches the key.
+        let _ = conn.publish_dm_key().await;
         if let Ok(chs) = conn.list_channels().await {
             channels.set(chs);
         }
@@ -127,7 +150,8 @@ fn start_connection(
                         messages.write().push(msg);
                     }
                 }
-                // UI commands: select a channel (load its history) or send.
+                // UI commands: select a channel (load its history), send, or
+                // manage direct messages.
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(UiCommand::SelectChannel(ch)) => {
@@ -138,6 +162,22 @@ fn start_connection(
                         }
                         Some(UiCommand::Send(ch, content)) => {
                             let _ = conn.send_message(ch, &content).await;
+                        }
+                        Some(UiCommand::RefreshChannels) => {
+                            if let Ok(chs) = conn.list_channels().await {
+                                channels.set(chs);
+                            }
+                        }
+                        Some(UiCommand::SendDm { peer, text }) => {
+                            // Open (or resume) the dm, seal+send it under the
+                            // transport-resolved peer key, then re-read the list
+                            // so the new dm channel shows up.
+                            if let Ok(channel) = conn.open_dm(peer).await {
+                                let _ = conn.send_dm(channel, peer, &text).await;
+                                if let Ok(chs) = conn.list_channels().await {
+                                    channels.set(chs);
+                                }
+                            }
                         }
                         None => break,
                     }
@@ -156,6 +196,7 @@ fn start_connection(
     channels: Signal<Vec<ChannelInfo>>,
     messages: Signal<Vec<Message>>,
     selected: Signal<Option<ChannelId>>,
+    my_id: Signal<Option<UserId>>,
     status: Signal<String>,
 ) {
     use futures_util::{select, FutureExt, StreamExt};
@@ -164,6 +205,7 @@ fn start_connection(
     let mut channels = channels;
     let mut messages = messages;
     let mut selected = selected;
+    let mut my_id = my_id;
     let mut status = status;
 
     // dioxus's `spawn`: no `Send` bound (the captured `Signal`s are !Send), and
@@ -179,6 +221,10 @@ fn start_connection(
             }
         };
         status.set("connected".into());
+        my_id.set(Some(conn.user_id()));
+        // Publish this device's dm key so peers can encrypt DMs to it. The
+        // transport signs and sends it; the app never touches the key.
+        let _ = conn.publish_dm_key().await;
         if let Ok(chs) = conn.list_channels().await {
             channels.set(chs);
         }
@@ -193,8 +239,9 @@ fn start_connection(
                         messages.write().push(msg);
                     }
                 }
-                // UI commands: select a channel (load its history) or send.
-                // A closed channel yields `None` and ends the loop.
+                // UI commands: select a channel (load its history), send, or
+                // manage direct messages. A closed channel yields `None` and
+                // ends the loop.
                 cmd = cmd_rx.next().fuse() => {
                     match cmd {
                         Some(UiCommand::SelectChannel(ch)) => {
@@ -205,6 +252,22 @@ fn start_connection(
                         }
                         Some(UiCommand::Send(ch, content)) => {
                             let _ = conn.send_message(ch, &content).await;
+                        }
+                        Some(UiCommand::RefreshChannels) => {
+                            if let Ok(chs) = conn.list_channels().await {
+                                channels.set(chs);
+                            }
+                        }
+                        Some(UiCommand::SendDm { peer, text }) => {
+                            // Open (or resume) the dm, seal+send it under the
+                            // transport-resolved peer key, then re-read the list
+                            // so the new dm channel shows up.
+                            if let Ok(channel) = conn.open_dm(peer).await {
+                                let _ = conn.send_dm(channel, peer, &text).await;
+                                if let Ok(chs) = conn.list_channels().await {
+                                    channels.set(chs);
+                                }
+                            }
                         }
                         None => break,
                     }
@@ -219,7 +282,10 @@ fn app() -> Element {
     let messages = use_signal(Vec::<Message>::new);
     let selected = use_signal(|| None::<ChannelId>);
     let status = use_signal(|| "connecting...".to_string());
+    let my_id = use_signal(|| None::<UserId>);
     let mut draft = use_signal(String::new);
+    let mut dm_peer = use_signal(String::new);
+    let mut dm_text = use_signal(String::new);
 
     // Command channel: the UI sends commands, the connection task owns the
     // connection and executes them. `Signal` is `Copy`, so the sender can be
@@ -228,13 +294,48 @@ fn app() -> Element {
     let cmd_tx = use_signal(|| cmd_tx);
 
     use_hook(move || {
-        start_connection(cmd_rx, channels, messages, selected, status);
+        start_connection(cmd_rx, channels, messages, selected, my_id, status);
     });
+
+    let who = match my_id() {
+        Some(id) => format!("you are user {id}"),
+        None => "connecting...".to_string(),
+    };
 
     rsx! {
         div {
             h1 { "Harmony" }
             p { "{status}" }
+            p { "{who}" }
+            div {
+                span { "dm to user " }
+                input {
+                    value: "{dm_peer}",
+                    oninput: move |e| dm_peer.set(e.value()),
+                    placeholder: "user id",
+                }
+                input {
+                    value: "{dm_text}",
+                    oninput: move |e| dm_text.set(e.value()),
+                    placeholder: "message",
+                }
+                button {
+                    onclick: move |_| {
+                        if let Ok(peer) = dm_peer().parse::<UserId>() {
+                            let tx = cmd_tx.read();
+                            platform::send(&tx, UiCommand::SendDm { peer, text: dm_text() });
+                        }
+                    },
+                    "Send DM"
+                }
+            }
+            button {
+                onclick: move |_| {
+                    let tx = cmd_tx.read();
+                    platform::send(&tx, UiCommand::RefreshChannels);
+                },
+                "Refresh channels"
+            }
             ul {
                 for ch in channels() {
                     li {
