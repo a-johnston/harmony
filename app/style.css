@@ -230,3 +230,72 @@ body {
 .send:hover {
     background: var(--accent-hover);
 }
+
+/* Join-server modal (opened from the "+" at the foot of the server rail). */
+.server.add {
+    font-size: 20px;
+    color: var(--text-muted);
+}
+
+.server.add:hover {
+    color: var(--text);
+}
+
+.modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.6);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+}
+
+.modal {
+    background: var(--panel-bg);
+    border-radius: 8px;
+    padding: 20px;
+    width: 320px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.modal-title {
+    font-weight: 600;
+    color: var(--text-strong);
+}
+
+.join-input {
+    padding: 8px 10px;
+    border: none;
+    border-radius: 4px;
+    background: var(--draft-bg);
+    color: var(--text);
+    font-size: 14px;
+}
+
+.modal-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+}
+
+.modal-actions .join,
+.modal-actions .cancel {
+    padding: 6px 14px;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 14px;
+}
+
+.modal-actions .join {
+    background: var(--accent);
+    color: var(--on-accent);
+}
+
+.modal-actions .cancel {
+    background: transparent;
+    color: var(--text-muted);
+}

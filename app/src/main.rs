@@ -19,8 +19,8 @@
 //! server list -> channel list -> message pane.
 
 use dioxus::prelude::*;
-use harmony_client_lib::ConnectionEvent;
-use harmony_client_net::{JoinedServer, ServerEntryId, ServerPool};
+use harmony_client_lib::{ConnectionEvent, Device};
+use harmony_client_net::{save_registry, JoinedServer, ServerEntryId, ServerPool, ServerRegistry};
 use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
 use std::collections::HashMap;
 
@@ -50,6 +50,9 @@ enum UiCommand {
     Send(ChannelId, String),
     /// Re-read the selected server's channel list.
     RefreshChannels,
+    /// Join a new server by name + address: add it to the registry, connect,
+    /// and select it.
+    JoinServer(String, String),
 }
 
 fn channel_label(ch: &ChannelInfo) -> String {
@@ -164,8 +167,8 @@ mod platform {
 /// Load-or-create the device, load-or-seed the registry, connect the pool to
 /// every server, and seed the UI state. Returns `None` (having set `status`) if
 /// anything upstream failed, so the caller can stop.
-async fn bootstrap(state: &mut Signal<AppState>) -> Option<ServerPool> {
-    use harmony_client_net::{load_or_create_device, load_registry, save_registry};
+async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRegistry, Device)> {
+    use harmony_client_net::{load_or_create_device, load_registry};
     let device = match load_or_create_device(DEVICE_SECRET) {
         Ok(d) => d,
         Err(e) => {
@@ -185,7 +188,7 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<ServerPool> {
         registry.add("Local", SERVER);
         let _ = save_registry(&registry);
     }
-    let pool = match ServerPool::connect_all(&registry, device).await {
+    let pool = match ServerPool::connect_all(&registry, device.clone()).await {
         Ok(p) => p,
         Err(e) => {
             state.write().status = format!("connect failed: {e}");
@@ -212,7 +215,7 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<ServerPool> {
             }
         }
     }
-    Some(pool)
+    Some((pool, registry, device))
 }
 
 /// Fold a server push into the UI state: a new message extends the history of
@@ -222,6 +225,86 @@ fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut
         let mut st = state.write();
         if let Some(msgs) = st.messages_by_channel.get_mut(&(server_id, msg.channel_id)) {
             msgs.push(msg);
+        }
+    }
+}
+
+/// Apply one UI command against the pool / registry / device / state. Shared by
+/// the desktop and web pool loops so the command logic lives in one place.
+async fn handle_command(
+    cmd: UiCommand,
+    pool: &mut ServerPool,
+    registry: &mut ServerRegistry,
+    device: &Device,
+    state: &mut Signal<AppState>,
+) {
+    match cmd {
+        UiCommand::SelectServer(id) => {
+            state.write().selected_server = Some(id);
+            state.write().selected_channel = None;
+            if let Some(conn) = pool.conn(id) {
+                if let Ok(chs) = conn.list_channels().await {
+                    state.write().channels_by_server.insert(id, chs);
+                }
+            }
+        }
+        UiCommand::SelectChannel(ch) => {
+            state.write().selected_channel = Some(ch);
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                if let Some(conn) = pool.conn(sid) {
+                    if let Ok(hist) = conn.fetch_history(ch, 0, 50).await {
+                        state.write().messages_by_channel.insert((sid, ch), hist);
+                    }
+                }
+            }
+        }
+        UiCommand::Send(ch, text) => {
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                if let Some(conn) = pool.conn(sid) {
+                    let _ = conn.send_message(ch, &text).await;
+                }
+            }
+        }
+        UiCommand::RefreshChannels => {
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                if let Some(conn) = pool.conn(sid) {
+                    if let Ok(chs) = conn.list_channels().await {
+                        state.write().channels_by_server.insert(sid, chs);
+                    }
+                }
+            }
+        }
+        UiCommand::JoinServer(name, address) => {
+            let id = registry.add(name, address);
+            let _ = save_registry(registry);
+            let joined = pool
+                .connect_one(registry.get(id).expect("just-added entry"), device)
+                .await;
+            match joined {
+                Ok(()) => {
+                    {
+                        let mut st = state.write();
+                        st.servers = registry.list().to_vec();
+                        st.selected_server = Some(id);
+                        st.selected_channel = None;
+                        st.status = "connected".into();
+                        if let Some(uid) = pool.user_id(id) {
+                            st.user_id_by_server.insert(id, uid);
+                        }
+                    }
+                    if let Some(conn) = pool.conn(id) {
+                        if let Ok(chs) = conn.list_channels().await {
+                            state.write().channels_by_server.insert(id, chs);
+                        }
+                    }
+                }
+                Err(e) => {
+                    state.write().status = format!("join failed: {e}");
+                }
+            }
         }
     }
 }
@@ -237,7 +320,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // (RefCell-based), and `spawn` runs the future on the current scope's
     // executor without a `Send` bound.
     spawn(async move {
-        let Some(mut pool) = bootstrap(&mut state).await else {
+        let Some((mut pool, mut registry, device)) = bootstrap(&mut state).await else {
             return;
         };
         loop {
@@ -245,46 +328,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
                 ev = pool.next_event() => route_event(ev, &mut state),
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
-                    match cmd {
-                        UiCommand::SelectServer(id) => {
-                            state.write().selected_server = Some(id);
-                            state.write().selected_channel = None;
-                            if let Some(conn) = pool.conn(id) {
-                                if let Ok(chs) = conn.list_channels().await {
-                                    state.write().channels_by_server.insert(id, chs);
-                                }
-                            }
-                        }
-                        UiCommand::SelectChannel(ch) => {
-                            state.write().selected_channel = Some(ch);
-                            let selected = state.read().selected_server;
-                            if let Some(sid) = selected {
-                                if let Some(conn) = pool.conn(sid) {
-                                    if let Ok(hist) = conn.fetch_history(ch, 0, 50).await {
-                                        state.write().messages_by_channel.insert((sid, ch), hist);
-                                    }
-                                }
-                            }
-                        }
-                        UiCommand::Send(ch, text) => {
-                            let selected = state.read().selected_server;
-                            if let Some(sid) = selected {
-                                if let Some(conn) = pool.conn(sid) {
-                                    let _ = conn.send_message(ch, &text).await;
-                                }
-                            }
-                        }
-                        UiCommand::RefreshChannels => {
-                            let selected = state.read().selected_server;
-                            if let Some(sid) = selected {
-                                if let Some(conn) = pool.conn(sid) {
-                                    if let Ok(chs) = conn.list_channels().await {
-                                        state.write().channels_by_server.insert(sid, chs);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;
                 }
             }
         }
@@ -303,7 +347,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // dioxus's `spawn`: no `Send` bound; on wasm it runs on the single-thread
     // executor — the cross-target equivalent of `tokio::spawn`.
     spawn(async move {
-        let Some(mut pool) = bootstrap(&mut state).await else {
+        let Some((mut pool, mut registry, device)) = bootstrap(&mut state).await else {
             return;
         };
         loop {
@@ -313,46 +357,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
                 ev = pool.next_event().fuse() => route_event(ev, &mut state),
                 cmd = cmd_rx.next().fuse() => {
                     let Some(cmd) = cmd else { break };
-                    match cmd {
-                        UiCommand::SelectServer(id) => {
-                            state.write().selected_server = Some(id);
-                            state.write().selected_channel = None;
-                            if let Some(conn) = pool.conn(id) {
-                                if let Ok(chs) = conn.list_channels().await {
-                                    state.write().channels_by_server.insert(id, chs);
-                                }
-                            }
-                        }
-                        UiCommand::SelectChannel(ch) => {
-                            state.write().selected_channel = Some(ch);
-                            let selected = state.read().selected_server;
-                            if let Some(sid) = selected {
-                                if let Some(conn) = pool.conn(sid) {
-                                    if let Ok(hist) = conn.fetch_history(ch, 0, 50).await {
-                                        state.write().messages_by_channel.insert((sid, ch), hist);
-                                    }
-                                }
-                            }
-                        }
-                        UiCommand::Send(ch, text) => {
-                            let selected = state.read().selected_server;
-                            if let Some(sid) = selected {
-                                if let Some(conn) = pool.conn(sid) {
-                                    let _ = conn.send_message(ch, &text).await;
-                                }
-                            }
-                        }
-                        UiCommand::RefreshChannels => {
-                            let selected = state.read().selected_server;
-                            if let Some(sid) = selected {
-                                if let Some(conn) = pool.conn(sid) {
-                                    if let Ok(chs) = conn.list_channels().await {
-                                        state.write().channels_by_server.insert(sid, chs);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;
                 }
             }
         }
@@ -362,6 +367,10 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
 fn app() -> Element {
     let state = use_signal(AppState::default);
     let mut draft = use_signal(String::new);
+    // Join-server form state: the open flag plus the name / address fields.
+    let mut join_open = use_signal(|| false);
+    let mut join_name = use_signal(String::new);
+    let mut join_address = use_signal(String::new);
 
     // Command channel: the UI sends commands, the pool task owns the pool and
     // executes them. `Signal` is `Copy`, so the sender is readable from any
@@ -418,6 +427,13 @@ fn app() -> Element {
                         },
                         "{server_initials(&name)}"
                     }
+                }
+                button {
+                    class: "server add",
+                    onclick: move |_| {
+                        join_open.set(true);
+                    },
+                    "+"
                 }
             }
             // Channel list for the selected server.
@@ -484,6 +500,48 @@ fn app() -> Element {
                         }
                     },
                     "Send"
+                }
+            }
+            if join_open() {
+                div { class: "modal-overlay",
+                    div { class: "modal",
+                        p { class: "modal-title", "Join a server" }
+                        input {
+                            class: "join-input",
+                            value: "{join_name}",
+                            oninput: move |e| join_name.set(e.value()),
+                            placeholder: "Server name",
+                        }
+                        input {
+                            class: "join-input",
+                            value: "{join_address}",
+                            oninput: move |e| join_address.set(e.value()),
+                            placeholder: "ws://host:port",
+                        }
+                        div { class: "modal-actions",
+                            button {
+                                class: "join",
+                                onclick: move |_| {
+                                    let tx = cmd_tx.read();
+                                    platform::send(
+                                        &tx,
+                                        UiCommand::JoinServer(join_name(), join_address()),
+                                    );
+                                    join_open.set(false);
+                                    join_name.set(String::new());
+                                    join_address.set(String::new());
+                                },
+                                "Join"
+                            }
+                            button {
+                                class: "cancel",
+                                onclick: move |_| {
+                                    join_open.set(false);
+                                },
+                                "Cancel"
+                            }
+                        }
+                    }
                 }
             }
         }
