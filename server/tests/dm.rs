@@ -257,3 +257,75 @@ async fn open_dm_with_self_is_rejected() {
         _ => unreachable!(),
     }
 }
+
+/// Expect a "not a member" rejection correlated with `request_id`.
+async fn expect_dm_rejection(client: &mut TestClient, request_id: u64) {
+    match client
+        .recv_until(|f| matches!(f, Frame::Error { request_id: Some(id), .. } if *id == request_id))
+        .await
+        .expect("recv Error")
+    {
+        Frame::Error { message, .. } => {
+            assert!(
+                message.contains("not a member"),
+                "unexpected message: {message:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn dm_channel_access_is_participant_only() {
+    let (_tmp, addr, _db) = spawn_server().await;
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+    let mut c = TestClient::connect(addr).await.expect("connect C");
+
+    // A opens a DM with B; C is not a participant.
+    let dm_ab = open_dm(&mut a, 1, b.user_id).await;
+
+    // C is refused on the write and read paths.
+    c.send(&Frame::Send {
+        request_id: 2,
+        channel_id: dm_ab,
+        content: "intruder".into(),
+    })
+    .await
+    .expect("send");
+    expect_dm_rejection(&mut c, 2).await;
+    c.send(&Frame::History {
+        request_id: 3,
+        channel_id: dm_ab,
+        before_position: 0,
+        limit: 50,
+    })
+    .await
+    .expect("send history");
+    expect_dm_rejection(&mut c, 3).await;
+    c.send(&Frame::GapFill {
+        request_id: 4,
+        channel_id: dm_ab,
+        after_revision: 0,
+    })
+    .await
+    .expect("send gapfill");
+    expect_dm_rejection(&mut c, 4).await;
+
+    // A participant can send.
+    b.send(&Frame::Send {
+        request_id: 5,
+        channel_id: dm_ab,
+        content: "hello".into(),
+    })
+    .await
+    .expect("send");
+    match b
+        .recv_until(|f| matches!(f, Frame::SendOk { request_id, .. } if *request_id == 5))
+        .await
+        .expect("recv SendOk")
+    {
+        Frame::SendOk { .. } => {}
+        _ => unreachable!(),
+    }
+}

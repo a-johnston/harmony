@@ -704,6 +704,27 @@ impl Db {
             .collect())
     }
 
+    /// Whether `user_id` may access `channel_id`'s messages: true for any
+    /// non-dm channel, and for a dm channel only if the user is one of its two
+    /// participants. A missing channel is not accessible.
+    pub async fn can_access_channel(&self, user_id: UserId, channel_id: ChannelId) -> Result<bool> {
+        let row = sqlx::query(
+            "SELECT (c.kind != 'dm' OR EXISTS ( \
+                SELECT 1 FROM dm_channels d \
+                WHERE d.channel_id = c.id AND (d.user_a = ? OR d.user_b = ?) \
+             )) AS allowed \
+             FROM channels c WHERE c.id = ?",
+        )
+        .bind(user_id as i64)
+        .bind(user_id as i64)
+        .bind(channel_id as i64)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row
+            .map(|r| r.get::<i64, _>("allowed") != 0)
+            .unwrap_or(false))
+    }
+
     /// Assign `position_seq`/`revision_seq`, insert the message, and bump the
     /// channel counters — all in one transaction so the counters stay monotonic.
     pub async fn create_message(

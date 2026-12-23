@@ -559,6 +559,11 @@ async fn dispatch(
                 reject(sink, request_id, "missing permission to send messages").await?;
                 return Ok(());
             }
+            // A dm channel is participants-only (M6); text/voice are open.
+            if !state.db.can_access_channel(user_id, channel_id).await? {
+                reject(sink, request_id, "not a member of this channel").await?;
+                return Ok(());
+            }
             // A muted user's sends are refused (M5). Checked per frame, so
             // lifting a mute takes effect at once.
             if state.db.is_muted(user_id).await? {
@@ -606,6 +611,10 @@ async fn dispatch(
             before_position,
             limit,
         } => {
+            if !state.db.can_access_channel(user_id, channel_id).await? {
+                reject(sink, request_id, "not a member of this channel").await?;
+                return Ok(());
+            }
             match state
                 .db
                 .get_history(channel_id, before_position, limit)
@@ -625,22 +634,32 @@ async fn dispatch(
             request_id,
             channel_id,
             after_revision,
-        } => match state.db.get_gapfill(channel_id, after_revision).await {
-            Ok((changes, latest_revision)) => {
-                sink.send(bin(&Frame::GapFillOk {
-                    request_id,
-                    changes,
-                    latest_revision,
-                }))
-                .await?;
+        } => {
+            if !state.db.can_access_channel(user_id, channel_id).await? {
+                reject(sink, request_id, "not a member of this channel").await?;
+                return Ok(());
             }
-            Err(e) => reject(sink, request_id, e).await?,
-        },
+            match state.db.get_gapfill(channel_id, after_revision).await {
+                Ok((changes, latest_revision)) => {
+                    sink.send(bin(&Frame::GapFillOk {
+                        request_id,
+                        changes,
+                        latest_revision,
+                    }))
+                    .await?;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
         Frame::ReportRead {
             request_id,
             channel_id,
             position_seq,
         } => {
+            if !state.db.can_access_channel(user_id, channel_id).await? {
+                reject(sink, request_id, "not a member of this channel").await?;
+                return Ok(());
+            }
             match state
                 .db
                 .update_last_read(user_id, channel_id, position_seq)
