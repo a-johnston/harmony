@@ -57,6 +57,11 @@ enum Rpc {
     OpenDm {
         peer: UserId,
     },
+    SendDm {
+        channel_id: ChannelId,
+        peer_public: Vec<u8>,
+        plaintext: String,
+    },
 }
 
 /// A command from the front end to the connection's I/O task.
@@ -155,63 +160,92 @@ impl DesktopConnection {
                         let Some(cmd) = cmd else {
                             break 'io; // the front end dropped the client
                         };
-                        let (frame, reply) = match cmd {
+                        // Each command produces the frame(s) to put on the wire.
+                        // Most rpcs are a single correlated frame; `SendDm` emits
+                        // a one-time key agreement plus the sealed message on the
+                        // first send, so the reply binds to the last frame.
+                        let (frames, reply) = match cmd {
                             Command::Rpc { rpc, reply } => {
-                                let frame = match rpc {
-                                    Rpc::ListChannels => connection.list_channels(),
+                                let result = match rpc {
+                                    Rpc::ListChannels => Ok(vec![connection.list_channels()]),
                                     Rpc::CreateChannel { kind, name } => {
-                                        connection.create_channel(&kind, &name)
+                                        Ok(vec![connection.create_channel(&kind, &name)])
                                     }
                                     Rpc::SendMessage { channel_id, content } => {
-                                        connection.send_message(channel_id, &content)
+                                        Ok(vec![connection.send_message(channel_id, &content)])
                                     }
                                     Rpc::FetchHistory {
                                         channel_id,
                                         before_position,
                                         limit,
                                     } => {
-                                        connection.fetch_history(channel_id, before_position, limit)
+                                        Ok(vec![connection.fetch_history(
+                                            channel_id,
+                                            before_position,
+                                            limit,
+                                        )])
                                     }
                                     Rpc::GapFill {
                                         channel_id,
                                         after_revision,
-                                    } => connection.gap_fill(channel_id, after_revision),
+                                    } => Ok(vec![connection.gap_fill(channel_id, after_revision)]),
                                     Rpc::ReportRead {
                                         channel_id,
                                         position_seq,
-                                    } => connection.report_read(channel_id, position_seq),
+                                    } => {
+                                        Ok(vec![connection.report_read(channel_id, position_seq)])
+                                    }
                                     Rpc::VoiceMembers { channel_id } => {
-                                        connection.voice_members(channel_id)
+                                        Ok(vec![connection.voice_members(channel_id)])
                                     }
-                                    Rpc::PublishDmKey => connection.publish_dm_key(),
+                                    Rpc::PublishDmKey => Ok(vec![connection.publish_dm_key()]),
                                     Rpc::FetchDmKey { user_id } => {
-                                        connection.fetch_dm_key(user_id)
+                                        Ok(vec![connection.fetch_dm_key(user_id)])
                                     }
-                                    Rpc::OpenDm { peer } => connection.open_dm(peer),
+                                    Rpc::OpenDm { peer } => Ok(vec![connection.open_dm(peer)]),
+                                    Rpc::SendDm {
+                                        channel_id,
+                                        peer_public,
+                                        plaintext,
+                                    } => connection
+                                        .send_dm(channel_id, &peer_public, plaintext.as_bytes())
+                                        .map_err(|e| ConnectionEvent::Failed {
+                                            message: e.to_string(),
+                                        }),
                                 };
-                                (frame, Some(reply))
+                                match result {
+                                    Ok(frames) => (frames, Some(reply)),
+                                    Err(event) => {
+                                        let _ = reply.send(event);
+                                        (vec![], None)
+                                    }
+                                }
                             }
                             Command::Signal {
                                 channel_id,
                                 target,
                                 payload,
-                            } => (connection.signal(channel_id, target, payload), None),
+                            } => (vec![connection.signal(channel_id, target, payload)], None),
                             Command::VoiceJoin { channel_id } => {
-                                (connection.voice_join(channel_id), None)
+                                (vec![connection.voice_join(channel_id)], None)
                             }
                             Command::VoiceLeave { channel_id } => {
-                                (connection.voice_leave(channel_id), None)
+                                (vec![connection.voice_leave(channel_id)], None)
                             }
                         };
-                        if sink
-                            .send(WsMessage::Binary(encode(&frame).into()))
-                            .await
-                            .is_err()
-                        {
-                            break 'io;
+                        for frame in &frames {
+                            if sink
+                                .send(WsMessage::Binary(encode(frame).into()))
+                                .await
+                                .is_err()
+                            {
+                                break 'io;
+                            }
                         }
                         if let Some(reply) = reply {
-                            pending.insert(frame_request_id(&frame), reply);
+                            if let Some(last) = frames.last() {
+                                pending.insert(frame_request_id(last), reply);
+                            }
                         }
                     }
                 }
@@ -321,6 +355,39 @@ impl DesktopConnection {
                 position_seq,
                 revision_seq,
             }),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Send a direct message: seal `plaintext` to `peer_public`'s user in
+    /// `channel_id` and return the receipt for the message. The first send for
+    /// the channel also transmits the one-time key agreement.
+    pub async fn send_dm(
+        &self,
+        channel_id: ChannelId,
+        peer_public: Vec<u8>,
+        plaintext: &str,
+    ) -> Result<SendReceipt> {
+        match self
+            .rpc(Rpc::SendDm {
+                channel_id,
+                peer_public,
+                plaintext: plaintext.to_string(),
+            })
+            .await?
+        {
+            ConnectionEvent::SendAcknowledged {
+                message_id,
+                position_seq,
+                revision_seq,
+                ..
+            } => Ok(SendReceipt {
+                message_id,
+                position_seq,
+                revision_seq,
+            }),
+            ConnectionEvent::Failed { message } => Err(anyhow!(message)),
             ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
             other => Err(anyhow!("unexpected response: {other:?}")),
         }
