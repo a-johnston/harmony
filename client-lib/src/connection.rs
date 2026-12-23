@@ -19,7 +19,7 @@ use harmony_protocol::{
 };
 
 use crate::device::Device;
-use crate::dm::{dm_content_kind, DmContentKind, DmKeyAgreement};
+use crate::dm::{dm_aad, dm_content_kind, DmContentKind, DmKeyAgreement};
 
 /// Where the connection is in its lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,12 +511,13 @@ impl<'d> Connection<'d> {
 
     /// Decrypt a dm message envelope under the channel's recovered agreement,
     /// returning it with plaintext content, or `None` if it cannot be opened.
-    /// Empty AAD for now; binding the channel id is a hardening follow-up.
+    /// The channel id is bound into the AAD, so a ciphertext lifted into a
+    /// different channel fails to open.
     fn decrypt_dm_message(&self, mut message: Message) -> Option<Message> {
         let plaintext = self
             .dm_recv_agreements
             .get(&message.channel_id)
-            .and_then(|ka| ka.open(&message.content, b"").ok())
+            .and_then(|ka| ka.open(&message.content, &dm_aad(message.channel_id)).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok())?;
         message.content = plaintext;
         Some(message)
@@ -766,7 +767,7 @@ impl<'d> Connection<'d> {
 mod tests {
     use super::*;
     use crate::device::setup_device;
-    use crate::dm::{DmKeyAgreement, DM_NONCE_LEN};
+    use crate::dm::{dm_aad, DmKeyAgreement, DM_NONCE_LEN};
     use harmony_protocol::SdpKind;
 
     #[test]
@@ -1309,7 +1310,7 @@ mod tests {
         let alice_ka = DmKeyAgreement::establish(&bob.dm_public_bytes(), 1).unwrap();
         let ka_env = alice_ka.key_agreement_envelope().unwrap();
         let sealed = alice_ka
-            .seal(&[0; DM_NONCE_LEN], b"secret meeting", b"")
+            .seal(&[0; DM_NONCE_LEN], b"secret meeting", &dm_aad(5))
             .unwrap();
 
         let dm_message = |id: MessageId, content: String| Message {
@@ -1366,7 +1367,7 @@ mod tests {
         let alice_ka = DmKeyAgreement::establish(&bob.dm_public_bytes(), 1).unwrap();
         let ka_env = alice_ka.key_agreement_envelope().unwrap();
         let sealed = alice_ka
-            .seal(&[0; DM_NONCE_LEN], b"history secret", b"")
+            .seal(&[0; DM_NONCE_LEN], b"history secret", &dm_aad(5))
             .unwrap();
 
         let dm_msg = |id: MessageId, content: String| Message {

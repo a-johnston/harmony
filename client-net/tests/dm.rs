@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use harmony_client_lib::{setup_device, ConnectionEvent, DmKeyAgreement, DM_NONCE_LEN};
+use harmony_client_lib::{dm_aad, setup_device, ConnectionEvent, DmKeyAgreement, DM_NONCE_LEN};
 use harmony_client_net::DesktopConnection;
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -78,7 +78,7 @@ async fn a_dm_is_encrypted_at_rest_and_read_by_the_recipient() -> Result<()> {
     let agreement = DmKeyAgreement::establish(&bob_public, 1)?;
     let key_agreement = agreement.key_agreement_envelope()?;
     let plaintext = "meet at the usual place";
-    let message = agreement.seal(&[0; DM_NONCE_LEN], plaintext.as_bytes(), b"")?;
+    let message = agreement.seal(&[0; DM_NONCE_LEN], plaintext.as_bytes(), &dm_aad(channel))?;
 
     // Alice sends the key agreement first, then the sealed message.
     timeout(STEP, alice.send_message(channel, &key_agreement))

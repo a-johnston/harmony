@@ -26,6 +26,21 @@ use harmony_crypto::dm::{
 /// ChaCha20-Poly1305 nonce size used in DM envelopes (96 bits).
 pub const DM_NONCE_LEN: usize = harmony_crypto::dm::NONCE_LEN;
 
+/// Domain separator for the dm message AAD.
+const DM_AAD_DOMAIN: &[u8] = b"harmony/dm-message/v1";
+
+/// The additional authenticated data that binds a sealed dm message to its
+/// channel: lifting a ciphertext into a different channel makes it fail to
+/// open. The sender seals and the receiver opens under the same [`dm_aad`], so
+/// the channel id is the binding context.
+pub fn dm_aad(channel_id: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(DM_AAD_DOMAIN.len() + 9);
+    aad.extend_from_slice(DM_AAD_DOMAIN);
+    aad.push(0);
+    aad.extend_from_slice(&channel_id.to_le_bytes());
+    aad
+}
+
 /// The E2EE envelope stored (encoded) in a dm channel's `Message.content`.
 ///
 /// Private: callers handle the encoded form (a `String`) opaquely through
@@ -303,6 +318,22 @@ mod tests {
         };
         sealed.replace_range(mid..mid + 1, &replacement.to_string());
         assert!(ka.open(&sealed, b"").is_err());
+    }
+
+    #[test]
+    fn a_message_is_bound_to_its_channel() {
+        let bob = DmKeyPair::generate();
+        let alice_ka = DmKeyAgreement::establish(&bob.public_bytes(), 1).unwrap();
+        let ka_env = alice_ka.key_agreement_envelope().unwrap();
+        // Sealed under channel 5's AAD ...
+        let sealed = alice_ka
+            .seal(&[9; DM_NONCE_LEN], b"hi", &dm_aad(5))
+            .unwrap();
+        let bob_ka = DmKeyAgreement::recover(&bob.secret_bytes(), &ka_env).unwrap();
+        // ... opens under channel 5 ...
+        assert_eq!(bob_ka.open(&sealed, &dm_aad(5)).unwrap(), b"hi");
+        // ... but the same ciphertext fails to open under a different channel.
+        assert!(bob_ka.open(&sealed, &dm_aad(6)).is_err());
     }
 
     #[test]
