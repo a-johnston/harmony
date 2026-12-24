@@ -10,7 +10,9 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
-use harmony_protocol::{decode, encode, ChannelSummary, Frame, IdentityEvent, PROTOCOL_VERSION};
+use harmony_protocol::{
+    decode, encode, ChannelSummary, Frame, IdentityEvent, UserHandle, PROTOCOL_VERSION,
+};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
@@ -32,6 +34,9 @@ pub struct TestClient {
     /// The reconnect summary the server pushed right after the identity state:
     /// each visible channel's latest position and this device's last read.
     pub sync_summary: Vec<ChannelSummary>,
+    /// The display-handle list the server pushed right after the sync summary
+    /// (phase 4): every user who has set a handle.
+    pub handles: Vec<UserHandle>,
     /// Held so the client *could* re-sign, though the handshake is one-shot.
     #[allow(dead_code)]
     signing_key: DeviceSigningKey,
@@ -131,6 +136,13 @@ impl TestClient {
             Frame::SyncSummary { channels } => channels,
             other => bail!("expected SyncSummary, got {other:?}"),
         };
+        // Right after the summary the server pushes the display-handle list
+        // (phase 4). Consume it here too so it doesn't linger and surface as a
+        // stray frame on a later read.
+        let handles = match next_frame(&mut stream).await? {
+            Frame::HandlesReceived { handles } => handles,
+            other => bail!("expected HandlesReceived, got {other:?}"),
+        };
 
         Ok(TestClient {
             sink,
@@ -139,6 +151,7 @@ impl TestClient {
             identity_root,
             identity_authorized,
             sync_summary,
+            handles,
             signing_key,
         })
     }

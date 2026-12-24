@@ -50,6 +50,13 @@ pub enum Frame {
     SyncSummary {
         channels: Vec<ChannelSummary>,
     },
+    /// Server -> client: every user's display handle on this server, sent right
+    /// after `SyncSummary` on connect so clients can render names without
+    /// fetching each one. Users without a handle are omitted. Not a response to
+    /// a request, so it carries no `request_id`.
+    HandlesReceived {
+        handles: Vec<UserHandle>,
+    },
 
     // ---- DM keyserver (M6): publish / fetch users' public DM keys ----
     /// Client -> server: publish (or rotate) this user's public DM key, with the
@@ -101,6 +108,15 @@ pub enum Frame {
         version: u32,
         public_key: DevicePublicKey,
         signature: Vec<u8>,
+    },
+    // ---- client -> server: profile ----
+    /// Set this connection's user display handle. The server validates it
+    /// (non-empty after trimming, at most 32 characters, no control characters)
+    /// and, on success, broadcasts [`Event::HandleChanged`] and acks. Handles
+    /// need not be unique — a handle is a display name, not an identifier.
+    SetHandle {
+        request_id: RequestId,
+        handle: String,
     },
     // ---- client -> server: channel management ----
     /// List the channels the client can see. Per-channel visibility gating is

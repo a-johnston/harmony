@@ -161,6 +161,14 @@ pub enum Change {
     },
 }
 
+/// A user's display handle on a server (phase 4): the name clients show for
+/// that user there. Users who have not set one are absent from the list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserHandle {
+    pub user_id: UserId,
+    pub handle: String,
+}
+
 /// An event-stream push (server -> client). Membership / presence / typing are
 /// added in later milestones.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -183,6 +191,13 @@ pub enum Event {
     VoiceMemberLeft {
         user_id: UserId,
         channel_id: ChannelId,
+    },
+    /// A user set or changed their display handle. Every connected client
+    /// re-renders names for that user when this arrives; the on-connect
+    /// counterpart is [`Frame::HandlesReceived`].
+    HandleChanged {
+        user_id: UserId,
+        handle: String,
     },
 }
 

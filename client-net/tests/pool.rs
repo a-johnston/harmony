@@ -64,11 +64,15 @@ async fn a_pool_connects_to_every_server_and_tags_events_by_server() -> Result<(
         let (id, event) = timeout(STEP, pool.next_event())
             .await
             .expect("next_event timed out")?;
-        assert!(
-            matches!(event, ConnectionEvent::SyncSummaryReceived { .. }),
-            "a fresh server's first push is the reconnect summary, got {event:?}"
-        );
-        seen.insert(id);
+        match event {
+            ConnectionEvent::SyncSummaryReceived { .. }
+            | ConnectionEvent::HandlesReceived { .. } => {
+                seen.insert(id);
+            }
+            other => panic!(
+                "a fresh server's first pushes are the reconnect summary and handle list, got {other:?}"
+            ),
+        }
     }
     assert!(seen.contains(&id_a), "saw an event tagged with server A");
     assert!(seen.contains(&id_b), "saw an event tagged with server B");
@@ -116,11 +120,15 @@ async fn a_pool_can_join_servers_after_starting_empty() -> Result<()> {
         let (id, event) = timeout(STEP, pool.next_event())
             .await
             .expect("next_event timed out")?;
-        assert!(
-            matches!(event, ConnectionEvent::SyncSummaryReceived { .. }),
-            "a freshly joined server's first push is the reconnect summary, got {event:?}"
-        );
-        seen.insert(id);
+        match event {
+            ConnectionEvent::SyncSummaryReceived { .. }
+            | ConnectionEvent::HandlesReceived { .. } => {
+                seen.insert(id);
+            }
+            other => panic!(
+                "a freshly joined server's first pushes are the reconnect summary and handle list, got {other:?}"
+            ),
+        }
     }
     assert!(seen.contains(&id_a), "saw an event tagged with server A");
     assert!(seen.contains(&id_b), "saw an event tagged with server B");

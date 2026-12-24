@@ -16,7 +16,7 @@ use anyhow::Result;
 use harmony_identity::DevicePublicKey;
 use harmony_protocol::{
     Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, Event, Frame, Message, MessageId,
-    PositionSeq, RequestId, RevisionSeq, SignalPayload, UserId, PROTOCOL_VERSION,
+    PositionSeq, RequestId, RevisionSeq, SignalPayload, UserHandle, UserId, PROTOCOL_VERSION,
 };
 
 use crate::device::Device;
@@ -160,6 +160,11 @@ pub enum ConnectionEvent {
     /// The reconnect sync summary: each channel's latest position and this
     /// user's last-read seq, so the client can show unread indicators.
     SyncSummaryReceived { channels: Vec<ChannelSummary> },
+    /// The server's display-handle list, pushed right after the sync summary on
+    /// connect: render names for these users; users not listed have none yet.
+    HandlesReceived { handles: Vec<UserHandle> },
+    /// A user set or changed their display handle.
+    HandleChanged { user_id: UserId, handle: String },
 }
 
 /// The client side of the wire protocol, as a pure state machine.
@@ -420,6 +425,11 @@ impl<'d> Connection<'d> {
                 outgoing: vec![],
                 events: vec![ConnectionEvent::SyncSummaryReceived { channels }],
             },
+            // The handle list is a server push too, right after the summary.
+            Frame::HandlesReceived { handles } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::HandlesReceived { handles }],
+            },
             Frame::Event(event) => self.on_event(event),
             Frame::SignalFrom {
                 from,
@@ -476,6 +486,10 @@ impl<'d> Connection<'d> {
                     user_id,
                     channel_id,
                 }],
+            },
+            Event::HandleChanged { user_id, handle } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::HandleChanged { user_id, handle }],
             },
         }
     }
@@ -647,6 +661,18 @@ impl<'d> Connection<'d> {
             request_id,
             kind: kind.to_string(),
             name: name.to_string(),
+        }
+    }
+
+    /// Set this user's display handle on the server. The server validates it
+    /// and broadcasts [`ConnectionEvent::HandleChanged`]; the ack merely
+    /// correlates the RPC.
+    pub fn set_handle(&mut self, handle: &str) -> Frame {
+        debug_assert!(self.is_connected(), "set_handle before connected");
+        let request_id = self.begin_request();
+        Frame::SetHandle {
+            request_id,
+            handle: handle.to_string(),
         }
     }
 
@@ -1260,6 +1286,62 @@ mod tests {
                 assert_eq!(channels[0].last_read, Some(40));
             }
             other => panic!("expected SyncSummaryReceived, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handles_are_received_and_changed() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        // The on-connect handle list is a server push (no request id).
+        let update = conn.handle(Frame::HandlesReceived {
+            handles: vec![UserHandle {
+                user_id: 7,
+                handle: "alice".into(),
+            }],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::HandlesReceived { handles }] => {
+                assert_eq!(handles.len(), 1);
+                assert_eq!(handles[0].user_id, 7);
+                assert_eq!(handles[0].handle, "alice");
+            }
+            other => panic!("expected HandlesReceived, got {other:?}"),
+        }
+
+        // A handle change arrives as an event-stream push.
+        let update = conn.handle(Frame::Event(Event::HandleChanged {
+            user_id: 7,
+            handle: "alice2".into(),
+        }));
+        match &update.events[..] {
+            [ConnectionEvent::HandleChanged { user_id, handle }] => {
+                assert_eq!(*user_id, 7);
+                assert_eq!(handle, "alice2");
+            }
+            other => panic!("expected HandleChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_handle_builds_a_correlatable_rpc() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        let frame = conn.set_handle("alice");
+        let (request_id, handle) = match &frame {
+            Frame::SetHandle { request_id, handle } => (*request_id, handle.clone()),
+            other => panic!("expected SetHandle, got {other:?}"),
+        };
+        assert_eq!(handle, "alice");
+        // The generic ack path correlates the RPC.
+        let update = conn.handle(Frame::Ack { request_id });
+        match &update.events[..] {
+            [ConnectionEvent::ReadAcknowledged { request_id: rid }] => {
+                assert_eq!(*rid, request_id)
+            }
+            other => panic!("expected ReadAcknowledged, got {other:?}"),
         }
     }
 

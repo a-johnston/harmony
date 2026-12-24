@@ -88,9 +88,9 @@ async fn a_dm_is_encrypted_at_rest_and_read_by_the_recipient() -> Result<()> {
         .await
         .expect("send timed out")?;
 
-    // Bob's client decrypts the message. His reconnect summary arrives first;
-    // the key agreement is cached silently, and the message surfaces with its
-    // plaintext content restored.
+    // Bob's client decrypts the message. His reconnect summary and handle list
+    // arrive first; the key agreement is cached silently, and the message
+    // surfaces with its plaintext content restored.
     loop {
         match timeout(STEP, bob.next_event())
             .await
@@ -103,6 +103,7 @@ async fn a_dm_is_encrypted_at_rest_and_read_by_the_recipient() -> Result<()> {
                 break;
             }
             ConnectionEvent::SyncSummaryReceived { .. } => continue,
+            ConnectionEvent::HandlesReceived { .. } => continue,
             other => panic!("expected a decrypted DM message, got {other:?}"),
         }
     }
@@ -182,6 +183,7 @@ async fn send_dm_by_user_id_is_frontend_agnostic() -> Result<()> {
                 break;
             }
             ConnectionEvent::SyncSummaryReceived { .. } => continue,
+            ConnectionEvent::HandlesReceived { .. } => continue,
             other => panic!("expected a decrypted DM message, got {other:?}"),
         }
     }

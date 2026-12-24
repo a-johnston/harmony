@@ -724,3 +724,99 @@ async fn channel_rpcs_and_the_reconnect_summary_work_end_to_end() {
     assert_eq!(summary.latest_position, 1, "one message was sent");
     assert_eq!(summary.last_read, None, "B has not read this channel");
 }
+
+#[tokio::test]
+async fn handles_are_set_broadcast_and_served_on_connect() {
+    // Fresh temp DB.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db.clone(), 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    // B connects first; then A sets a handle and both see the broadcast.
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+
+    a.send(&Frame::SetHandle {
+        request_id: 1,
+        handle: "alice".into(),
+    })
+    .await
+    .expect("send SetHandle");
+
+    // B sees the handle change over the event stream.
+    match b
+        .recv_until(|f| matches!(f, Frame::Event(Event::HandleChanged { .. })))
+        .await
+        .expect("recv HandleChanged")
+    {
+        Frame::Event(Event::HandleChanged { user_id, handle }) => {
+            assert_eq!(user_id, a.user_id);
+            assert_eq!(handle, "alice");
+        }
+        _ => unreachable!(),
+    }
+    // A is acked for the RPC (it also sees its own broadcast, in either order).
+    match a
+        .recv_until(|f| matches!(f, Frame::Ack { request_id: 1 }))
+        .await
+        .expect("recv Ack")
+    {
+        Frame::Ack { request_id: 1 } => {}
+        _ => unreachable!(),
+    }
+
+    // A fresh connection gets the handle in its on-connect list.
+    let c = TestClient::connect(addr).await.expect("connect C");
+    assert!(
+        c.handles
+            .iter()
+            .any(|h| h.user_id == a.user_id && h.handle == "alice"),
+        "the handle list should include A's handle"
+    );
+
+    // Invalid handles are rejected and change nothing: blank, too long, and
+    // control characters all fail, and a fresh connection still sees "alice".
+    let long = "x".repeat(33);
+    for bad in ["   ", long.as_str(), "con\trol"] {
+        a.send(&Frame::SetHandle {
+            request_id: 2,
+            handle: bad.into(),
+        })
+        .await
+        .expect("send invalid SetHandle");
+        match a
+            .recv_until(|f| {
+                matches!(
+                    f,
+                    Frame::Error {
+                        request_id: Some(2),
+                        ..
+                    }
+                )
+            })
+            .await
+            .expect("recv Error")
+        {
+            Frame::Error { message, .. } => assert!(message.contains("handle"), "{message}"),
+            _ => unreachable!(),
+        }
+    }
+    let d = TestClient::connect(addr).await.expect("connect D");
+    assert!(
+        d.handles
+            .iter()
+            .any(|h| h.user_id == a.user_id && h.handle == "alice"),
+        "a rejected handle must not overwrite the stored one"
+    );
+}

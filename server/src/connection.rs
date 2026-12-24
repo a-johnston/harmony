@@ -122,7 +122,8 @@ fn correlatable_id(frame: &Frame) -> Option<RequestId> {
         | Frame::VoiceMembers { request_id, .. }
         | Frame::PublishDmKey { request_id, .. }
         | Frame::FetchDmKey { request_id, .. }
-        | Frame::OpenDm { request_id, .. } => Some(*request_id),
+        | Frame::OpenDm { request_id, .. }
+        | Frame::SetHandle { request_id, .. } => Some(*request_id),
         // Fire-and-forget or server->client: nothing to correlate with.
         Frame::Signal { .. } => None,
         _ => None,
@@ -235,6 +236,20 @@ impl Drop for VoiceRegistration<'_> {
 }
 
 /// Handle one connection: authenticate, then serve RPCs and push events.
+/// A display handle must be non-empty after trimming, at most 32 characters,
+/// and free of control characters — enough to keep the wire clean without
+/// prescribing a character set. Returns the trimmed handle, or `None`.
+fn validate_handle(handle: &str) -> Option<&str> {
+    let trimmed = handle.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 32 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
     let (mut sink, mut stream) = socket.split();
 
@@ -303,6 +318,15 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
         channels: summaries,
     }))
     .await?;
+    // Display handles (phase 4): every user's handle on this server, so clients
+    // can render names. Sent unconditionally — empty for pending/rejected users,
+    // like the summaries — so the handshake frame shape stays fixed.
+    let handles = if status == AccountStatus::Active {
+        state.db.all_handles().await?
+    } else {
+        Vec::new()
+    };
+    sink.send(bin(&Frame::HandlesReceived { handles })).await?;
 
     // ---- message loop ----
     let mut rate = RateLimiter::new();
@@ -546,6 +570,31 @@ async fn dispatch(
                         .db
                         .record_event("channel.created", Some(user_id), Some(id), &detail)
                         .await;
+                }
+                Err(e) => reject(sink, request_id, e).await?,
+            }
+        }
+
+        // ---- profile ----
+        Frame::SetHandle { request_id, handle } => {
+            let Some(handle) = validate_handle(&handle) else {
+                reject(
+                    sink,
+                    request_id,
+                    "handle must be 1-32 characters without control characters",
+                )
+                .await?;
+                return Ok(());
+            };
+            match state.db.set_handle(user_id, handle).await {
+                Ok(()) => {
+                    // Broadcast so every connected client re-renders names;
+                    // the requester learns of it through the same broadcast.
+                    let _ = state.events.send(Event::HandleChanged {
+                        user_id,
+                        handle: handle.to_string(),
+                    });
+                    sink.send(bin(&Frame::Ack { request_id })).await?;
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }

@@ -15,11 +15,14 @@ use sqlx::Row;
 use harmony_permissions::{perms, Permissions};
 use harmony_protocol::{
     AuditEvent, BanInfo, Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, InviteInfo,
-    Message, MessageId, PendingUser, PositionSeq, RevisionSeq, RoleId, RoleInfo, UserId,
+    Message, MessageId, PendingUser, PositionSeq, RevisionSeq, RoleId, RoleInfo, UserHandle,
+    UserId,
 };
 
 /// The canonical schema, re-applied on every connect (all `IF NOT EXISTS`).
 pub const SCHEMA: &str = include_str!("../../schema/0001_init.sql");
+/// The handle-column migration (phase 4), applied after [`SCHEMA`].
+pub const SCHEMA_2: &str = include_str!("../../schema/0002_user_handles.sql");
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -65,6 +68,13 @@ impl Db {
             .execute(&pool)
             .await
             .context("apply schema")?;
+        // 0002 adds the handle column. `ALTER TABLE ... ADD COLUMN` fails once
+        // the column exists — the idempotent "already applied" case.
+        if let Err(e) = sqlx::raw_sql(SCHEMA_2).execute(&pool).await {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e).context("apply schema");
+            }
+        }
         Self::seed_default_roles(&pool).await?;
         Ok(Self { pool })
     }
@@ -260,6 +270,32 @@ impl Db {
             .await?
             .get("n");
         Ok(n > 0)
+    }
+
+    /// Set a user's display handle (phase 4). Validation is the caller's job;
+    /// this is the data operation.
+    pub async fn set_handle(&self, user_id: UserId, handle: &str) -> Result<()> {
+        sqlx::query("UPDATE users SET handle = ? WHERE id = ?")
+            .bind(handle)
+            .bind(user_id as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Every user's display handle, for the on-connect
+    /// [`Frame::HandlesReceived`] push. Users without a handle are omitted.
+    pub async fn all_handles(&self) -> Result<Vec<UserHandle>> {
+        let rows = sqlx::query("SELECT id, handle FROM users WHERE handle IS NOT NULL ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| UserHandle {
+                user_id: r.get::<i64, _>("id") as UserId,
+                handle: r.get("handle"),
+            })
+            .collect())
     }
 
     /// Grant `role_id` to `user_id` (idempotent). Authorization is the
