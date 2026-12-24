@@ -306,7 +306,8 @@ body {
     width: 420px;
 }
 
-.server.account {
+.server.account,
+.server.profile {
     font-size: 18px;
 }
 

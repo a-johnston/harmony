@@ -57,6 +57,8 @@ enum UiCommand {
     /// Join a new server by name + address: add it to the registry, connect,
     /// and select it.
     JoinServer(String, String),
+    /// Set this device's display handle on the selected server.
+    SetHandle(String),
 }
 
 fn channel_label(ch: &ChannelInfo) -> String {
@@ -85,11 +87,14 @@ fn message_time(created_at_ms: i64) -> String {
     format!("{hours:02}:{minutes:02}")
 }
 
-/// A placeholder display name: the server identifies users by device key, not
-/// by name, so until per-server handles / profiles land (phase 4) the client
-/// shows a stable stand-in.
-fn display_name(author: UserId) -> String {
-    format!("User {author}")
+/// A display name: the user's handle on this server if they set one, else the
+/// stable "User N" stand-in (the server identifies users by device key, not by
+/// name).
+fn display_name(author: UserId, handles: &HashMap<UserId, String>) -> String {
+    handles
+        .get(&author)
+        .cloned()
+        .unwrap_or_else(|| format!("User {author}"))
 }
 
 /// Up to two letters for a server's rail icon (first letter of each of the
@@ -154,6 +159,9 @@ struct AppState {
     messages_by_channel: HashMap<(ServerEntryId, ChannelId), Vec<Message>>,
     /// The user id each server assigned this device.
     user_id_by_server: HashMap<ServerEntryId, UserId>,
+    /// Display handles per server (user id -> handle), folded from the
+    /// on-connect `HandlesReceived` push and live `HandleChanged` broadcasts.
+    handles_by_server: HashMap<ServerEntryId, HashMap<UserId, String>>,
     status: String,
 }
 
@@ -252,13 +260,33 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
 }
 
 /// Fold a server push into the UI state: a new message extends the history of
-/// the (server, channel) it arrived in, but only if that channel is loaded.
+/// the (server, channel) it arrived in, but only if that channel is loaded; the
+/// handle pushes maintain the per-server name map.
 fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut Signal<AppState>) {
-    if let Ok((server_id, ConnectionEvent::MessageReceived(msg))) = ev {
-        let mut st = state.write();
-        if let Some(msgs) = st.messages_by_channel.get_mut(&(server_id, msg.channel_id)) {
-            msgs.push(msg);
+    let Ok((server_id, event)) = ev else { return };
+    match event {
+        ConnectionEvent::MessageReceived(msg) => {
+            let mut st = state.write();
+            if let Some(msgs) = st.messages_by_channel.get_mut(&(server_id, msg.channel_id)) {
+                msgs.push(msg);
+            }
         }
+        ConnectionEvent::HandlesReceived { handles } => {
+            let mut st = state.write();
+            let entry = st.handles_by_server.entry(server_id).or_default();
+            for h in handles {
+                entry.insert(h.user_id, h.handle);
+            }
+        }
+        ConnectionEvent::HandleChanged { user_id, handle } => {
+            state
+                .write()
+                .handles_by_server
+                .entry(server_id)
+                .or_default()
+                .insert(user_id, handle);
+        }
+        _ => {}
     }
 }
 
@@ -339,6 +367,17 @@ async fn handle_command(
                 }
             }
         }
+        UiCommand::SetHandle(handle) => {
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                if let Some(conn) = pool.conn(sid) {
+                    match conn.set_handle(&handle).await {
+                        Ok(()) => state.write().status = "handle set".into(),
+                        Err(e) => state.write().status = format!("handle failed: {e}"),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -412,6 +451,9 @@ fn app() -> Element {
     let mut recovery_in = use_signal(String::new);
     let mut recovery_pass_in = use_signal(String::new);
     let mut recovery_err = use_signal(String::new);
+    // Profile form state: the open flag plus the handle field.
+    let mut profile_open = use_signal(|| false);
+    let mut profile_handle = use_signal(String::new);
 
     // Command channel: the UI sends commands, the pool task owns the pool and
     // executes them. `Signal` is `Copy`, so the sender is readable from any
@@ -447,9 +489,17 @@ fn app() -> Element {
             .unwrap_or_default(),
         _ => Vec::new(),
     };
+    // Owned handle map for the selected server, for name rendering.
+    let handles: HashMap<UserId, String> = selected_server
+        .and_then(|sid| st.handles_by_server.get(&sid))
+        .cloned()
+        .unwrap_or_default();
     let who = selected_server
         .and_then(|sid| st.user_id_by_server.get(&sid).copied())
-        .map(|id| format!("you are user {id}"))
+        .map(|id| match handles.get(&id) {
+            Some(h) => format!("you are {h}"),
+            None => format!("you are user {id}"),
+        })
         .unwrap_or_else(|| "connecting...".to_string());
     // Owned copy for the Send handler: event handlers must be 'static, so they
     // capture values, not references into this render's snapshot.
@@ -482,6 +532,24 @@ fn app() -> Element {
                         recovery_open.set(true);
                     },
                     "🔑"
+                }
+                button {
+                    class: "server profile",
+                    onclick: move |_| {
+                        // Pre-fill with this device's handle on the selected
+                        // server, if it has one.
+                        let st = state.read();
+                        let current = st
+                            .selected_server
+                            .and_then(|sid| {
+                                let uid = *st.user_id_by_server.get(&sid)?;
+                                st.handles_by_server.get(&sid)?.get(&uid).cloned()
+                            })
+                            .unwrap_or_default();
+                        profile_handle.set(current);
+                        profile_open.set(true);
+                    },
+                    "⚙"
                 }
             }
             // Channel list for the selected server.
@@ -524,7 +592,7 @@ fn app() -> Element {
                             }
                             div { class: "message-body",
                                 div { class: "message-header",
-                                    span { class: "message-author", "{display_name(msg.author)}" }
+                                    span { class: "message-author", "{display_name(msg.author, &handles)}" }
                                     span { class: "message-time", "{message_time(msg.created_at)}" }
                                 }
                                 div { class: "message-content", "{msg.content}" }
@@ -670,6 +738,38 @@ fn app() -> Element {
                                 class: "cancel",
                                 onclick: move |_| {
                                     recovery_open.set(false);
+                                },
+                                "Cancel"
+                            }
+                        }
+                    }
+                }
+            }
+            if profile_open() {
+                div { class: "modal-overlay",
+                    div { class: "modal",
+                        p { class: "modal-title", "Your profile" }
+                        p { class: "recovery-label", "Display handle on {selected_server_name}:" }
+                        input {
+                            class: "join-input",
+                            value: "{profile_handle}",
+                            oninput: move |e| profile_handle.set(e.value()),
+                            placeholder: "e.g. alice",
+                        }
+                        div { class: "modal-actions",
+                            button {
+                                class: "join",
+                                onclick: move |_| {
+                                    let tx = cmd_tx.read();
+                                    platform::send(&tx, UiCommand::SetHandle(profile_handle()));
+                                    profile_open.set(false);
+                                },
+                                "Save"
+                            }
+                            button {
+                                class: "cancel",
+                                onclick: move |_| {
+                                    profile_open.set(false);
                                 },
                                 "Cancel"
                             }

@@ -63,6 +63,9 @@ enum Rpc {
         peer_public: Vec<u8>,
         plaintext: String,
     },
+    SetHandle {
+        handle: String,
+    },
 }
 
 /// A command from the front end to the connection's I/O task.
@@ -216,6 +219,9 @@ impl DesktopConnection {
                                         .map_err(|e| ConnectionEvent::Failed {
                                             message: e.to_string(),
                                         }),
+                                    Rpc::SetHandle { handle } => {
+                                        Ok(vec![connection.set_handle(&handle)])
+                                    }
                                 };
                                 match result {
                                     Ok(frames) => (frames, Some(reply)),
@@ -329,6 +335,22 @@ impl DesktopConnection {
     pub async fn list_channels(&self) -> Result<Vec<ChannelInfo>> {
         match self.rpc(Rpc::ListChannels).await? {
             ConnectionEvent::ChannelsReceived { channels, .. } => Ok(channels),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Set this user's display handle on the server. The server validates it
+    /// and broadcasts the change; this waits for the ack (or the validation
+    /// error).
+    pub async fn set_handle(&self, handle: &str) -> Result<()> {
+        match self
+            .rpc(Rpc::SetHandle {
+                handle: handle.to_string(),
+            })
+            .await?
+        {
+            ConnectionEvent::ReadAcknowledged { .. } => Ok(()),
             ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
             other => Err(anyhow!("unexpected response: {other:?}")),
         }
