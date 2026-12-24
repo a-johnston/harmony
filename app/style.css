@@ -299,3 +299,44 @@ body {
     background: transparent;
     color: var(--text-muted);
 }
+
+/* Device-recovery modal (opened from the key at the foot of the server rail):
+   wider than the join modal so the base64 blob stays readable. */
+.modal.wide {
+    width: 420px;
+}
+
+.server.account {
+    font-size: 18px;
+}
+
+.recovery-label {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.recovery-blob {
+    width: 100%;
+    padding: 8px 10px;
+    border: none;
+    border-radius: 4px;
+    background: var(--draft-bg);
+    color: var(--text);
+    font-family: monospace;
+    font-size: 12px;
+    resize: vertical;
+}
+
+.recovery-blob::placeholder {
+    color: var(--text-muted);
+}
+
+.recovery-blob:focus {
+    outline: 1px solid var(--accent);
+}
+
+.recovery-error {
+    font-size: 12px;
+    color: #f04747;
+    word-break: break-word;
+}

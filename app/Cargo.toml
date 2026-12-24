@@ -33,6 +33,9 @@ harmony-client-net = { path = "../client-net", default-features = false }
 harmony-client-lib = { path = "../client-lib" }
 harmony-protocol = { path = "../protocol" }
 anyhow = "1"
+# Recovery-blob export renders the sealed device bytes as base64 so they can
+# be copied / pasted between devices.
+base64 = "0.22"
 
 # Desktop transport + executor.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }

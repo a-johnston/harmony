@@ -18,9 +18,13 @@
 //! server; this shell keeps channels and messages per server and renders the
 //! server list -> channel list -> message pane.
 
+use base64::{engine::general_purpose, Engine as _};
 use dioxus::prelude::*;
 use harmony_client_lib::{ConnectionEvent, Device};
-use harmony_client_net::{save_registry, JoinedServer, ServerEntryId, ServerPool, ServerRegistry};
+use harmony_client_net::{
+    load_device, save_device, save_registry, JoinedServer, ServerEntryId, ServerPool,
+    ServerRegistry,
+};
 use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
 use std::collections::HashMap;
 
@@ -104,6 +108,35 @@ fn server_initials(name: &str) -> String {
         initials.push('?');
     }
     initials
+}
+
+/// Export the stored device as a base64 recovery blob. An empty passphrase
+/// exports the device bytes in the clear; any other passphrase seals them
+/// (Argon2id + AEAD) so the blob carries no key material.
+fn export_recovery_blob(passphrase: &str) -> anyhow::Result<String> {
+    let pass = if passphrase.is_empty() {
+        None
+    } else {
+        Some(passphrase.as_bytes())
+    };
+    let device = load_device()?.ok_or_else(|| anyhow::anyhow!("no device stored yet"))?;
+    let blob = device.to_recovery_blob(pass)?;
+    Ok(general_purpose::STANDARD.encode(blob))
+}
+
+/// Import a base64 recovery blob into the device store. The running
+/// connections keep the old identity until the app is reloaded.
+fn import_recovery_blob(blob_b64: &str, passphrase: &str) -> anyhow::Result<()> {
+    let pass = if passphrase.is_empty() {
+        None
+    } else {
+        Some(passphrase.as_bytes())
+    };
+    let blob = general_purpose::STANDARD
+        .decode(blob_b64.trim().as_bytes())
+        .map_err(|e| anyhow::anyhow!("blob is not valid base64: {e}"))?;
+    let device = Device::from_recovery_blob(&blob, pass)?;
+    save_device(&device)
 }
 
 /// Everything the UI renders, keyed by server so many deployments show side by
@@ -365,12 +398,20 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
 }
 
 fn app() -> Element {
-    let state = use_signal(AppState::default);
+    let mut state = use_signal(AppState::default);
     let mut draft = use_signal(String::new);
     // Join-server form state: the open flag plus the name / address fields.
     let mut join_open = use_signal(|| false);
     let mut join_name = use_signal(String::new);
     let mut join_address = use_signal(String::new);
+    // Device-recovery form state: the open flag, the export / import fields,
+    // and the exported blob / error line.
+    let mut recovery_open = use_signal(|| false);
+    let mut recovery_pass_out = use_signal(String::new);
+    let mut recovery_out = use_signal(String::new);
+    let mut recovery_in = use_signal(String::new);
+    let mut recovery_pass_in = use_signal(String::new);
+    let mut recovery_err = use_signal(String::new);
 
     // Command channel: the UI sends commands, the pool task owns the pool and
     // executes them. `Signal` is `Copy`, so the sender is readable from any
@@ -434,6 +475,13 @@ fn app() -> Element {
                         join_open.set(true);
                     },
                     "+"
+                }
+                button {
+                    class: "server account",
+                    onclick: move |_| {
+                        recovery_open.set(true);
+                    },
+                    "🔑"
                 }
             }
             // Channel list for the selected server.
@@ -537,6 +585,91 @@ fn app() -> Element {
                                 class: "cancel",
                                 onclick: move |_| {
                                     join_open.set(false);
+                                },
+                                "Cancel"
+                            }
+                        }
+                    }
+                }
+            }
+            if recovery_open() {
+                div { class: "modal-overlay",
+                    div { class: "modal wide",
+                        p { class: "modal-title", "Device recovery" }
+                        p { class: "recovery-label", "Export this device as a recovery blob:" }
+                        input {
+                            class: "join-input",
+                            "type": "password",
+                            value: "{recovery_pass_out}",
+                            oninput: move |e| recovery_pass_out.set(e.value()),
+                            placeholder: "Passphrase (optional)",
+                        }
+                        div { class: "modal-actions",
+                            button {
+                                class: "join",
+                                onclick: move |_| {
+                                    match export_recovery_blob(&recovery_pass_out()) {
+                                        Ok(blob) => {
+                                            recovery_out.set(blob);
+                                            recovery_err.set(String::new());
+                                        }
+                                        Err(e) => {
+                                            recovery_out.set(String::new());
+                                            recovery_err.set(format!("export failed: {e}"));
+                                        }
+                                    }
+                                },
+                                "Export"
+                            }
+                        }
+                        if !recovery_out().is_empty() {
+                            textarea {
+                                class: "recovery-blob",
+                                readonly: true,
+                                rows: 4,
+                                value: "{recovery_out}",
+                            }
+                        }
+                        p { class: "recovery-label", "Import a device from a recovery blob:" }
+                        textarea {
+                            class: "recovery-blob",
+                            rows: 4,
+                            value: "{recovery_in}",
+                            oninput: move |e| recovery_in.set(e.value()),
+                            placeholder: "Paste recovery blob",
+                        }
+                        input {
+                            class: "join-input",
+                            "type": "password",
+                            value: "{recovery_pass_in}",
+                            oninput: move |e| recovery_pass_in.set(e.value()),
+                            placeholder: "Passphrase (if the blob is encrypted)",
+                        }
+                        if !recovery_err().is_empty() {
+                            p { class: "recovery-error", "{recovery_err}" }
+                        }
+                        div { class: "modal-actions",
+                            button {
+                                class: "join",
+                                onclick: move |_| {
+                                    match import_recovery_blob(&recovery_in(), &recovery_pass_in()) {
+                                        Ok(()) => {
+                                            state.write().status =
+                                                "device imported — reload to apply".into();
+                                            recovery_open.set(false);
+                                            recovery_in.set(String::new());
+                                            recovery_pass_in.set(String::new());
+                                            recovery_err.set(String::new());
+                                        }
+                                        Err(e) => recovery_err.set(format!("import failed: {e}")),
+                                    }
+                                },
+                                "Import"
+                            }
+                            button {
+                                class: "cancel",
+                                onclick: move |_| {
+                                    recovery_open.set(false);
                                 },
                                 "Cancel"
                             }
