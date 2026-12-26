@@ -22,8 +22,8 @@ use base64::{engine::general_purpose, Engine as _};
 use dioxus::prelude::*;
 use harmony_client_lib::{ConnectionEvent, Device};
 use harmony_client_net::{
-    load_device, save_device, save_registry, JoinedServer, ServerEntryId, ServerPool,
-    ServerRegistry,
+    load_device, load_settings, save_device, save_registry, save_settings, JoinedServer,
+    ServerEntryId, ServerPool, ServerRegistry, Settings, Theme,
 };
 use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
 use std::collections::HashMap;
@@ -202,6 +202,9 @@ struct AppState {
     /// Voice state per server (one active voice channel at a time).
     voice_by_server: HashMap<ServerEntryId, VoiceState>,
     status: String,
+    /// The colour theme (from persisted settings). The app root carries it as
+    /// `data-theme` so CSS can force the palette.
+    theme: Theme,
 }
 
 /// The command channel + send helper, per target. The UI holds the sender (in a
@@ -263,6 +266,8 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
             return None;
         }
     };
+    // Settings are non-critical: a storage hiccup falls back to defaults.
+    let settings = load_settings().unwrap_or_default();
     let pool = match ServerPool::connect_all(&registry, device.clone()).await {
         Ok(p) => p,
         Err(e) => {
@@ -281,6 +286,7 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
             "connected".into()
         };
         st.selected_server = registry.list().first().map(|s| s.id);
+        st.theme = settings.theme;
     }
     for srv in registry.list() {
         if let Some(uid) = pool.user_id(srv.id) {
@@ -831,12 +837,25 @@ fn app() -> Element {
             })
             .unwrap_or_else(|| "connecting...".to_string())
     };
+    // The app root carries the theme so CSS can force the palette (System
+    // leaves it to the prefers-color-scheme media query).
+    let theme_attr = match st.theme {
+        Theme::System => "system",
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    };
+    // The theme choices for the settings modal, in order.
+    let theme_options = [
+        (Theme::System, "System"),
+        (Theme::Light, "Light"),
+        (Theme::Dark, "Dark"),
+    ];
     // Owned copy for the Send handler: event handlers must be 'static, so they
     // capture values, not references into this render's snapshot.
     let send_channel = st.selected_channel;
 
     rsx! {
-        div { class: "app",
+        div { class: "app", "data-theme": theme_attr,
             // Server list (leftmost column).
             nav { class: "servers",
                 for (id, name) in servers {
@@ -1147,8 +1166,31 @@ fn app() -> Element {
             if profile_open() {
                 div { class: "modal-overlay",
                     div { class: "modal",
-                        p { class: "modal-title", "Your profile" }
-                        p { class: "recovery-label", "Display handle on {selected_server_name}:" }
+                        p { class: "modal-title", "Settings" }
+                        p { class: "recovery-label", "Appearance" }
+                        div { class: "theme-options",
+                            for (value, label) in theme_options {
+                                button {
+                                    class: if st.theme == value {
+                                        "theme-option active"
+                                    } else {
+                                        "theme-option"
+                                    },
+                                    onclick: move |_| {
+                                        // Apply immediately and persist; the
+                                        // app root's data-theme follows.
+                                        state.write().theme = value;
+                                        let _ = save_settings(&Settings { theme: value });
+                                    },
+                                    "{label}"
+                                }
+                            }
+                        }
+                        p { class: "recovery-label", "Profile" }
+                        p {
+                            class: "recovery-label",
+                            "Display handle on {selected_server_name}:"
+                        }
                         input {
                             class: "join-input",
                             value: "{profile_handle}",

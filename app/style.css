@@ -36,6 +36,62 @@
     }
 }
 
+/* An explicit theme choice on the app root overrides the inherited palette.
+   System (the default) leaves it to the prefers-color-scheme query above. The
+   app's children fill the viewport, so scoping the override to the app root
+   themes everything visible. */
+.app[data-theme="light"] {
+    --rail-bg: #e3e5e8;
+    --panel-bg: #f2f3f5;
+    --chat-bg: #ffffff;
+    --server-bg: #ffffff;
+    --hover-bg: #e0e1e4;
+    --active-bg: #dcdee1;
+    --draft-bg: #ebedef;
+    --text: #2e3338;
+    --text-strong: #060607;
+    --text-muted: #5c5e66;
+    --accent: #5865f2;
+    --accent-hover: #4752c4;
+}
+
+.app[data-theme="dark"] {
+    --rail-bg: #1e1f22;
+    --panel-bg: #2b2d31;
+    --chat-bg: #313338;
+    --server-bg: #313338;
+    --hover-bg: #35373c;
+    --active-bg: #3f4147;
+    --draft-bg: #383a40;
+    --text: #dbdee1;
+    --text-strong: #ffffff;
+    --text-muted: #949ba4;
+    --accent: #5865f2;
+    --accent-hover: #4752c4;
+    --on-accent: #ffffff;
+}
+
+.theme-options {
+    display: flex;
+    gap: 8px;
+}
+
+.theme-option {
+    padding: 6px 12px;
+    border-radius: 4px;
+    border: 1px solid var(--text-muted);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+}
+
+.theme-option.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+}
+
 * {
     box-sizing: border-box;
     margin: 0;
