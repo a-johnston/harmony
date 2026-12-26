@@ -80,7 +80,8 @@ variants). Everything below those lines is target-agnostic.
 2. The handshake proves device-key possession (challenge → signature), folds
    the presented identity chain against stored history, resolves the device
    to a user, and pushes the initial state: `AuthOk`, `IdentityState`,
-   `SyncSummary`, `HandlesReceived` ([protocol.md](protocol.md)).
+   `SyncSummary`, `HandlesReceived`, and — when a relay is configured —
+   `TurnServers` ([protocol.md](protocol.md)).
 3. The dispatch loop serves RPCs: each is permission-gated, executed against
    SQLite (`db`), and acked to the requester with its `request_id`. State
    mutations are then delivered: public events fan out to every subscriber

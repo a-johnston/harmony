@@ -2,7 +2,8 @@
 
 Possible future extensions, tracked for context but neither scheduled nor
 committed. These surfaced during design and implementation discussion; they are
-ideas worth keeping, not plans. Promote one here into `PLAN.md` when it's time.
+ideas worth keeping, not plans. Promote one here into
+[docs/roadmap.md](docs/roadmap.md) when it's time.
 
 ## Bridged video (relay mode)
 
