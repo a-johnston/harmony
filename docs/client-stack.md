@@ -94,6 +94,10 @@ with zero front-end involvement.
 - **Server registry** (`registry.rs`): the client-side list of joined
   servers — each entry an id (handed out in join order), a name, and an
   address. Persisted alongside the device.
+- **Settings** (`settings.rs`): user-configurable app preferences — for now
+  the colour theme — persisted the same way as the device and registry. A
+  corrupt or unreadable blob falls back to defaults rather than bricking the
+  launch, since settings are non-critical.
 - **Recovery blobs** (`crypto::secret_box`): the portable, optionally
   passphrase-sealed export of a device for restoring it elsewhere
   ([identity.md](identity.md) → Where it lives). Import saves the device;

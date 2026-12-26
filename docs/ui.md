@@ -60,6 +60,9 @@ success ([protocol.md](protocol.md) → True state).
 - **Server rail** — the joined servers as initial-name tiles; the selected
   server is highlighted. A "+" opens the join-server flow (name + address →
   registry add → connect → select), and a key button opens device recovery.
+  With no server joined yet the rail shows only the action buttons and the
+  status line invites adding one with "+" — the client seeds no server of its
+  own.
 - **Channel list** — the selected server's channels, community channels on
   top and a "Direct messages" section below; DM channels are labeled with
   the peer's display handle ("DM with …"). Selecting a channel loads its
@@ -72,8 +75,9 @@ success ([protocol.md](protocol.md) → True state).
   selected: a join/leave control and the member list. Joining is confirmed by
   the membership broadcast; errors (mic denied, join rejected) show here.
   See [voice-and-video.md](voice-and-video.md).
-- **Profile modal** (⚙) — set this device's display handle on the selected
-  server.
+- **Settings modal** (⚙) — an "Appearance" section (theme: System / Light /
+  Dark, applied immediately and persisted) above the "Profile" section (set
+  this device's display handle on the selected server).
 - **Device recovery modal** (🔑) — export the device as a recovery blob
   (optionally passphrase-sealed) or import one; import saves the device and
   takes effect on reload (live re-identity is planned work —
@@ -90,9 +94,11 @@ Handles need not be unique — they are display names, not identifiers
 ## Theming
 
 Hand-rolled CSS (no framework): a `:root` dark palette with a
-`prefers-color-scheme: light` override, applied per device. Layout is plain
-CSS grid/flex; the hidden per-peer voice audio elements are styled out of
-flow ([voice-and-video.md](voice-and-video.md)).
+`prefers-color-scheme: light` override for the System default. The settings
+modal's Appearance section forces Light or Dark; the choice is persisted (the
+settings store) and carried on the app root as `data-theme`, which CSS uses to
+override the palette. Layout is plain CSS grid/flex; the per-peer video tiles
+are styled into a grid ([voice-and-video.md](voice-and-video.md)).
 
 ## Verification
 

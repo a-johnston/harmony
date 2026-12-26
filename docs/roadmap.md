@@ -11,9 +11,9 @@ actually taken and is stale.
 ## Near-term, in the agreed order
 
 1. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
-   exists in `client-lib` but has no front end); a settings surface; live
-   re-identity after importing a recovery device (today it takes effect on
-   reload); TURN for hard-NAT peers.
+   exists in `client-lib` but has no front end); live re-identity after
+   importing a recovery device (today it takes effect on reload); TURN for
+   hard-NAT peers.
 
 ## Open questions
 
