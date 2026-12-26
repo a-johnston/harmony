@@ -115,27 +115,59 @@ mod desktop {
         pub fn server_ids(&self) -> impl Iterator<Item = ServerEntryId> + '_ {
             self.conns.keys().copied()
         }
+
+        /// Voice media is browser-native WebRTC for now; the desktop twin has
+        /// no webview WebRTC path yet, so starting one reports why.
+        pub async fn start_voice(
+            &mut self,
+            _sid: ServerEntryId,
+            _channel_id: harmony_protocol::ChannelId,
+        ) -> Result<()> {
+            Err(anyhow!("voice is web-only for now"))
+        }
+
+        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
+        pub fn stop_voice(&mut self, _sid: ServerEntryId) {}
+
+        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
+        pub fn voice_member_joined(&mut self, _sid: ServerEntryId, _peer: UserId) {}
+
+        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
+        pub fn voice_member_left(&mut self, _sid: ServerEntryId, _peer: UserId) {}
+
+        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
+        pub fn route_voice_signal(
+            &mut self,
+            _sid: ServerEntryId,
+            _from: UserId,
+            _payload: &harmony_protocol::SignalPayload,
+        ) {
+        }
     }
 }
 
 #[cfg(feature = "wasm")]
 mod wasm {
     use crate::registry::{JoinedServer, ServerEntryId, ServerRegistry};
+    use crate::voice::VoiceSession;
+    use crate::WebConnection;
     use anyhow::{anyhow, Context, Result};
     use futures_channel::mpsc;
     use futures_util::StreamExt;
     use harmony_client_lib::{ConnectionEvent, Device};
-    use harmony_protocol::UserId;
+    use harmony_protocol::{ChannelId, SignalPayload, UserId};
     use std::collections::HashMap;
+    use std::rc::Rc;
     use wasm_bindgen_futures::spawn_local;
-
-    use crate::WebConnection;
 
     /// A client connected to every server in a [`ServerRegistry`], always-on.
     pub struct ServerPool {
         conns: HashMap<ServerEntryId, WebConnection>,
         event_rx: mpsc::UnboundedReceiver<(ServerEntryId, ConnectionEvent)>,
         event_tx: mpsc::UnboundedSender<(ServerEntryId, ConnectionEvent)>,
+        /// One browser-native WebRTC voice session per server (see
+        /// [`start_voice`](Self::start_voice)).
+        voice: HashMap<ServerEntryId, VoiceSession>,
     }
 
     impl ServerPool {
@@ -150,6 +182,7 @@ mod wasm {
                 conns: HashMap::new(),
                 event_rx,
                 event_tx,
+                voice: HashMap::new(),
             };
             for srv in registry.list() {
                 pool.connect_one(srv, &device).await?;
@@ -209,6 +242,88 @@ mod wasm {
         /// The ids of the connected servers.
         pub fn server_ids(&self) -> impl Iterator<Item = ServerEntryId> + '_ {
             self.conns.keys().copied()
+        }
+
+        /// Start a voice session on server `sid`: capture the microphone and
+        /// connect to every member of `channel_id`. Signaling routes back
+        /// through the connection's signal relay via a cloneable handle, so the
+        /// session can live beside the connection in the pool.
+        pub async fn start_voice(
+            &mut self,
+            sid: ServerEntryId,
+            channel_id: ChannelId,
+        ) -> Result<()> {
+            let self_id = self
+                .conns
+                .get(&sid)
+                .map(|c| c.user_id())
+                .ok_or_else(|| anyhow!("no connection for server {sid}"))?;
+            let handle = self
+                .conns
+                .get(&sid)
+                .map(|c| c.signal_handle())
+                .ok_or_else(|| anyhow!("no connection for server {sid}"))?;
+            // A failed member fetch leaves an empty mesh; later joins still
+            // arrive as broadcasts and connect.
+            let members = self
+                .conns
+                .get(&sid)
+                .ok_or_else(|| anyhow!("no connection for server {sid}"))?
+                .voice_members(channel_id)
+                .await
+                .unwrap_or_default();
+            let mut session = VoiceSession::new(
+                self_id,
+                Rc::new(move |peer, payload| {
+                    let _ = handle.signal_now(channel_id, peer, payload);
+                }),
+            )
+            .await?;
+            for peer in members {
+                let _ = session.add_peer(peer);
+            }
+            // Offers for the initial mesh. The SDP flow runs in JS-land
+            // callbacks (see voice.rs), so this needs no awaiting.
+            session.start_offers();
+            self.voice.insert(sid, session);
+            Ok(())
+        }
+
+        /// Leave the voice channel on `sid`: dropping the session closes every
+        /// peer connection and playback element.
+        pub fn stop_voice(&mut self, sid: ServerEntryId) {
+            self.voice.remove(&sid);
+        }
+
+        /// Fold a voice membership change into `sid`'s session (a no-op when
+        /// the server has no session running). A newly joined peer that this
+        /// side owns the offer for gets one immediately.
+        pub fn voice_member_joined(&mut self, sid: ServerEntryId, peer: UserId) {
+            if let Some(session) = self.voice.get_mut(&sid) {
+                if session.add_peer(peer).is_ok() {
+                    session.offer_for(peer);
+                }
+            }
+        }
+
+        /// As [`voice_member_joined`](Self::voice_member_joined), for departures.
+        pub fn voice_member_left(&mut self, sid: ServerEntryId, peer: UserId) {
+            if let Some(session) = self.voice.get_mut(&sid) {
+                session.remove_peer(peer);
+            }
+        }
+
+        /// Route a relayed signal into `sid`'s session. The SDP flow runs in
+        /// JS-land callbacks (see voice.rs), so this is synchronous.
+        pub fn route_voice_signal(
+            &mut self,
+            sid: ServerEntryId,
+            from: UserId,
+            payload: &SignalPayload,
+        ) {
+            if let Some(session) = self.voice.get_mut(&sid) {
+                let _ = session.handle_signal(from, payload);
+            }
         }
     }
 }

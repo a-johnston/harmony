@@ -189,6 +189,12 @@ body {
     background: var(--hover-bg);
 }
 
+/* Per-peer remote-audio playback elements, appended by the WebRTC voice
+   session (wasm); hidden — playback is what matters. */
+.voice-peer-audio {
+    display: none;
+}
+
 .channel,
 .refresh {
     text-align: left;

@@ -117,6 +117,33 @@ pub struct WebConnection {
     dm_keys: Mutex<HashMap<UserId, Vec<u8>>>,
 }
 
+/// A cheap, cloneable handle for firing signals — usable from WebRTC
+/// callbacks that outlive the connection's borrow. The command channel is
+/// unbounded, so firing is synchronous, matching fire-and-forget
+/// [`WebConnection::signal`].
+#[derive(Clone)]
+pub struct SignalHandle {
+    tx: mpsc::UnboundedSender<Command>,
+}
+
+impl SignalHandle {
+    /// Fire a signal at `target` on `channel_id` without waiting.
+    pub fn signal_now(
+        &self,
+        channel_id: ChannelId,
+        target: UserId,
+        payload: SignalPayload,
+    ) -> Result<()> {
+        self.tx
+            .unbounded_send(Command::Signal {
+                channel_id,
+                target,
+                payload,
+            })
+            .map_err(|_| anyhow!("connection closed"))
+    }
+}
+
 impl WebConnection {
     /// Connect to the server at `url` (e.g. `wss://host/ws`) and run the
     /// handshake for `device`.
@@ -527,6 +554,14 @@ impl WebConnection {
     /// Ask to leave a voice channel. Confirmed by the `VoiceMemberLeft` push.
     pub async fn voice_leave(&self, channel_id: ChannelId) -> Result<()> {
         self.fire(Command::VoiceLeave { channel_id }).await
+    }
+
+    /// A cloneable handle for firing signals from outside the connection's
+    /// borrow — WebRTC voice callbacks route their SDP/ICE through it.
+    pub fn signal_handle(&self) -> SignalHandle {
+        SignalHandle {
+            tx: self.cmd_tx.clone(),
+        }
     }
 
     /// Relay a WebRTC signal to another participant (fire-and-forget).

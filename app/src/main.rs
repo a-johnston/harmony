@@ -289,8 +289,14 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
 
 /// Fold a server push into the UI state: a new message extends the history of
 /// the (server, channel) it arrived in, but only if that channel is loaded; the
-/// handle pushes maintain the per-server name map.
-fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut Signal<AppState>) {
+/// handle pushes maintain the per-server name map; voice pushes maintain the
+/// member list and drive the pool's WebRTC session (the confirmed self-join
+/// brings the media up; signals and membership changes route into it).
+async fn route_event(
+    ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>,
+    state: &mut Signal<AppState>,
+    pool: &mut ServerPool,
+) {
     let Ok((server_id, event)) = ev else { return };
     match event {
         ConnectionEvent::MessageReceived(msg) => {
@@ -319,16 +325,31 @@ fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut
             channel_id,
         } => {
             let self_id = state.read().user_id_by_server.get(&server_id).copied();
-            let mut st = state.write();
-            if let Some(v) = st.voice_by_server.get_mut(&server_id) {
-                if v.channel == Some(channel_id) {
-                    if !v.members.contains(&user_id) {
-                        v.members.push(user_id);
+            let confirmed = {
+                let mut st = state.write();
+                let mut confirmed = false;
+                if let Some(v) = st.voice_by_server.get_mut(&server_id) {
+                    if v.channel == Some(channel_id) {
+                        if !v.members.contains(&user_id) {
+                            v.members.push(user_id);
+                        }
+                        // The joiner's own broadcast is the true state that
+                        // drops the spinner (DESIGN.md -> Voice and video) and
+                        // brings up the media session.
+                        if Some(user_id) == self_id && v.joining {
+                            v.joining = false;
+                            confirmed = true;
+                        }
                     }
-                    // The joiner's own broadcast is the true state that drops
-                    // the spinner (DESIGN.md -> Voice and video).
-                    if Some(user_id) == self_id {
-                        v.joining = false;
+                }
+                confirmed
+            };
+            pool.voice_member_joined(server_id, user_id);
+            if confirmed {
+                if let Err(e) = pool.start_voice(server_id, channel_id).await {
+                    let mut st = state.write();
+                    if let Some(v) = st.voice_by_server.get_mut(&server_id) {
+                        v.error = format!("voice failed: {e}");
                     }
                 }
             }
@@ -337,6 +358,7 @@ fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut
             user_id,
             channel_id,
         } => {
+            pool.voice_member_left(server_id, user_id);
             let self_id = state.read().user_id_by_server.get(&server_id).copied();
             let mut st = state.write();
             if let Some(v) = st.voice_by_server.get_mut(&server_id) {
@@ -349,6 +371,11 @@ fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut
                     }
                 }
             }
+        }
+        ConnectionEvent::SignalReceived { from, payload, .. } => {
+            // SDP/ICE for the voice mesh; the pool routes it into the session
+            // (its SDP flow runs in JS-land callbacks — see voice.rs).
+            pool.route_voice_signal(server_id, from, &payload);
         }
         ConnectionEvent::RequestFailed { message, .. } => {
             // A correlated RPC failure normally goes to the call that issued
@@ -560,6 +587,8 @@ async fn handle_command(
                         v.members.clear();
                         v.joining = false;
                     }
+                    // Drop the media session (closing peer connections).
+                    pool.stop_voice(sid);
                 }
             }
         }
@@ -582,7 +611,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
         };
         loop {
             tokio::select! {
-                ev = pool.next_event() => route_event(ev, &mut state),
+                ev = pool.next_event() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;
@@ -611,7 +640,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
             // `futures_util::select!` requires each branch future to be a
             // `FusedFuture`, hence the `.fuse()` calls.
             select! {
-                ev = pool.next_event().fuse() => route_event(ev, &mut state),
+                ev = pool.next_event().fuse() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.next().fuse() => {
                     let Some(cmd) = cmd else { break };
                     handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;

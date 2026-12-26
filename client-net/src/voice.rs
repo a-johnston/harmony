@@ -13,9 +13,24 @@
 //! `web-sys`. The desktop target has no webview-provided WebRTC yet, so the
 //! pool's desktop twin exposes no-op voice methods instead.
 //!
-//! WebRTC callbacks are converted to JS functions with `into_js_value`; the
-//! peer connection holds the reference, so the closure dies with the
-//! connection (no leaked `forget` closures).
+//! Callbacks come in two flavors here:
+//!
+//! * Event handlers (`ontrack`, `onicecandidate`, …) are converted to JS
+//!   functions with `into_js_value`; the peer connection holds the
+//!   reference, so the closure dies with the connection.
+//! * The SDP negotiation (`createOffer` → `setLocalDescription` → emit)
+//!   uses WebRTC's **legacy callback API**, chained entirely in JS-land.
+//!   Awaiting the promise variants from Rust stalls: the promise resolves
+//!   (verified in pure page JS) but the continuation never runs, because
+//!   the wasm task queue under dioxus-web does not reliably re-poll
+//!   futures parked on WebRTC promises. The callback variants fire
+//!   directly on the JS event loop, sidestepping the executor entirely.
+//!   Their boxed closures are leaked with `forget` — bounded (one set per
+//!   negotiation) and freed when the page goes away.
+//!
+//! The mesh has no other observable state from the front end, so key steps
+//! and ICE state changes go to the console — voice failures are otherwise
+//! silent.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -25,7 +40,8 @@ use harmony_protocol::{SdpKind, SignalPayload, UserId};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::{spawn_local, JsFuture};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::console;
 use web_sys::{
     HtmlAudioElement, MediaStream, MediaStreamConstraints, MediaStreamTrack, RtcConfiguration,
     RtcIceCandidateInit, RtcPeerConnection, RtcSdpType, RtcSessionDescription,
@@ -77,6 +93,7 @@ impl VoiceSession {
             .map_err(|e| anyhow!("microphone unavailable: {e:?}"))?
             .dyn_into::<MediaStream>()
             .map_err(|_| anyhow!("media capture did not return a stream"))?;
+        console::log_1(&"voice: microphone captured".into());
         Ok(Self {
             self_id,
             local: stream,
@@ -95,8 +112,8 @@ impl VoiceSession {
         self.peers.keys().copied()
     }
 
-    /// Connect to `peer`: carry the local track, attach playback, and offer
-    /// when this side owns the offer (lower user id).
+    /// Connect to `peer`: carry the local track and attach playback. Offers
+    /// are driven separately ([`offer_for`](Self::offer_for)).
     pub fn add_peer(&mut self, peer: UserId) -> Result<()> {
         if peer == self.self_id || self.peers.contains_key(&peer) {
             return Ok(());
@@ -124,16 +141,27 @@ impl VoiceSession {
             .dyn_into::<MediaStreamTrack>()
         {
             let _sender = pc.add_track(&track, &self.local, &js_sys::Array::new());
+        } else {
+            console::log_1(&"voice: WARNING — no local audio track to add".into());
         }
 
         // Remote audio: a per-peer element, attached when the first track
-        // arrives. Autoplay may need a user gesture — the join click usually
-        // covers it; a stalled element still shows up for diagnostics.
+        // arrives. The element lives in the DOM (hidden) so playback is
+        // JS-inspectable and a future per-peer mute control can find it.
+        // Autoplay may need a user gesture — the join click usually covers it.
         let audio = HtmlAudioElement::new().map_err(|e| anyhow!("audio element: {e:?}"))?;
         audio.set_autoplay(true);
+        audio.set_class_name("voice-peer-audio");
+        if let Some(body) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.body())
+        {
+            let _ = body.append_child(&audio);
+        }
         let audio_for_track = audio.clone();
 
         let on_track = Closure::wrap(Box::new(move |event: RtcTrackEvent| {
+            console::log_1(&format!("voice: peer {peer} track arrived").into());
             if let Ok(stream) = event.streams().get(0).dyn_into::<MediaStream>() {
                 audio_for_track.set_src_object(Some(&stream));
                 let _ = audio_for_track.play();
@@ -165,103 +193,179 @@ impl VoiceSession {
         .map_err(|_| anyhow!("onicecandidate callback"))?;
         pc.set_onicecandidate(Some(&on_ice));
 
-        self.peers.insert(peer, Peer { pc, audio });
+        // Connection-state diagnostics: the mesh has no other observable
+        // state from the front end.
+        let state_pc = pc.clone();
+        let state_cb = Closure::wrap(Box::new(move || {
+            console::log_1(
+                &format!(
+                    "voice: peer {peer} ice: {:?}",
+                    state_pc.ice_connection_state()
+                )
+                .into(),
+            );
+        }) as Box<dyn FnMut()>);
+        pc.set_oniceconnectionstatechange(Some(state_cb.as_ref().unchecked_ref()));
+        state_cb.forget();
 
-        // Deterministic glare avoidance: the lower id offers.
-        if self.self_id < peer {
-            self.create_offer(peer);
-        }
+        self.peers.insert(peer, Peer { pc, audio });
+        console::log_1(&format!("voice: peer {peer} mesh set up").into());
         Ok(())
     }
 
-    /// Create an offer for `peer` and send it once the local description is
-    /// set. Runs on the wasm executor; failures are silent (the peer's ICE
-    /// timeout surfaces the problem).
-    fn create_offer(&self, peer: UserId) {
+    /// Create and send the offer for `peer` when this side owns it (lower
+    /// user id).
+    pub fn offer_for(&self, peer: UserId) {
+        if self.self_id >= peer || !self.peers.contains_key(&peer) {
+            return;
+        }
         let Some(p) = self.peers.get(&peer) else {
             return;
         };
-        let pc = p.pc.clone();
-        let on_signal = Rc::clone(&self.on_signal);
-        spawn_local(async move {
-            let Ok(desc) = JsFuture::from(pc.create_offer()).await else {
-                return;
-            };
-            let Some(desc) = desc.dyn_ref::<RtcSessionDescription>() else {
-                return;
-            };
+        console::log_1(&format!("voice: offering to {peer}").into());
+        Self::offer_peer(p.pc.clone(), peer, Rc::clone(&self.on_signal));
+    }
+
+    /// Offer for every peer this side owns (the initial mesh after a join).
+    pub fn start_offers(&self) {
+        let peers: Vec<UserId> = self.peers.keys().copied().collect();
+        for peer in peers {
+            self.offer_for(peer);
+        }
+    }
+
+    /// The offer flow, chained in legacy JS callbacks: `createOffer` →
+    /// `setLocalDescription` → emit the SDP. See the module docs for why
+    /// this avoids the promise-await path.
+    fn offer_peer(pc: RtcPeerConnection, peer: UserId, on_signal: SignalSend) {
+        let ok_pc = pc.clone();
+        let ok = Closure::wrap(Box::new(move |desc: RtcSessionDescription| {
             let sdp = desc.sdp();
             let init = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
             init.set_sdp(&sdp);
-            if JsFuture::from(pc.set_local_description(&init))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            on_signal(
-                peer,
-                SignalPayload::Sdp {
-                    kind: SdpKind::Offer,
-                    sdp,
-                },
+            let done_pc = ok_pc.clone();
+            let done_signal = Rc::clone(&on_signal);
+            let done = Closure::wrap(Box::new(move || {
+                console::log_1(&format!("voice: offer sent to {peer}").into());
+                done_signal(
+                    peer,
+                    SignalPayload::Sdp {
+                        kind: SdpKind::Offer,
+                        // FnMut: the SDP rides by clone (the callback fires once).
+                        sdp: sdp.clone(),
+                    },
+                );
+            }) as Box<dyn FnMut()>);
+            let fail = Closure::wrap(Box::new(move |e: JsValue| {
+                console::log_1(&format!("voice: set_local(offer) failed for {peer}: {e:?}").into());
+            }) as Box<dyn FnMut(JsValue)>);
+            // The dropped promise is fine: the callbacks carry the outcome.
+            let _ = done_pc.set_local_description_with_success_callback_and_failure_callback(
+                &init,
+                done.as_ref().unchecked_ref(),
+                fail.as_ref().unchecked_ref(),
             );
-        });
+            done.forget();
+            fail.forget();
+        }) as Box<dyn FnMut(RtcSessionDescription)>);
+        let fail = Closure::wrap(Box::new(move |e: JsValue| {
+            console::log_1(&format!("voice: create_offer failed for {peer}: {e:?}").into());
+        }) as Box<dyn FnMut(JsValue)>);
+        let _ = pc.create_offer_with_callback_and_failure_callback(
+            ok.as_ref().unchecked_ref(),
+            fail.as_ref().unchecked_ref(),
+        );
+        ok.forget();
+        fail.forget();
+    }
+
+    /// The answer flow for a received offer: `createAnswer` →
+    /// `setLocalDescription` → emit the SDP. Legacy callbacks throughout
+    /// (see [`offer_peer`](Self::offer_peer)).
+    fn answer_offer(pc: RtcPeerConnection, peer: UserId, on_signal: SignalSend) {
+        let ok_pc = pc.clone();
+        let ok = Closure::wrap(Box::new(move |desc: RtcSessionDescription| {
+            let answer = desc.sdp();
+            let init = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
+            init.set_sdp(&answer);
+            let done_pc = ok_pc.clone();
+            let done_signal = Rc::clone(&on_signal);
+            let done = Closure::wrap(Box::new(move || {
+                console::log_1(&format!("voice: answer sent to {peer}").into());
+                done_signal(
+                    peer,
+                    SignalPayload::Sdp {
+                        kind: SdpKind::Answer,
+                        // FnMut: the SDP rides by clone (the callback fires once).
+                        sdp: answer.clone(),
+                    },
+                );
+            }) as Box<dyn FnMut()>);
+            let fail = Closure::wrap(Box::new(move |e: JsValue| {
+                console::log_1(
+                    &format!("voice: set_local(answer) failed for {peer}: {e:?}").into(),
+                );
+            }) as Box<dyn FnMut(JsValue)>);
+            // The dropped promise is fine: the callbacks carry the outcome.
+            let _ = done_pc.set_local_description_with_success_callback_and_failure_callback(
+                &init,
+                done.as_ref().unchecked_ref(),
+                fail.as_ref().unchecked_ref(),
+            );
+            done.forget();
+            fail.forget();
+        }) as Box<dyn FnMut(RtcSessionDescription)>);
+        let fail = Closure::wrap(Box::new(move |e: JsValue| {
+            console::log_1(&format!("voice: create_answer failed for {peer}: {e:?}").into());
+        }) as Box<dyn FnMut(JsValue)>);
+        let _ = pc.create_answer_with_success_callback_and_failure_callback(
+            ok.as_ref().unchecked_ref(),
+            fail.as_ref().unchecked_ref(),
+        );
+        ok.forget();
+        fail.forget();
     }
 
     /// Handle a signal from `peer`: an answer completes our offer, an offer
     /// gets answered, and candidates are added as they trickle in. Signals
     /// from unknown peers (left before the signal arrived) are ignored.
-    pub fn handle_signal(&mut self, peer: UserId, payload: &SignalPayload) -> Result<()> {
+    pub fn handle_signal(&self, peer: UserId, payload: &SignalPayload) -> Result<()> {
         let Some(p) = self.peers.get(&peer) else {
+            console::log_1(&format!("voice: signal from unknown peer {peer}").into());
             return Ok(());
         };
         let pc = p.pc.clone();
         match payload {
             SignalPayload::Sdp { kind, sdp } => {
-                let on_signal = Rc::clone(&self.on_signal);
-                let sdp = sdp.clone();
+                console::log_1(&format!("voice: signal from {peer}: sdp {kind:?}").into());
                 let is_offer = *kind == SdpKind::Offer;
-                spawn_local(async move {
-                    let init = RtcSessionDescriptionInit::new(if is_offer {
-                        RtcSdpType::Offer
-                    } else {
-                        RtcSdpType::Answer
-                    });
-                    init.set_sdp(&sdp);
-                    if JsFuture::from(pc.set_remote_description(&init))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    if !is_offer {
-                        return;
-                    }
-                    // An offer: answer it and send the answer back.
-                    let Ok(desc) = JsFuture::from(pc.create_answer()).await else {
-                        return;
-                    };
-                    let Some(desc) = desc.dyn_ref::<RtcSessionDescription>() else {
-                        return;
-                    };
-                    let answer = desc.sdp();
-                    let init = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
-                    init.set_sdp(&answer);
-                    if JsFuture::from(pc.set_local_description(&init))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    on_signal(
-                        peer,
-                        SignalPayload::Sdp {
-                            kind: SdpKind::Answer,
-                            sdp: answer,
-                        },
-                    );
+                let init = RtcSessionDescriptionInit::new(if is_offer {
+                    RtcSdpType::Offer
+                } else {
+                    RtcSdpType::Answer
                 });
+                init.set_sdp(sdp);
+                let ok_pc = pc.clone();
+                let on_signal = Rc::clone(&self.on_signal);
+                let ok = Closure::wrap(Box::new(move || {
+                    if is_offer {
+                        // FnMut: the negotiation pieces ride by clone (the
+                        // callback fires once per setRemoteDescription).
+                        Self::answer_offer(ok_pc.clone(), peer, Rc::clone(&on_signal));
+                    } else {
+                        console::log_1(&format!("voice: answer applied for {peer}").into());
+                    }
+                }) as Box<dyn FnMut()>);
+                let fail = Closure::wrap(Box::new(move |e: JsValue| {
+                    console::log_1(&format!("voice: set_remote failed for {peer}: {e:?}").into());
+                }) as Box<dyn FnMut(JsValue)>);
+                let _ = pc.set_remote_description_with_success_callback_and_failure_callback(
+                    &init,
+                    ok.as_ref().unchecked_ref(),
+                    fail.as_ref().unchecked_ref(),
+                );
+                ok.forget();
+                fail.forget();
             }
             SignalPayload::IceCandidate {
                 candidate,
@@ -283,6 +387,24 @@ impl VoiceSession {
     pub fn remove_peer(&mut self, peer: UserId) {
         if let Some(p) = self.peers.remove(&peer) {
             p.pc.close();
+            Self::remove_audio(&p.audio);
+        }
+    }
+
+    fn remove_audio(audio: &HtmlAudioElement) {
+        if let Some(parent) = audio.parent_node() {
+            let _ = parent.remove_child(audio);
+        }
+    }
+}
+
+impl Drop for VoiceSession {
+    /// Closing the session closes every peer connection and removes its
+    /// playback elements from the DOM.
+    fn drop(&mut self) {
+        for p in self.peers.values() {
+            p.pc.close();
+            Self::remove_audio(&p.audio);
         }
     }
 }
