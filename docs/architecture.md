@@ -126,9 +126,10 @@ sender's device (ML-KEM encapsulation to the recipient's published DM key,
 authenticated by the device's ML-DSA key, then ChaCha20-Poly1305), and the
 event is delivered only to the two participants rather than broadcast. The
 recipient's `Connection` opens it on arrival using the cached receive
-agreement. The sender's own echo opens under the cached *send* agreement,
-because the sender cannot re-derive the encapsulated secret
-([messaging.md](messaging.md)).
+agreement. The sender cannot re-derive the encapsulated secret, so the first
+send also wraps the shared secret to the sender's own DM key (a hidden
+`SelfAgreement` message); the sender's devices recover it and open their own
+echo under that *send* agreement ([messaging.md](messaging.md)).
 
 ## Testing strategy
 

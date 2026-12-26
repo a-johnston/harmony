@@ -111,23 +111,17 @@ device holding the DM secret can open past messages by recovering the
 agreement from history (the client processes history in a first pass for
 agreements, then a second for content).
 
-**The sender's echo.** The sender's own device cannot re-derive the
+**The sender's side.** The sender's own device cannot re-derive the
 encapsulated secret (decapsulation needs the recipient's secret), so the
-sender's client caches the agreement it established under a *send*
-agreement, and its own echo — live and in history — opens under that cached
-agreement. Key agreements themselves stay hidden from the front end either
-way.
-
-**A new device on the sender's side (limitation).** The send agreement is
-cached on the device that sent the message. A device paired later — a second
-phone, a restored device — did not take part in that encapsulation and cannot
-recover it from history, because re-deriving the shared secret needs the
-*recipient's* secret, which the sender's devices do not hold. A sender's new
-device therefore cannot decrypt its own past dm messages. The recipient's side
-has no such limit: any of the recipient's devices holds the DM secret and
-recovers the agreement from history. Closing this — sharing send agreements
-across a user's devices at pairing/sync, or a self-directed key agreement — is
-future work; see [roadmap.md](roadmap.md).
+first send in a channel also wraps the shared secret to the *sender's own*
+DM key and emits it as a `SelfAgreement` envelope — another ordinary, hidden
+history message riding along with the key agreement. Every one of the
+sender's devices holds the same DM secret, so each recovers the self-wrap
+when it loads the channel, and its own echo — live and in history — opens
+under that recovered (or locally cached) *send* agreement. A sender's newly
+paired or restored device can therefore read the dm messages the user sent,
+just as any of the recipient's devices recovers the agreement from history.
+Key agreements and self-wraps themselves stay hidden from the front end.
 
 **What the server sees.** Ciphertext only, plus channel membership metadata.
 The operator can route and store DMs but cannot read them; DM content cannot

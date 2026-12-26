@@ -14,14 +14,6 @@ actually taken and is stale.
   the native `webrtc-rs` path is dormant (its crypto backends do not support
   wasm, and it was never wired into the app). Whether desktop voice is worth
   a native WebRTC integration, or stays web-only, is an open decision.
-- **DM history on a sender's new device.** A sender's device paired later
-  cannot decrypt its own past dm messages: the send agreement is an
-  encapsulation to the *recipient's* key, and re-deriving the shared secret
-  needs the recipient's secret (see [messaging.md](messaging.md)). The
-  recipient's side works — any of their devices recovers the agreement from
-  history. Closing the sender side (sharing send agreements across a user's
-  devices at pairing/sync, or a self-directed key agreement) is an open
-  design question.
 - **DM attachments.** The design calls for DM attachments encrypted before
   storage and channel attachments server-readable, gated by role and max
   filesize; the attachment path is not built yet.
