@@ -118,6 +118,17 @@ agreement, and its own echo — live and in history — opens under that cached
 agreement. Key agreements themselves stay hidden from the front end either
 way.
 
+**A new device on the sender's side (limitation).** The send agreement is
+cached on the device that sent the message. A device paired later — a second
+phone, a restored device — did not take part in that encapsulation and cannot
+recover it from history, because re-deriving the shared secret needs the
+*recipient's* secret, which the sender's devices do not hold. A sender's new
+device therefore cannot decrypt its own past dm messages. The recipient's side
+has no such limit: any of the recipient's devices holds the DM secret and
+recovers the agreement from history. Closing this — sharing send agreements
+across a user's devices at pairing/sync, or a self-directed key agreement — is
+future work; see [roadmap.md](roadmap.md).
+
 **What the server sees.** Ciphertext only, plus channel membership metadata.
 The operator can route and store DMs but cannot read them; DM content cannot
 be moderated (users block or report the *person*).

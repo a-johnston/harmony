@@ -10,12 +10,7 @@ actually taken and is stale.
 
 ## Near-term, in the agreed order
 
-1. **M5 leftovers.** Desktop socket-read lost-wake hardening; the voice
-   pending-request-id leak; fresh-client DM history behavior (key agreements
-   ride with channel history and are recovered on fetch — verify the
-   end-to-end behavior for a device that pairs in mid-conversation).
-
-2. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
+1. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
    exists in `client-lib` but has no front end); a settings surface; live
    re-identity after importing a recovery device (today it takes effect on
    reload); TURN for hard-NAT peers.
@@ -26,6 +21,14 @@ actually taken and is stale.
   the native `webrtc-rs` path is dormant (its crypto backends do not support
   wasm, and it was never wired into the app). Whether desktop voice is worth
   a native WebRTC integration, or stays web-only, is an open decision.
+- **DM history on a sender's new device.** A sender's device paired later
+  cannot decrypt its own past dm messages: the send agreement is an
+  encapsulation to the *recipient's* key, and re-deriving the shared secret
+  needs the recipient's secret (see [messaging.md](messaging.md)). The
+  recipient's side works — any of their devices recovers the agreement from
+  history. Closing the sender side (sharing send agreements across a user's
+  devices at pairing/sync, or a self-directed key agreement) is an open
+  design question.
 - **DM attachments.** The design calls for DM attachments encrypted before
   storage and channel attachments server-readable, gated by role and max
   filesize; the attachment path is not built yet.
