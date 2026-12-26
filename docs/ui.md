@@ -36,6 +36,8 @@ so many deployments show side by side:
 - `voice_by_server` — per server: the joined voice channel, its member list,
   a `joining` flag, and an error string (one active voice channel at a time)
 - `status` — the connection/setup status line
+- `pairing` — the open pairing wizard's view (role, the blob to copy, the peer
+  fingerprint, a hint, and an error), or `None` when it is closed
 
 The pool task mutates the state; the view reads a snapshot each render.
 
@@ -43,7 +45,8 @@ The pool task mutates the state; the view reads a snapshot each render.
 
 User intents are `UiCommand`s sent over the platform command channel to the
 pool task: `SelectServer`, `SelectChannel`, `Send`, `RefreshChannels`,
-`JoinServer`, `SetHandle`, `OpenDm`, `JoinVoice`, `LeaveVoice`. The pool task
+`JoinServer`, `SetHandle`, `OpenDm`, `JoinVoice`, `LeaveVoice`, and the pairing wizard's `PairingStart`,
+`PairingSubmit`, `PairingProceed`, and `PairingCancel`. The pool task
 owns the pool, applies commands, and folds the merged event stream back into
 `AppState` via an async `route_event` (it takes `&mut ServerPool` because
 voice membership changes drive pool operations — starting/stopping voice
@@ -59,7 +62,7 @@ success ([protocol.md](protocol.md) → True state).
 
 - **Server rail** — the joined servers as initial-name tiles; the selected
   server is highlighted. A "+" opens the join-server flow (name + address →
-  registry add → connect → select), and a key button opens device recovery.
+  registry add → connect → select), a key button opens device recovery, and a link button opens the pairing wizard.
   With no server joined yet the rail shows only the action buttons and the
   status line invites adding one with "+" — the client seeds no server of its
   own.
@@ -82,6 +85,13 @@ success ([protocol.md](protocol.md) → True state).
   (optionally passphrase-sealed) or import one; import saves the device and
   re-identifies live — the pool rebuilds every connection with the new
   identity and re-seeds the state, so no reload is needed.
+- **Pairing modal** (🔗) — the device-pairing wizard. Pick a role — *add a
+  new device* (this device becomes the anchor) or *join an existing account*
+  (this device pairs in) — then pass the three blobs (offer → accept →
+  confirm) to the other device by copy/paste. Each side shows the peer's
+  fingerprint to compare out-of-band; confirming adopts the merged identity
+  chain and the user's DM keypair, so the new device signs as the same user
+  ([identity.md](identity.md) → pairing).
 
 ## Names and labels
 
@@ -105,7 +115,8 @@ are styled into a grid ([voice-and-video.md](voice-and-video.md)).
 The UI is verified in a real browser (Firefox via playwright) against the
 live server and the trunk-served wasm build: multi-server switching, channel
 messaging, handles, DM round-trips (including the E2EE path at rest), the
-voice panel's join/leave/member flows, and the recovery modals. Two operating
+voice panel's join/leave/member flows, the recovery modals, and the pairing
+wizard's offer/accept/confirm exchange. Two operating
 notes learned the hard way: trunk must be launched from `app/` (from the
 workspace root it fails to find the target crate), and dioxus buttons need
 playwright's native click — an injected `element.click()` does not reliably

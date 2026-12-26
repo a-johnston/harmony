@@ -10,8 +10,10 @@ actually taken and is stale.
 
 ## Near-term, in the agreed order
 
-1. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
-   exists in `client-lib` but has no front end); TURN for hard-NAT peers.
+1. **TURN for hard-NAT peers.** Voice and video negotiate with STUN only;
+   peers behind symmetric NATs need a TURN relay to find a path. It needs a
+   config source (relay url, username, credential) and a local coturn to
+   verify against.
 
 ## Open questions
 
