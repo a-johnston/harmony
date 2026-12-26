@@ -61,6 +61,9 @@ enum UiCommand {
     /// Toggle the local camera on the selected server's voice session (the
     /// track stays negotiated; this only stops/starts frames).
     ToggleVideo,
+    /// Apply a newly imported recovery device live: rebuild every connection
+    /// with it instead of waiting for a reload.
+    ReidentifyDevice,
 }
 
 fn channel_label(ch: &ChannelInfo, handles: &HashMap<UserId, String>) -> String {
@@ -137,8 +140,10 @@ fn export_recovery_blob(passphrase: &str) -> anyhow::Result<String> {
     Ok(general_purpose::STANDARD.encode(blob))
 }
 
-/// Import a base64 recovery blob into the device store. The running
-/// connections keep the old identity until the app is reloaded.
+/// Import a base64 recovery blob into the device store. This only persists the
+/// device; applying it is the caller's job — the UI sends
+/// [`UiCommand::ReidentifyDevice`], which rebuilds every connection with the
+/// new identity live.
 fn import_recovery_blob(blob_b64: &str, passphrase: &str) -> anyhow::Result<()> {
     let pass = if passphrase.is_empty() {
         None
@@ -275,6 +280,18 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
             return None;
         }
     };
+    state.write().theme = settings.theme;
+    seed_state(&pool, &registry, state).await;
+    Some((pool, registry, device))
+}
+
+/// Seed the UI state from a freshly connected pool: the server list, status,
+/// selected server, each server's assigned user id, and the selected server's
+/// channels. The per-identity state (channels, messages, handles, voice, user
+/// ids) is cleared first so a re-identity leaves no trace of the previous
+/// identity; the theme is a user preference, not identity, and is left
+/// untouched. Used at bootstrap and after a live re-identity.
+async fn seed_state(pool: &ServerPool, registry: &ServerRegistry, state: &mut Signal<AppState>) {
     {
         let mut st = state.write();
         st.servers = registry.list().to_vec();
@@ -286,7 +303,11 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
             "connected".into()
         };
         st.selected_server = registry.list().first().map(|s| s.id);
-        st.theme = settings.theme;
+        st.channels_by_server.clear();
+        st.messages_by_channel.clear();
+        st.handles_by_server.clear();
+        st.voice_by_server.clear();
+        st.user_id_by_server.clear();
     }
     for srv in registry.list() {
         if let Some(uid) = pool.user_id(srv.id) {
@@ -302,7 +323,37 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
             }
         }
     }
-    Some((pool, registry, device))
+}
+
+/// Apply a newly imported device live: reload it from storage, rebuild every
+/// connection with it, and re-seed the UI state. Returns the new pool and
+/// device for the pool task to take ownership of, or `None` (with the status
+/// set) if the reload or reconnect failed.
+async fn reidentify(
+    registry: &ServerRegistry,
+    state: &mut Signal<AppState>,
+) -> Option<(ServerPool, Device)> {
+    let new_device = match load_device() {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            state.write().status = "re-identify failed: no stored device".into();
+            return None;
+        }
+        Err(e) => {
+            state.write().status = format!("re-identify failed: {e}");
+            return None;
+        }
+    };
+    let new_pool = match ServerPool::connect_all(registry, new_device.clone()).await {
+        Ok(p) => p,
+        Err(e) => {
+            state.write().status = format!("re-identify failed: {e}");
+            return None;
+        }
+    };
+    seed_state(&new_pool, registry, state).await;
+    state.write().status = "device imported — re-identified".into();
+    Some((new_pool, new_device))
 }
 
 /// Fold a server push into the UI state: a new message extends the history of
@@ -648,6 +699,10 @@ async fn handle_command(
                 pool.set_video_enabled(sid, new_on);
             }
         }
+        // Intercepted by the pool task's command loop, which must rebind the
+        // owned pool and device (this function only holds references). Reaching
+        // here means that dispatch was bypassed, so there is nothing to do.
+        UiCommand::ReidentifyDevice => {}
     }
 }
 
@@ -662,7 +717,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // (RefCell-based), and `spawn` runs the future on the current scope's
     // executor without a `Send` bound.
     spawn(async move {
-        let Some((mut pool, mut registry, device)) = bootstrap(&mut state).await else {
+        let Some((mut pool, mut registry, mut device)) = bootstrap(&mut state).await else {
             return;
         };
         loop {
@@ -670,6 +725,18 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
                 ev = pool.next_event() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
+                    if let UiCommand::ReidentifyDevice = cmd {
+                        // A recovery device was imported: rebuild every
+                        // connection with it live, replacing the pool and the
+                        // device future joins use.
+                        if let Some((new_pool, new_device)) =
+                            reidentify(&registry, &mut state).await
+                        {
+                            pool = new_pool;
+                            device = new_device;
+                        }
+                        continue;
+                    }
                     handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;
                 }
             }
@@ -689,7 +756,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // dioxus's `spawn`: no `Send` bound; on wasm it runs on the single-thread
     // executor — the cross-target equivalent of `tokio::spawn`.
     spawn(async move {
-        let Some((mut pool, mut registry, device)) = bootstrap(&mut state).await else {
+        let Some((mut pool, mut registry, mut device)) = bootstrap(&mut state).await else {
             return;
         };
         loop {
@@ -699,6 +766,18 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
                 ev = pool.next_event().fuse() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.next().fuse() => {
                     let Some(cmd) = cmd else { break };
+                    if let UiCommand::ReidentifyDevice = cmd {
+                        // A recovery device was imported: rebuild every
+                        // connection with it live, replacing the pool and the
+                        // device future joins use.
+                        if let Some((new_pool, new_device)) =
+                            reidentify(&registry, &mut state).await
+                        {
+                            pool = new_pool;
+                            device = new_device;
+                        }
+                        continue;
+                    }
                     handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;
                 }
             }
@@ -1140,8 +1219,11 @@ fn app() -> Element {
                                 onclick: move |_| {
                                     match import_recovery_blob(&recovery_in(), &recovery_pass_in()) {
                                         Ok(()) => {
-                                            state.write().status =
-                                                "device imported — reload to apply".into();
+                                            // The device is saved; have the pool task
+                                            // re-identify live (rebuild the connections)
+                                            // instead of waiting for a reload.
+                                            let tx = cmd_tx.read();
+                                            platform::send(&tx, UiCommand::ReidentifyDevice);
                                             recovery_open.set(false);
                                             recovery_in.set(String::new());
                                             recovery_pass_in.set(String::new());
