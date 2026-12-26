@@ -20,7 +20,7 @@ use anyhow::Result;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
-use harmony_protocol::{ChannelId, Event, Frame, UserId};
+use harmony_protocol::{ChannelId, Event, Frame, TurnServer, UserId};
 
 /// Capacity of each connection's signaling channel. Signaling is bursty (an SDP
 /// plus a trickle of ICE candidates); the bound is generous and, if ever hit,
@@ -269,6 +269,9 @@ pub struct AppState {
     pub dm_router: DmRouter,
     /// Registry of live voice-channel memberships.
     pub voice: VoiceChannels,
+    /// The deployment's TURN relay servers, pushed to clients on connect so
+    /// hard-NAT peers can relay media. Empty when the deployment has no TURN.
+    pub turn_servers: Vec<TurnServer>,
 }
 
 impl AppState {
@@ -280,6 +283,7 @@ impl AppState {
             signals: Signals::default(),
             dm_router: DmRouter::default(),
             voice: VoiceChannels::default(),
+            turn_servers: Vec::new(),
         }
     }
 }

@@ -351,6 +351,14 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
         Vec::new()
     };
     sink.send(bin(&Frame::HandlesReceived { handles })).await?;
+    // The deployment's TURN relay servers, so hard-NAT peers can relay media.
+    // Sent only when configured; otherwise clients stay on STUN.
+    if !state.turn_servers.is_empty() {
+        sink.send(bin(&Frame::TurnServers {
+            servers: state.turn_servers.clone(),
+        }))
+        .await?;
+    }
 
     // ---- message loop ----
     let mut rate = RateLimiter::new();
