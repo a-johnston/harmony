@@ -64,6 +64,10 @@ pub(crate) fn correlated_request_id(event: &ConnectionEvent) -> Option<RequestId
 mod desktop;
 #[cfg(feature = "wasm")]
 mod wasm;
+// Browser-native WebRTC voice (wasm only; the desktop twin has no webview
+// WebRTC yet).
+#[cfg(feature = "wasm")]
+mod voice;
 // The file-based pairing exchange needs a filesystem, so it is native-only.
 #[cfg(not(target_arch = "wasm32"))]
 mod pairing;
@@ -81,5 +85,7 @@ pub use pairing::{read_blob, write_blob, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB};
 pub use pool::ServerPool;
 pub use registry::{JoinedServer, ServerEntryId, ServerRegistry};
 pub use store::{load_device, load_or_create_device, load_registry, save_device, save_registry};
+#[cfg(feature = "wasm")]
+pub use voice::VoiceSession;
 #[cfg(feature = "wasm")]
 pub use wasm::WebConnection;
