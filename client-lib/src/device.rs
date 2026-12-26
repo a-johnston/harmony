@@ -29,6 +29,11 @@ pub struct Device {
     /// transfers), in the order they were recorded, not including the genesis.
     /// Presented to the server as the device's identity chain on connect.
     history: Vec<IdentityEvent>,
+    /// The chain this device presents to the server, set after a pairing. For an
+    /// unpaired device this is `None` and the device presents its own genesis
+    /// chain; after pairing it is the full merged history (base chain first), in
+    /// the order the fold accepts, so the device resolves to the user it joined.
+    presentation: Option<Vec<IdentityEvent>>,
     /// The device's DM key pair (ML-KEM-768). The public half is published to
     /// the keyserver so others can encrypt DMs to this user; the secret half
     /// recovers DM key agreements so this device can read them.
@@ -167,12 +172,31 @@ impl Device {
     pub fn record_event(&mut self, event: &IdentityEvent) {
         self.head = event.event_hash();
         self.history.push(event.clone());
+        // If this device presents a merged history, keep it in step so a later
+        // event (an un-pair, say) stays part of what is presented.
+        if let Some(chain) = &mut self.presentation {
+            chain.push(event.clone());
+        }
+    }
+
+    /// After a pairing completes, adopt the merged identity chain (from
+    /// [`crate::pairing::PairingSession::merged_chain`]) as what this device
+    /// presents. The head becomes the merged chain's last event, so later commits
+    /// chain off it.
+    pub fn set_presentation_chain(&mut self, chain: Vec<IdentityEvent>) {
+        if let Some(last) = chain.last() {
+            self.head = last.event_hash();
+        }
+        self.presentation = Some(chain);
     }
 
     /// The device's full identity chain: its genesis followed by its recorded
     /// events, in order. This is what the device presents to the server as its
     /// identity chain when it connects.
     pub fn identity_chain(&self) -> Vec<IdentityEvent> {
+        if let Some(chain) = &self.presentation {
+            return chain.clone();
+        }
         let mut chain = Vec::with_capacity(self.history.len() + 1);
         chain.push(self.genesis.clone());
         chain.extend(self.history.iter().cloned());
@@ -193,6 +217,7 @@ impl Device {
             genesis: self.genesis.clone(),
             head: self.head.clone(),
             history: self.history.clone(),
+            presentation: self.presentation.clone(),
             dm_public: self.dm_keypair.public_bytes(),
             dm_secret: self.dm_keypair.secret_bytes(),
         };
@@ -221,6 +246,7 @@ impl Device {
             genesis: persisted.genesis,
             head: persisted.head,
             history: persisted.history,
+            presentation: persisted.presentation,
             dm_keypair: harmony_crypto::dm::DmKeyPair::from_bytes(
                 &persisted.dm_public,
                 &persisted.dm_secret,
@@ -304,6 +330,7 @@ struct PersistedDevice {
     genesis: IdentityEvent,
     head: Vec<u8>,
     history: Vec<IdentityEvent>,
+    presentation: Option<Vec<IdentityEvent>>,
     dm_public: Vec<u8>,
     dm_secret: Vec<u8>,
 }
@@ -332,6 +359,7 @@ pub fn setup_device(secret: &[u8]) -> Device {
         genesis,
         head,
         history: Vec::new(),
+        presentation: None,
         dm_keypair,
     }
 }

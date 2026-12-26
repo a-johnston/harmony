@@ -13,14 +13,18 @@
 //!    pairing.
 //!
 //! After (3) both sides hold the identical, fully co-signed [`IdentityEvent::
-//! Pairing`]. Each side is shown the other's key fingerprint (from `process_*`)
-//! for out-of-band confirmation **before** it signs; the signatures verify key
-//! possession, the fingerprint verifies key identity (MITM protection).
+//! Pairing`] — and because each of the first two messages also carries the
+//! sender's full identity chain, both sides can assemble the merged history the
+//! fold accepts ([`PairingSession::merged_chain`]), so a paired device can
+//! connect and be resolved to the user it joined. Each side is shown the other's
+//! key fingerprint (from `process_*`) for out-of-band confirmation **before** it
+//! signs; the signatures verify key possession, the fingerprint verifies key
+//! identity (MITM protection).
 //!
 //! This module is pure: it produces and consumes byte blobs and never touches a
 //! socket. Moving a blob between the two devices is the front end's job.
 
-use harmony_identity::{DevicePublicKey, EventHash, IdentityEvent, TransferCommitment};
+use harmony_identity::{fold, DevicePublicKey, EventHash, IdentityEvent, TransferCommitment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -65,6 +69,9 @@ pub enum PairingError {
     NotComplete,
     /// The DM keypair enrollment (wrapping or unwrapping) failed.
     DmEnrollment,
+    /// The counterparty's identity chain was malformed, did not fold, did not
+    /// match the head they declared, or was not rooted at their device key.
+    BadPeerChain,
 }
 
 impl std::fmt::Display for PairingError {
@@ -75,6 +82,9 @@ impl std::fmt::Display for PairingError {
             Self::WrongStage => write!(f, "the pairing session was used out of order"),
             Self::NotComplete => write!(f, "the pairing is not complete yet"),
             Self::DmEnrollment => write!(f, "the DM keypair enrollment failed to wrap or unwrap"),
+            Self::BadPeerChain => {
+                write!(f, "the counterparty's identity chain was invalid")
+            }
         }
     }
 }
@@ -90,6 +100,10 @@ struct Offer {
     /// The joiner's ephemeral ML-KEM wrapping public key; the anchor wraps the
     /// user's DM keypair to it so the joiner can be enrolled into the user's DMs.
     dm_wrapping_public: Vec<u8>,
+    /// The joiner's full identity chain (genesis + recorded history). Carried so
+    /// both sides can assemble the merged history the fold accepts; every event
+    /// is public (keys, signatures, hashes), so nothing secret crosses.
+    chain: Vec<IdentityEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +116,10 @@ struct Accept {
     transfer_signature: Vec<u8>,
     /// The user's DM keypair, wrapped to the joiner's wrapping key (enrollment).
     dm_enrollment: crate::dm::DmEnrollment,
+    /// The anchor's full identity chain (genesis + recorded history). Carried so
+    /// the joiner can assemble the merged history the fold accepts; every event
+    /// is public.
+    chain: Vec<IdentityEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +155,28 @@ fn fingerprint(
     hasher.update(device_public);
     hasher.update(transfer_commitment);
     hasher.finalize().to_vec()
+}
+
+/// Verify the counterparty's identity chain before merging it into this device's
+/// history: it must fold on its own, its last event must be the head they
+/// declared, and it must begin with a genesis for the device key they declared.
+/// This binds the chain to the peer and rejects a bogus, truncated, or foreign
+/// history before it is trusted.
+fn verify_peer_chain(
+    chain: &[IdentityEvent],
+    device_public: &DevicePublicKey,
+    head: &EventHash,
+) -> Result<(), PairingError> {
+    fold(chain).map_err(|_| PairingError::BadPeerChain)?;
+    let last = chain.last().ok_or(PairingError::BadPeerChain)?;
+    let last_hash = last.event_hash();
+    if &last_hash != head {
+        return Err(PairingError::BadPeerChain);
+    }
+    match chain.first() {
+        Some(IdentityEvent::Genesis { device_key, .. }) if device_key == device_public => Ok(()),
+        _ => Err(PairingError::BadPeerChain),
+    }
 }
 
 /// The pairing's signing bytes for a given set of parameters. Built through the
@@ -215,6 +255,9 @@ pub struct PairingSession<'d> {
     peer_public: Option<DevicePublicKey>,
     peer_transfer: Option<TransferCommitment>,
     peer_head: Option<EventHash>,
+    /// The counterparty's full identity chain, carried in their offer/accept and
+    /// verified on receipt. Used to assemble the merged history.
+    peer_chain: Option<Vec<IdentityEvent>>,
     root: Option<DevicePublicKey>,
     /// This device's `(device_signature, transfer_signature)` over the pairing.
     my_sigs: Option<(Vec<u8>, Vec<u8>)>,
@@ -251,6 +294,7 @@ impl<'d> PairingSession<'d> {
             peer_public: None,
             peer_transfer: None,
             peer_head: None,
+            peer_chain: None,
             root: None,
             my_sigs: None,
             peer_sigs: None,
@@ -272,6 +316,7 @@ impl<'d> PairingSession<'d> {
             transfer_commitment: self.device.transfer_public().clone(),
             head: self.device.head().clone(),
             dm_wrapping_public: wrapping.public_bytes(),
+            chain: self.device.identity_chain(),
         };
         self.wrapping_keypair = Some(wrapping);
         self.stage = Stage::OfferDone;
@@ -284,6 +329,8 @@ impl<'d> PairingSession<'d> {
     pub fn process_offer(&mut self, blob: &[u8]) -> Result<PeerInfo, PairingError> {
         self.require(Role::Anchor, Stage::Init)?;
         let offer: Offer = open(OFFER_TAG, blob)?;
+        // Verify the joiner's chain before committing to it.
+        verify_peer_chain(&offer.chain, &offer.device_public, &offer.head)?;
         let info = PeerInfo {
             device_public: offer.device_public.clone(),
             fingerprint: fingerprint(&offer.device_public, &offer.transfer_commitment),
@@ -292,6 +339,7 @@ impl<'d> PairingSession<'d> {
         self.peer_public = Some(offer.device_public);
         self.peer_transfer = Some(offer.transfer_commitment);
         self.peer_head = Some(offer.head);
+        self.peer_chain = Some(offer.chain);
         self.peer_dm_wrapping_public = Some(offer.dm_wrapping_public);
         self.stage = Stage::OfferDone;
         Ok(info)
@@ -335,6 +383,7 @@ impl<'d> PairingSession<'d> {
             signature: device_sig,
             transfer_signature: transfer_sig,
             dm_enrollment,
+            chain: self.device.identity_chain(),
         };
         self.stage = Stage::AcceptDone;
         Ok(seal(ACCEPT_TAG, &accept))
@@ -347,6 +396,8 @@ impl<'d> PairingSession<'d> {
     pub fn process_accept(&mut self, blob: &[u8]) -> Result<PeerInfo, PairingError> {
         self.require(Role::Joiner, Stage::OfferDone)?;
         let accept: Accept = open(ACCEPT_TAG, blob)?;
+        // Verify the anchor's chain before committing to it.
+        verify_peer_chain(&accept.chain, &accept.device_public, &accept.head)?;
 
         // Verify before committing any state: the anchor's device-key and
         // transfer-key signatures over the pairing we are about to join.
@@ -386,6 +437,7 @@ impl<'d> PairingSession<'d> {
         self.peer_public = Some(accept.device_public);
         self.peer_transfer = Some(accept.transfer_commitment);
         self.peer_head = Some(accept.head);
+        self.peer_chain = Some(accept.chain);
         self.root = Some(accept.root);
         self.peer_sigs = Some((accept.signature, accept.transfer_signature));
         self.enrolled_dm_keypair = Some(dm_keypair);
@@ -458,6 +510,41 @@ impl<'d> PairingSession<'d> {
         Ok(assemble_pairing(
             &parents, &device_a, &device_b, &root, sig_a, sig_b,
         ))
+    }
+
+    /// The full merged identity history after a completed pairing, in the order
+    /// the fold accepts: the base (anchor) device's chain, then the joining
+    /// device's chain, then the co-signed pairing event. Both sides derive the
+    /// same chain, so either device can present it to the server and be resolved
+    /// to the user.
+    ///
+    /// The anchor's chain leads because it is the established history: folding it
+    /// first keeps the anchor authorized for its own earlier events. A
+    /// genesis-first order would not — a joining device's genesis would become
+    /// the authorization root, leaving the anchor's recorded pairings
+    /// unauthorized (they predate the joiner and are not reachable from it).
+    pub fn merged_chain(&self) -> Result<Vec<IdentityEvent>, PairingError> {
+        if self.stage != Stage::Complete {
+            return Err(PairingError::NotComplete);
+        }
+        let peer_chain = self.peer_chain.as_ref().ok_or(PairingError::WrongStage)?;
+        let pairing = self.pairing_event()?;
+        let own = self.device.identity_chain();
+        let mut chain = Vec::with_capacity(own.len() + peer_chain.len() + 1);
+        match self.role {
+            // The anchor is the established device, so its chain leads.
+            Role::Anchor => {
+                chain.extend_from_slice(&own);
+                chain.extend_from_slice(peer_chain);
+            }
+            // The joiner presents the anchor's (base) chain first, then its own.
+            Role::Joiner => {
+                chain.extend_from_slice(peer_chain);
+                chain.extend_from_slice(&own);
+            }
+        }
+        chain.push(pairing);
+        Ok(chain)
     }
 
     /// The pairing parameters from the current state: the two heads (anchor's
@@ -546,6 +633,93 @@ mod tests {
         assert_eq!(state.root, *anchor.public_key());
         assert!(state.authorized.contains(anchor.public_key()));
         assert!(state.authorized.contains(joiner.public_key()));
+    }
+
+    /// Drive a full exchange between two sessions, returning both sessions so the
+    /// caller can read `merged_chain` (not just the pairing event).
+    fn run_pairing_sessions<'a, 'b>(
+        anchor: &'a Device,
+        joiner: &'b Device,
+        root_choice: RootChoice,
+    ) -> (PairingSession<'a>, PairingSession<'b>) {
+        let mut a = PairingSession::anchor(anchor, root_choice);
+        let mut j = PairingSession::joiner(joiner);
+        let offer = j.create_offer().expect("offer");
+        a.process_offer(&offer).expect("process offer");
+        let accept = a.create_accept().expect("accept");
+        j.process_accept(&accept).expect("process accept");
+        let confirm = j.create_confirm().expect("confirm");
+        a.process_confirm(&confirm).expect("process confirm");
+        (a, j)
+    }
+
+    #[test]
+    fn the_merged_chain_is_identical_on_both_sides_and_folds() {
+        let anchor = setup_device(b"anchor secret");
+        let joiner = setup_device(b"joiner secret");
+        let (from_anchor, from_joiner) = {
+            let (a, j) = run_pairing_sessions(&anchor, &joiner, RootChoice::Anchor);
+            (
+                a.merged_chain().expect("anchor merged chain"),
+                j.merged_chain().expect("joiner merged chain"),
+            )
+        };
+        assert_eq!(
+            from_anchor, from_joiner,
+            "both devices must derive the same merged chain"
+        );
+        let state = fold(&from_anchor).expect("the merged chain folds");
+        assert_eq!(state.root, *anchor.public_key());
+        assert!(state.authorized.contains(anchor.public_key()));
+        assert!(state.authorized.contains(joiner.public_key()));
+    }
+
+    #[test]
+    fn a_third_device_merges_the_anchor_s_full_history() {
+        let mut anchor = setup_device(b"anchor secret");
+        let joiner1 = setup_device(b"joiner1 secret");
+
+        // First pairing: the anchor and joiner1.
+        let pairing1 = {
+            let (a, j) = run_pairing_sessions(&anchor, &joiner1, RootChoice::Anchor);
+            let _ = j;
+            a.pairing_event().expect("pairing1")
+        };
+
+        // The anchor's history now carries joiner1 and the pairing, so its
+        // identity chain is the merged history of the first pairing.
+        anchor.record_event(joiner1.genesis());
+        anchor.record_event(&pairing1);
+        assert_eq!(
+            anchor.identity_chain(),
+            vec![
+                anchor.genesis().clone(),
+                joiner1.genesis().clone(),
+                pairing1.clone()
+            ],
+            "the anchor presents the merged history after the first pairing"
+        );
+
+        // Second pairing: the anchor and a third device.
+        let device3 = setup_device(b"device3 secret");
+        let (a, j) = run_pairing_sessions(&anchor, &device3, RootChoice::Anchor);
+
+        // Both sides derive the same merged chain, and it folds: the anchor's
+        // established history leads, so its earlier pairing stays authorized. A
+        // genesis-first order would strand that pairing (the third device's
+        // genesis would be the authorization root, and the anchor would not be
+        // reachable from it).
+        let from_anchor = a.merged_chain().expect("anchor merged chain");
+        let from_device3 = j.merged_chain().expect("device3 merged chain");
+        assert_eq!(
+            from_anchor, from_device3,
+            "both devices must derive the same merged chain"
+        );
+        let state = fold(&from_anchor).expect("the merged chain folds");
+        assert_eq!(state.root, *anchor.public_key());
+        assert!(state.authorized.contains(anchor.public_key()));
+        assert!(state.authorized.contains(joiner1.public_key()));
+        assert!(state.authorized.contains(device3.public_key()));
     }
 
     #[test]
