@@ -498,20 +498,37 @@ impl<'d> Connection<'d> {
     /// key-agreement envelope is recovered into a [`DmKeyAgreement`] cached for
     /// the channel, and a message envelope is opened under it and surfaced with
     /// its plaintext content. Other channels pass through unchanged.
-    fn on_new_message(&mut self, message: Message) -> ConnectionUpdate {
+    fn on_new_message(&mut self, mut message: Message) -> ConnectionUpdate {
         if !self.dm_channels.contains(&message.channel_id) {
             return ConnectionUpdate {
                 outgoing: vec![],
                 events: vec![ConnectionEvent::MessageReceived(message)],
             };
         }
-        // The sender's own messages echo back through the broadcast; the sender
-        // already has them and cannot open them under a *received* agreement,
-        // so skip rather than fail and avoid caching a wrong agreement.
+        // The sender's own messages echo back through the broadcast. They are
+        // sealed under the *send* agreement cached at send time — the sender
+        // cannot recover it from the envelope, because decapsulation needs the
+        // recipient's secret — so open under that cache; key agreements and
+        // unopenable content stay skipped.
         if Some(message.author) == self.user_id {
+            let plaintext = self
+                .dm_send_agreements
+                .get(&message.channel_id)
+                .and_then(|ka| {
+                    ka.open(&message.content, &dm_aad(message.channel_id))
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                });
+            let events = match plaintext {
+                Some(plaintext) => {
+                    message.content = plaintext;
+                    vec![ConnectionEvent::MessageReceived(message)]
+                }
+                None => vec![],
+            };
             return ConnectionUpdate {
                 outgoing: vec![],
-                events: vec![],
+                events,
             };
         }
         let kind = dm_content_kind(&message.content);
@@ -557,8 +574,9 @@ impl<'d> Connection<'d> {
     /// Decrypt a page of dm-channel history. History is newest-first, so a key
     /// agreement can appear *after* the messages it protects; recover agreements
     /// in a first pass, then decrypt messages in a second. The sender's own
-    /// messages and the key agreements themselves are not surfaced (the sender
-    /// already has its own; agreements are control material). Non-dm pages pass
+    /// messages open under their cached *send* agreement (skipped when the
+    /// agreement is not cached — e.g. history predating this session); key
+    /// agreements themselves stay hidden (control material). Non-dm pages pass
     /// through unchanged.
     fn process_dm_history(&mut self, messages: Vec<Message>) -> Vec<Message> {
         let is_dm = messages
@@ -579,13 +597,28 @@ impl<'d> Connection<'d> {
         }
         let mut out = Vec::with_capacity(messages.len());
         for m in messages {
-            if Some(m.author) == self.user_id {
+            let is_own = Some(m.author) == self.user_id;
+            if !matches!(dm_content_kind(&m.content), Ok(DmContentKind::Message)) {
                 continue;
             }
-            if let Ok(DmContentKind::Message) = dm_content_kind(&m.content) {
-                if let Some(decrypted) = self.decrypt_dm_message(m) {
-                    out.push(decrypted);
-                }
+            let decrypted = if is_own {
+                self.dm_send_agreements
+                    .get(&m.channel_id)
+                    .and_then(|ka| {
+                        ka.open(&m.content, &dm_aad(m.channel_id))
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                    })
+                    .map(|plaintext| {
+                        let mut m = m;
+                        m.content = plaintext;
+                        m
+                    })
+            } else {
+                self.decrypt_dm_message(m)
+            };
+            if let Some(decrypted) = decrypted {
+                out.push(decrypted);
             }
         }
         out
@@ -1419,6 +1452,73 @@ mod tests {
                 assert_eq!(*channel_id, 42);
             }
             other => panic!("expected DmChannelOpened, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_sender_sees_their_own_dm_echo() {
+        let bob = setup_device(b"bob secret");
+        let mut conn = connected(&bob);
+        let bob_id = conn.user_id().expect("connected");
+
+        // Bob opens the dm channel with user 8 and sends a first message: the
+        // key agreement and the sealed message go out, and the send agreement
+        // is cached for the channel.
+        let open = conn.open_dm(8);
+        let rid = match &open {
+            Frame::OpenDm { request_id, .. } => *request_id,
+            other => panic!("expected OpenDm, got {other:?}"),
+        };
+        conn.handle(Frame::DmChannel {
+            request_id: rid,
+            channel_id: 5,
+        });
+        let recipient = harmony_crypto::dm::DmKeyPair::generate();
+        let frames = conn
+            .send_dm(5, &recipient.public_bytes(), b"hi from bob")
+            .expect("send_dm");
+        let (ka_content, sealed_content) = match (frames.first(), frames.last()) {
+            (
+                Some(Frame::Send { content: ka, .. }),
+                Some(Frame::Send {
+                    content: sealed, ..
+                }),
+            ) => (ka.clone(), sealed.clone()),
+            other => panic!("expected key agreement + sealed Send, got {other:?}"),
+        };
+
+        let dm_message = |id: MessageId, content: String| Message {
+            id,
+            channel_id: 5,
+            author: bob_id,
+            position_seq: id,
+            revision_seq: 1,
+            content,
+            created_at: 0,
+            edited_at: None,
+        };
+
+        // The sender's own key-agreement echo stays hidden (control material).
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            1, ka_content,
+        )))));
+        assert!(
+            update.events.is_empty(),
+            "the sender's key agreement echo stays hidden"
+        );
+
+        // The sender's own sealed message opens under the cached send
+        // agreement and surfaces as plaintext.
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            2,
+            sealed_content,
+        )))));
+        match &update.events[..] {
+            [ConnectionEvent::MessageReceived(m)] => {
+                assert_eq!(m.author, bob_id);
+                assert_eq!(m.content, "hi from bob");
+            }
+            other => panic!("expected the sender's echo, got {other:?}"),
         }
     }
 

@@ -67,6 +67,9 @@ mod desktop {
             let mut conn = DesktopConnection::connect(addr, device.clone())
                 .await
                 .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
+            // Publish the device's DM key so peers can encrypt DMs to this
+            // user; best-effort — a DM send surfaces it if it stuck.
+            let _ = conn.publish_dm_key().await;
             let id = srv.id;
             if let Some(mut events) = conn.take_event_stream() {
                 let tx = self.event_tx.clone();
@@ -161,6 +164,9 @@ mod wasm {
             let mut conn = WebConnection::connect(&srv.address, device.clone())
                 .await
                 .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
+            // Publish the device's DM key so peers can encrypt DMs to this
+            // user; best-effort — a DM send surfaces it if it stuck.
+            let _ = conn.publish_dm_key().await;
             let id = srv.id;
             if let Some(mut events) = conn.take_event_stream() {
                 let tx = self.event_tx.clone();

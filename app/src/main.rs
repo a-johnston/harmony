@@ -326,8 +326,22 @@ async fn handle_command(
         UiCommand::Send(ch, text) => {
             let selected = state.read().selected_server;
             if let Some(sid) = selected {
+                // A dm channel is sealed to its peer (the transport resolves
+                // the peer's key); other channels are sent as-is.
+                let peer = state
+                    .read()
+                    .channels_by_server
+                    .get(&sid)
+                    .and_then(|chs| chs.iter().find(|c| c.id == ch))
+                    .and_then(|c| c.peer);
                 if let Some(conn) = pool.conn(sid) {
-                    let _ = conn.send_message(ch, &text).await;
+                    let result = match peer {
+                        Some(peer) => conn.send_dm(ch, peer, &text).await.map(|_| ()),
+                        None => conn.send_message(ch, &text).await.map(|_| ()),
+                    };
+                    if let Err(e) = result {
+                        state.write().status = format!("send failed: {e}");
+                    }
                 }
             }
         }
