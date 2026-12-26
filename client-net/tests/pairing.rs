@@ -29,13 +29,13 @@ fn two_devices_pair_by_moving_blobs_between_files() {
     let joiner = setup_device(b"joiner secret");
 
     // Joiner seals an Offer and leaves it for the anchor.
-    let mut joiner_session = PairingSession::joiner(&joiner);
+    let mut joiner_session = PairingSession::joiner(joiner.clone());
     let offer = joiner_session.create_offer().expect("create offer");
     write_blob(&dir.path().join(OFFER_BLOB), &offer).expect("write offer");
 
     // Anchor reads it, would confirm the joiner's fingerprint out of band, and
     // seals an Accept.
-    let mut anchor_session = PairingSession::anchor(&anchor, RootChoice::Anchor);
+    let mut anchor_session = PairingSession::anchor(anchor.clone(), RootChoice::Anchor);
     let offer_blob = read_blob(&dir.path().join(OFFER_BLOB)).expect("read offer");
     let joiner_info = anchor_session
         .process_offer(&offer_blob)
@@ -94,8 +94,8 @@ async fn a_paired_joiner_connects_as_the_anchor_s_user() -> Result<()> {
     let mut anchor = setup_device(b"anchor secret");
     let mut joiner = setup_device(b"joiner secret");
     let (merged_anchor, merged_joiner) = {
-        let mut a = PairingSession::anchor(&anchor, RootChoice::Anchor);
-        let mut j = PairingSession::joiner(&joiner);
+        let mut a = PairingSession::anchor(anchor.clone(), RootChoice::Anchor);
+        let mut j = PairingSession::joiner(joiner.clone());
         let offer = j.create_offer().expect("offer");
         a.process_offer(&offer).expect("process offer");
         let accept = a.create_accept().expect("accept");

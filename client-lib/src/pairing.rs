@@ -247,8 +247,8 @@ enum Stage {
 /// A device's half of a pairing exchange. Drive it by moving blobs between the
 /// two sessions; the stage and role are enforced so a step cannot run out of
 /// order.
-pub struct PairingSession<'d> {
-    device: &'d Device,
+pub struct PairingSession {
+    device: Device,
     role: Role,
     root_choice: RootChoice,
     stage: Stage,
@@ -273,19 +273,19 @@ pub struct PairingSession<'d> {
     enrolled_dm_keypair: Option<crate::dm::DmKeyPair>,
 }
 
-impl<'d> PairingSession<'d> {
+impl PairingSession {
     /// Start a session as the new device being added.
-    pub fn joiner(device: &'d Device) -> Self {
+    pub fn joiner(device: Device) -> Self {
         Self::new(device, Role::Joiner, RootChoice::Anchor)
     }
 
     /// Start a session as the device already in the history. `root_choice`
     /// decides which device the pairing names as root.
-    pub fn anchor(device: &'d Device, root_choice: RootChoice) -> Self {
+    pub fn anchor(device: Device, root_choice: RootChoice) -> Self {
         Self::new(device, Role::Anchor, root_choice)
     }
 
-    fn new(device: &'d Device, role: Role, root_choice: RootChoice) -> Self {
+    fn new(device: Device, role: Role, root_choice: RootChoice) -> Self {
         Self {
             device,
             role,
@@ -604,8 +604,8 @@ mod tests {
         let anchor = setup_device(b"anchor secret");
         let joiner = setup_device(b"joiner secret");
         let pairing = {
-            let mut a = PairingSession::anchor(&anchor, root_choice);
-            let mut j = PairingSession::joiner(&joiner);
+            let mut a = PairingSession::anchor(anchor.clone(), root_choice);
+            let mut j = PairingSession::joiner(joiner.clone());
 
             let offer = j.create_offer().expect("offer");
             a.process_offer(&offer).expect("process offer");
@@ -637,13 +637,13 @@ mod tests {
 
     /// Drive a full exchange between two sessions, returning both sessions so the
     /// caller can read `merged_chain` (not just the pairing event).
-    fn run_pairing_sessions<'a, 'b>(
-        anchor: &'a Device,
-        joiner: &'b Device,
+    fn run_pairing_sessions(
+        anchor: &Device,
+        joiner: &Device,
         root_choice: RootChoice,
-    ) -> (PairingSession<'a>, PairingSession<'b>) {
-        let mut a = PairingSession::anchor(anchor, root_choice);
-        let mut j = PairingSession::joiner(joiner);
+    ) -> (PairingSession, PairingSession) {
+        let mut a = PairingSession::anchor(anchor.clone(), root_choice);
+        let mut j = PairingSession::joiner(joiner.clone());
         let offer = j.create_offer().expect("offer");
         a.process_offer(&offer).expect("process offer");
         let accept = a.create_accept().expect("accept");
@@ -735,7 +735,7 @@ mod tests {
     #[test]
     fn a_message_of_the_wrong_kind_is_rejected() {
         let joiner = setup_device(b"joiner");
-        let mut j = PairingSession::joiner(&joiner);
+        let mut j = PairingSession::joiner(joiner.clone());
         let offer = j.create_offer().expect("offer");
         // The joiner is now awaiting an Accept; an Offer blob is the wrong kind.
         let err = j.process_accept(&offer).unwrap_err();
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn out_of_order_use_is_rejected() {
         let anchor = setup_device(b"anchor");
-        let mut a = PairingSession::anchor(&anchor, RootChoice::Anchor);
+        let mut a = PairingSession::anchor(anchor.clone(), RootChoice::Anchor);
         // No offer has been processed, so the anchor cannot create an accept.
         let err = a.create_accept().unwrap_err();
         assert_eq!(err, PairingError::WrongStage);
@@ -755,8 +755,8 @@ mod tests {
     fn a_tampered_confirm_is_rejected() {
         let anchor = setup_device(b"anchor");
         let joiner = setup_device(b"joiner");
-        let mut a = PairingSession::anchor(&anchor, RootChoice::Anchor);
-        let mut j = PairingSession::joiner(&joiner);
+        let mut a = PairingSession::anchor(anchor.clone(), RootChoice::Anchor);
+        let mut j = PairingSession::joiner(joiner.clone());
         let offer = j.create_offer().expect("offer");
         a.process_offer(&offer).expect("process offer");
         let accept = a.create_accept().expect("accept");
@@ -776,8 +776,8 @@ mod tests {
         let mut anchor = setup_device(b"anchor secret");
         let joiner = setup_device(b"joiner secret");
         let pairing = {
-            let mut a = PairingSession::anchor(&anchor, RootChoice::Anchor);
-            let mut j = PairingSession::joiner(&joiner);
+            let mut a = PairingSession::anchor(anchor.clone(), RootChoice::Anchor);
+            let mut j = PairingSession::joiner(joiner.clone());
             let offer = j.create_offer().expect("offer");
             a.process_offer(&offer).expect("process offer");
             let accept = a.create_accept().expect("accept");
@@ -814,8 +814,8 @@ mod tests {
 
         // Drive the exchange, keeping the joiner's session to read the enrolled
         // keypair.
-        let mut a = PairingSession::anchor(&anchor, RootChoice::Anchor);
-        let mut j = PairingSession::joiner(&joiner);
+        let mut a = PairingSession::anchor(anchor.clone(), RootChoice::Anchor);
+        let mut j = PairingSession::joiner(joiner.clone());
         let offer = j.create_offer().expect("offer");
         a.process_offer(&offer).expect("process offer");
         let accept = a.create_accept().expect("accept");
