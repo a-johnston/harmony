@@ -20,7 +20,7 @@ use anyhow::Result;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
-use harmony_protocol::{ChannelId, Event, Frame, TurnServer, UserId};
+use harmony_protocol::{ChannelId, DevicePublicKey, Event, Frame, TurnServer, UserId};
 
 /// Capacity of each connection's signaling channel. Signaling is bursty (an SDP
 /// plus a trickle of ICE candidates); the bound is generous and, if ever hit,
@@ -117,6 +117,9 @@ struct DmSlot {
     /// Unique per registration, so an old connection shutting down cannot
     /// remove a newer connection's slot.
     id: u64,
+    /// The device this connection belongs to, so an un-pair can revoke exactly
+    /// that device's connections without touching the user's other devices.
+    device: DevicePublicKey,
     tx: mpsc::Sender<Frame>,
 }
 
@@ -137,13 +140,20 @@ pub struct DmRouter {
 }
 
 impl DmRouter {
-    /// Register a connection for `user_id`, returning its slot id and the
-    /// receiver that delivers dm frames addressed to this user.
-    pub fn register(&self, user_id: UserId) -> (u64, mpsc::Receiver<Frame>) {
+    /// Register a connection for `user_id`'s `device`, returning its slot id
+    /// and the receiver that delivers dm frames addressed to this user.
+    pub fn register(
+        &self,
+        user_id: UserId,
+        device: DevicePublicKey,
+    ) -> (u64, mpsc::Receiver<Frame>) {
         let (tx, rx) = mpsc::channel(DM_CHANNEL_CAPACITY);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.lock();
-        inner.entry(user_id).or_default().push(DmSlot { id, tx });
+        inner
+            .entry(user_id)
+            .or_default()
+            .push(DmSlot { id, device, tx });
         (id, rx)
     }
 
@@ -158,6 +168,26 @@ impl DmRouter {
                 inner.remove(&user_id);
             }
         }
+    }
+
+    /// Drop every live connection belonging to `device`, returning how many
+    /// were removed. An un-pair revokes the unpaired device this way: dropping
+    /// the slots closes their `dm_rx`, which breaks the connection loop (see
+    /// `connection::handle_socket`), so the device is disconnected and its
+    /// signaling/voice registrations clean up via their `Drop`s. The user's
+    /// other devices are untouched.
+    pub fn remove_device(&self, user_id: UserId, device: &DevicePublicKey) -> usize {
+        let mut inner = self.lock();
+        let mut removed = 0;
+        if let Some(slots) = inner.get_mut(&user_id) {
+            let before = slots.len();
+            slots.retain(|slot| &slot.device != device);
+            removed = before - slots.len();
+            if slots.is_empty() {
+                inner.remove(&user_id);
+            }
+        }
+        removed
     }
 
     /// Deliver `frame` to every live connection of `user_id`. Returns how many

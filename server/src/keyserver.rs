@@ -277,6 +277,64 @@ async fn store_event(
     Ok(())
 }
 
+/// Apply a pushed identity event to a user's stored history — the live path
+/// for an un-pair (M9.5). The fold of the union of the stored history and the
+/// event is authoritative: the event is persisted when it is new, and the
+/// `user_id` projection of any device the fold no longer authorizes is dropped
+/// (its row and committed transfer key stay as history). An event that does not
+/// fold against the stored history — a stale parent, a bad signature, an
+/// unauthorized signer — is rejected, so a device cannot smuggle in a
+/// revocation the server has not seen. Returns the resulting chain state.
+pub async fn apply_event(
+    pool: &SqlitePool,
+    user_id: UserId,
+    event: &IdentityEvent,
+) -> Result<ChainState> {
+    let now = now_millis();
+    let mut tx = pool.begin().await?;
+
+    let stored = load_stored_events(&mut tx, user_id).await?;
+    let already_stored = stored.iter().any(|e| e.event_hash() == event.event_hash());
+    if already_stored {
+        // Already known (pushed before, or presented at connect): nothing new to
+        // apply; return the current authoritative state so the push is idempotent.
+        let state = fold(&stored).context("fold stored identity history")?;
+        return Ok(state);
+    }
+
+    let mut combined = stored;
+    combined.push(event.clone());
+    // The fold validates the event against the stored history (signatures,
+    // acceptance-time authorization, the target not being the root) and rejects
+    // it if it does not chain cleanly.
+    let state = fold(&combined).context("fold stored identity history with the pushed event")?;
+
+    store_event(&mut tx, user_id, event, now).await?;
+
+    // Drop the user link of any device the fold no longer authorizes (the
+    // un-paired device); keep its row — its committed transfer key is a
+    // historical fact — but clear `user_id` so the projection matches the fold.
+    // This mirrors the reconciliation in `authenticate_device`.
+    let associated: Vec<Vec<u8>> = sqlx::query("SELECT public_key FROM devices WHERE user_id = ?")
+        .bind(user_id as i64)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|row| row.get::<Vec<u8>, _>("public_key"))
+        .collect();
+    for key in associated {
+        if !state.authorized.contains(&key) {
+            sqlx::query("UPDATE devices SET user_id = NULL WHERE public_key = ?")
+                .bind(&key)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(state)
+}
+
 #[cfg(test)]
 mod tests {
     use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};

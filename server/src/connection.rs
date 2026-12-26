@@ -12,8 +12,8 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use harmony_permissions::{allows, can_edit_role, perms, Permissions};
 use harmony_protocol::{
-    decode, encode, ChannelInfo, ChannelKind, Event, Frame, RequestId, RoleId, UserId,
-    PROTOCOL_VERSION,
+    decode, encode, ChannelInfo, ChannelKind, Event, Frame, IdentityEvent, RequestId, RoleId,
+    UserId, PROTOCOL_VERSION,
 };
 
 use crate::{db::AccountStatus, AppState, DmRouter, Signals, VoiceChannels};
@@ -301,8 +301,9 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
         id: signal_id,
     };
     // Targeted dm delivery: dm message events and dm discovery for this user
-    // arrive on `dm_rx` (see `DmRouter`).
-    let (dm_id, mut dm_rx) = state.dm_router.register(user_id);
+    // arrive on `dm_rx` (see `DmRouter`). The device key tags the slot so an
+    // un-pair can revoke exactly this device's connections.
+    let (dm_id, mut dm_rx) = state.dm_router.register(user_id, public_key.clone());
     let _dm_registration = DmRegistration {
         dm_router: &state.dm_router,
         user_id,
@@ -1375,6 +1376,30 @@ async fn dispatch(
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }
+        }
+        Frame::IdentityEvent { request_id, event } => {
+            // A device pushing an identity event — an un-pair (M9.5) — so the
+            // revocation takes effect live instead of waiting for the unpaired
+            // device's next reconnect. Only un-pairs are pushed; other identity
+            // events still travel via the connect-time chain.
+            let target = match &event {
+                IdentityEvent::Unpair { target, .. } => target.clone(),
+                _ => {
+                    reject(sink, request_id, "only un-pair events can be pushed").await?;
+                    return Ok(());
+                }
+            };
+            // Validate + store the event against the user's history, dropping the
+            // user link of any device the fold no longer authorizes.
+            if let Err(e) = crate::keyserver::apply_event(state.db.pool(), user_id, &event).await {
+                reject(sink, request_id, e).await?;
+                return Ok(());
+            }
+            // Revoke the unpaired device's live connections now: dropping its dm
+            // slots closes its connection loop, so it is disconnected immediately
+            // rather than at its next reconnect. The pusher keeps its own.
+            state.dm_router.remove_device(user_id, &target);
+            sink.send(bin(&Frame::Ack { request_id })).await?;
         }
         other => {
             sink.send(bin(&Frame::Error {
