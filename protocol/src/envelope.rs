@@ -57,6 +57,12 @@ pub enum Frame {
     HandlesReceived {
         handles: Vec<UserHandle>,
     },
+    /// Server -> client: the deployment's TURN relay servers, pushed on connect
+    /// so hard-NAT peers can relay media. Sent only when the deployment has a
+    /// TURN configured; clients add these to their ICE servers alongside STUN.
+    TurnServers {
+        servers: Vec<TurnServer>,
+    },
 
     // ---- DM keyserver (M6): publish / fetch users' public DM keys ----
     /// Client -> server: publish (or rotate) this user's public DM key, with the

@@ -16,7 +16,8 @@ use anyhow::Result;
 use harmony_identity::DevicePublicKey;
 use harmony_protocol::{
     Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, Event, Frame, Message, MessageId,
-    PositionSeq, RequestId, RevisionSeq, SignalPayload, UserHandle, UserId, PROTOCOL_VERSION,
+    PositionSeq, RequestId, RevisionSeq, SignalPayload, TurnServer, UserHandle, UserId,
+    PROTOCOL_VERSION,
 };
 
 use crate::device::Device;
@@ -167,6 +168,9 @@ pub enum ConnectionEvent {
     /// The server's display-handle list, pushed right after the sync summary on
     /// connect: render names for these users; users not listed have none yet.
     HandlesReceived { handles: Vec<UserHandle> },
+    /// The deployment's TURN relay servers, pushed on connect so hard-NAT peers
+    /// can relay media. Absent when the deployment has no TURN configured.
+    TurnServersReceived { servers: Vec<TurnServer> },
     /// A user set or changed their display handle.
     HandleChanged { user_id: UserId, handle: String },
 }
@@ -433,6 +437,11 @@ impl<'d> Connection<'d> {
             Frame::HandlesReceived { handles } => ConnectionUpdate {
                 outgoing: vec![],
                 events: vec![ConnectionEvent::HandlesReceived { handles }],
+            },
+            // The deployment's TURN relay servers — also a server push.
+            Frame::TurnServers { servers } => ConnectionUpdate {
+                outgoing: vec![],
+                events: vec![ConnectionEvent::TurnServersReceived { servers }],
             },
             Frame::Event(event) => self.on_event(event),
             Frame::SignalFrom {

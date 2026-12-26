@@ -27,5 +27,5 @@ pub use types::{
     AuditEvent, BanInfo, Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary,
     DevicePublicKey, Event, EventHash, IdentityEvent, InviteInfo, Message, MessageId, PendingUser,
     PositionSeq, RequestId, RevisionSeq, RoleId, RoleInfo, SdpKind, SignalPayload,
-    TransferCommitment, UserHandle, UserId,
+    TransferCommitment, TurnServer, UserHandle, UserId,
 };

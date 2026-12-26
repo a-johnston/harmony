@@ -173,6 +173,18 @@ pub struct UserHandle {
     pub handle: String,
 }
 
+/// A TURN relay server for ICE, with optional credentials. The server pushes
+/// these to clients on connect so peers behind a hard (symmetric) NAT can
+/// relay media through the deployment's TURN server; STUN alone cannot find a
+/// path for them. Credentials are optional — an unauthenticated relay omits
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnServer {
+    pub url: String,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
+
 /// An event-stream push (server -> client). Membership / presence / typing are
 /// added in later milestones.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
