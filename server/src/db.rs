@@ -720,12 +720,18 @@ impl Db {
     /// leaked to a non-participant.
     pub async fn list_channels(&self, user_id: UserId) -> Result<Vec<ChannelInfo>> {
         let rows = sqlx::query(
-            "SELECT id, kind, name FROM channels c \
+            "SELECT c.id, c.kind, c.name, \
+             CASE WHEN c.kind = 'dm' THEN \
+                 (SELECT CASE WHEN d.user_a = ? THEN d.user_b ELSE d.user_a END \
+                    FROM dm_channels d WHERE d.channel_id = c.id) \
+             END AS peer \
+             FROM channels c \
              WHERE c.kind != 'dm' \
                 OR EXISTS (SELECT 1 FROM dm_channels d \
                            WHERE d.channel_id = c.id AND (d.user_a = ? OR d.user_b = ?)) \
              ORDER BY id ASC",
         )
+        .bind(user_id as i64)
         .bind(user_id as i64)
         .bind(user_id as i64)
         .fetch_all(&self.pool)
@@ -736,6 +742,7 @@ impl Db {
                 id: row.get::<i64, _>("id") as u64,
                 kind: ChannelKind::from_stored(&row.get::<String, _>("kind")),
                 name: row.get::<Option<String>, _>("name"),
+                peer: row.get::<Option<i64>, _>("peer").map(|p| p as UserId),
             })
             .collect())
     }

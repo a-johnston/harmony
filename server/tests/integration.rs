@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use harmony_protocol::{Change, Event, Frame, SdpKind, SignalPayload, PROTOCOL_VERSION};
+use harmony_protocol::{
+    Change, ChannelKind, Event, Frame, SdpKind, SignalPayload, PROTOCOL_VERSION,
+};
 use harmony_server::{db::Db, AppState};
 use harmony_testing::ws::TestClient;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -819,4 +821,77 @@ async fn handles_are_set_broadcast_and_served_on_connect() {
             .any(|h| h.user_id == a.user_id && h.handle == "alice"),
         "a rejected handle must not overwrite the stored one"
     );
+}
+
+#[tokio::test]
+async fn listed_dm_channels_carry_their_peer() {
+    // Fresh temp DB with one text channel.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await
+    .expect("connect db");
+    db.create_channel("text", "general")
+        .await
+        .expect("create channel");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(db.clone(), 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+
+    // A opens a dm channel with B.
+    a.send(&Frame::OpenDm {
+        request_id: 1,
+        peer: b.user_id,
+    })
+    .await
+    .expect("send OpenDm");
+    let channel_id = match a
+        .recv_until(|f| matches!(f, Frame::DmChannel { request_id: 1, .. }))
+        .await
+        .expect("recv DmChannel")
+    {
+        Frame::DmChannel { channel_id, .. } => channel_id,
+        _ => unreachable!(),
+    };
+
+    // Both sides list it with the *other* user as the peer; the text channel
+    // carries no peer.
+    let (a_id, b_id) = (a.user_id, b.user_id);
+    for (client, peer) in [(&mut a, b_id), (&mut b, a_id)] {
+        client
+            .send(&Frame::ListChannels { request_id: 2 })
+            .await
+            .expect("send ListChannels");
+        match client
+            .recv_until(|f| matches!(f, Frame::ChannelsOk { request_id: 2, .. }))
+            .await
+            .expect("recv ChannelsOk")
+        {
+            Frame::ChannelsOk { channels, .. } => {
+                let dm = channels
+                    .iter()
+                    .find(|c| c.id == channel_id)
+                    .expect("the dm channel is listed");
+                assert_eq!(dm.kind, ChannelKind::Dm);
+                assert_eq!(dm.peer, Some(peer), "a dm channel names its peer");
+                assert!(
+                    channels
+                        .iter()
+                        .filter(|c| c.id != channel_id)
+                        .all(|c| c.peer.is_none()),
+                    "non-dm channels carry no peer"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
 }

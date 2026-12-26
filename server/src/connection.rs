@@ -559,6 +559,7 @@ async fn dispatch(
                         id,
                         kind: ChannelKind::from_stored(&kind),
                         name: Some(name),
+                        peer: None,
                     };
                     sink.send(bin(&Frame::ChannelCreated {
                         request_id,

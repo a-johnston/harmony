@@ -75,6 +75,10 @@ pub struct ChannelInfo {
     pub id: ChannelId,
     pub kind: ChannelKind,
     pub name: Option<String>,
+    /// For a `dm` channel, the id of the other participant — the front end
+    /// needs it to address the channel (for example, to seal a send to the
+    /// peer). `None` for every other channel kind.
+    pub peer: Option<UserId>,
 }
 
 /// Per-channel sync state the server pushes on (re)connect so a client can show

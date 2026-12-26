@@ -1224,6 +1224,7 @@ mod tests {
                 id: 1,
                 kind: ChannelKind::Text,
                 name: Some("general".into()),
+                peer: None,
             }],
         });
         match &update.events[..] {
@@ -1258,6 +1259,7 @@ mod tests {
                 id: 2,
                 kind: ChannelKind::Text,
                 name: Some("random".into()),
+                peer: None,
             },
         });
         match &update.events[..] {
@@ -1551,6 +1553,7 @@ mod tests {
                 id: 5,
                 kind: ChannelKind::Dm,
                 name: None,
+                peer: None,
             }],
         });
 
