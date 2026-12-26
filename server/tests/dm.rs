@@ -1,10 +1,11 @@
 //! M6 E2EE DM acceptance tests. Slice 2: the keyserver's DM key store —
 //! publish (and rotate) a user's public DM key, and fetch it for sending.
 
-use harmony_protocol::Frame;
+use harmony_protocol::{Event, Frame};
 use harmony_server::{db::Db, AppState};
 use harmony_testing::ws::TestClient;
 use sqlx::sqlite::SqliteConnectOptions;
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 /// A fresh temp DB and a server on an ephemeral port. The tempdir and the Db
@@ -328,4 +329,60 @@ async fn dm_channel_access_is_participant_only() {
         Frame::SendOk { .. } => {}
         _ => unreachable!(),
     }
+}
+
+/// Participant-only dm *delivery*: a dm message event reaches its two
+/// participants (plus the sender's echo) and nobody else. The global event
+/// broadcast would otherwise leak dm metadata — channel, author, seqs, time —
+/// to every subscriber, so dm events are routed to the pair instead.
+#[tokio::test]
+async fn dm_message_event_reaches_only_its_participants() {
+    let (_tmp, addr, _db) = spawn_server().await;
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+    let mut c = TestClient::connect(addr).await.expect("connect C");
+
+    // A opens a dm with B; C is not involved.
+    let dm_ab = open_dm(&mut a, 1, b.user_id).await;
+
+    // A sends a dm message.
+    a.send(&Frame::Send {
+        request_id: 2,
+        channel_id: dm_ab,
+        content: "hello b".into(),
+    })
+    .await
+    .expect("send");
+
+    // B (the recipient) gets the message event, carrying the dm's metadata.
+    match b
+        .recv_until(|f| matches!(f, Frame::Event(Event::NewMessage(_))))
+        .await
+        .expect("recipient B must receive the dm message")
+    {
+        Frame::Event(Event::NewMessage(m)) => {
+            assert_eq!(m.channel_id, dm_ab);
+            assert_eq!(m.author, a.user_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // A (the sender) gets its own echo too (the client dedupes by id).
+    match a
+        .recv_until(|f| matches!(f, Frame::Event(Event::NewMessage(_))))
+        .await
+        .expect("sender A must receive its own echo")
+    {
+        Frame::Event(Event::NewMessage(m)) => assert_eq!(m.channel_id, dm_ab),
+        _ => unreachable!(),
+    }
+
+    // C (a non-participant) must NOT receive the dm message: targeted delivery
+    // keeps dm metadata away from everyone else. C is otherwise idle (its
+    // handshake frames were consumed at connect), so any frame here is a leak.
+    let c_frame = tokio::time::timeout(Duration::from_millis(500), c.recv()).await;
+    assert!(
+        c_frame.is_err(),
+        "non-participant C must not receive dm events, got {c_frame:?}"
+    );
 }

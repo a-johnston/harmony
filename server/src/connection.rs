@@ -16,7 +16,7 @@ use harmony_protocol::{
     PROTOCOL_VERSION,
 };
 
-use crate::{db::AccountStatus, AppState, Signals, VoiceChannels};
+use crate::{db::AccountStatus, AppState, DmRouter, Signals, VoiceChannels};
 
 type Ws = WebSocketStream<TcpStream>;
 type Sink = SplitSink<Ws, Message>;
@@ -214,6 +214,22 @@ impl Drop for SignalRegistration<'_> {
     }
 }
 
+/// Removes the connection's slot from the [`DmRouter`] when it goes out of
+/// scope, so a disconnect stops delivering dm frames to it. Runs on every exit
+/// path (normal close, error, or a superseded connection), like
+/// [`SignalRegistration`].
+struct DmRegistration<'a> {
+    dm_router: &'a DmRouter,
+    user_id: UserId,
+    id: u64,
+}
+
+impl Drop for DmRegistration<'_> {
+    fn drop(&mut self) {
+        self.dm_router.unregister(self.user_id, self.id);
+    }
+}
+
 /// Removes the connection's user from every voice channel when it goes out of
 /// scope, so a disconnect does not leave a ghost member. Both the registry
 /// mutation and the event broadcast are synchronous, so this runs cleanly from
@@ -283,6 +299,14 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
         signals: &state.signals,
         user_id,
         id: signal_id,
+    };
+    // Targeted dm delivery: dm message events and dm discovery for this user
+    // arrive on `dm_rx` (see `DmRouter`).
+    let (dm_id, mut dm_rx) = state.dm_router.register(user_id);
+    let _dm_registration = DmRegistration {
+        dm_router: &state.dm_router,
+        user_id,
+        id: dm_id,
     };
     // Clean up voice membership on every exit path (see VoiceRegistration).
     let _voice_registration = VoiceRegistration {
@@ -366,6 +390,17 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
                     // connection for the same user replaced it, or the user was
                     // kicked (see `Signals::disconnect`). Yield the socket
                     // rather than spinning on a closed channel.
+                    None => break,
+                }
+            }
+            dm = dm_rx.recv() => {
+                match dm {
+                    Some(frame) => {
+                        sink.send(bin(&frame)).await?;
+                    }
+                    // The router dropped this connection's slot: the connection
+                    // is tearing down. Yield the socket rather than spinning on
+                    // a closed channel.
                     None => break,
                 }
             }
@@ -637,11 +672,24 @@ async fn dispatch(
                         revision_seq: message.revision_seq,
                     }))
                     .await?;
-                    // Fan out to every subscriber. The sender's own connection
-                    // receives it too and dedupes by message id (it already has
-                    // the SendOk ack).
+                    // Route the new message. A dm goes only to its two
+                    // participants — the global broadcast would leak dm metadata
+                    // to every subscriber; anything else fans out to all. The
+                    // sender is a participant and receives it too, deduping by
+                    // message id (it already has the SendOk ack).
                     let message_id = message.id;
-                    let _ = state.events.send(Event::NewMessage(Box::new(message)));
+                    match state.db.dm_participants(channel_id).await? {
+                        Some((a, b)) => {
+                            let event = Frame::Event(Event::NewMessage(Box::new(message)));
+                            state.dm_router.send(a, event.clone());
+                            if b != a {
+                                state.dm_router.send(b, event);
+                            }
+                        }
+                        None => {
+                            let _ = state.events.send(Event::NewMessage(Box::new(message)));
+                        }
+                    }
                     // Audit (best-effort): the action already happened.
                     let _ = state
                         .db
@@ -962,13 +1010,31 @@ async fn dispatch(
                     match state.db.delete_message(message_id).await {
                         Ok(deleted) => {
                             sink.send(bin(&Frame::Ack { request_id })).await?;
-                            // True state: every subscriber sees the tombstone;
-                            // gap-fill replays it for clients that were away.
-                            let _ = state.events.send(Event::Deleted {
-                                message_id: deleted.id,
-                                position_seq: deleted.position_seq,
-                                revision_seq: deleted.revision_seq,
-                            });
+                            // True state: the tombstone reaches the channel's
+                            // audience (gap-fill replays it for clients that
+                            // were away). A dm tombstone goes only to its two
+                            // participants; anything else to every subscriber.
+                            let channel_id = deleted.channel_id;
+                            match state.db.dm_participants(channel_id).await? {
+                                Some((a, b)) => {
+                                    let event = Frame::Event(Event::Deleted {
+                                        message_id: deleted.id,
+                                        position_seq: deleted.position_seq,
+                                        revision_seq: deleted.revision_seq,
+                                    });
+                                    state.dm_router.send(a, event.clone());
+                                    if b != a {
+                                        state.dm_router.send(b, event);
+                                    }
+                                }
+                                None => {
+                                    let _ = state.events.send(Event::Deleted {
+                                        message_id: deleted.id,
+                                        position_seq: deleted.position_seq,
+                                        revision_seq: deleted.revision_seq,
+                                    });
+                                }
+                            }
                             // Audit (best-effort): the action already happened.
                             let _ = state
                                 .db

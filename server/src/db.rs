@@ -768,6 +768,23 @@ impl Db {
             .unwrap_or(false))
     }
 
+    /// The two participants of `channel_id` if it is a dm channel, else `None`.
+    /// Used to route dm message events (and dm discovery) only to the pair —
+    /// the global event broadcast would otherwise leak dm metadata to every
+    /// subscriber.
+    pub async fn dm_participants(&self, channel_id: ChannelId) -> Result<Option<(UserId, UserId)>> {
+        let row = sqlx::query("SELECT user_a, user_b FROM dm_channels WHERE channel_id = ?")
+            .bind(channel_id as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| {
+            (
+                r.get::<i64, _>("user_a") as UserId,
+                r.get::<i64, _>("user_b") as UserId,
+            )
+        }))
+    }
+
     /// Assign `position_seq`/`revision_seq`, insert the message, and bump the
     /// channel counters — all in one transaction so the counters stay monotonic.
     pub async fn create_message(

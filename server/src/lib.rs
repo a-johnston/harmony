@@ -5,7 +5,8 @@
 //! protocol handling (`connection`), and the accept loop (`serve`). The shared
 //! state is an `AppState` (DB handle, the event broadcast channel that pushes
 //! messages to connected clients, the [`Signals`] registry that relays targeted
-//! WebRTC signaling, and the [`VoiceChannels`] registry).
+//! WebRTC signaling, the [`DmRouter`] registry that delivers dm events and dm
+//! discovery only to their participants, and the [`VoiceChannels`] registry).
 
 pub mod connection;
 pub mod db;
@@ -26,6 +27,12 @@ use harmony_protocol::{ChannelId, Event, Frame, UserId};
 /// signals are dropped rather than blocking the sender — the WebRTC layer's own
 /// timeouts and retries recover a lost signal.
 const SIGNAL_CHANNEL_CAPACITY: usize = 256;
+
+/// Capacity of each connection's dm-delivery channel. Dm events are low-volume
+/// (a message or two per send); the bound is generous and, if ever hit, the
+/// frame is dropped rather than blocking the sender — the client gap-fills a
+/// missed dm on reconnect.
+const DM_CHANNEL_CAPACITY: usize = 256;
 
 /// A registered connection: a unique id plus the channel that delivers frames
 /// addressed to this user to their connection task.
@@ -104,6 +111,85 @@ impl Signals {
     }
 }
 
+/// A registered connection's slot for targeted dm delivery.
+#[derive(Clone)]
+struct DmSlot {
+    /// Unique per registration, so an old connection shutting down cannot
+    /// remove a newer connection's slot.
+    id: u64,
+    tx: mpsc::Sender<Frame>,
+}
+
+/// Registry of live connections for targeted dm delivery.
+///
+/// Dm message events and dm discovery must reach only the two participants of
+/// a dm channel: the global event broadcast fans out to every subscriber,
+/// which would leak dm metadata to everyone. Each authenticated connection
+/// registers a one-way channel here. Unlike [`Signals`] (one slot per user,
+/// replaced on reconnect — a reconnect supersedes the old socket), a user may
+/// have several live connections (their devices), so each user maps to a
+/// *list* of slots and dm frames go to all of them: every device should see
+/// the dm.
+#[derive(Clone, Default)]
+pub struct DmRouter {
+    inner: Arc<Mutex<HashMap<UserId, Vec<DmSlot>>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl DmRouter {
+    /// Register a connection for `user_id`, returning its slot id and the
+    /// receiver that delivers dm frames addressed to this user.
+    pub fn register(&self, user_id: UserId) -> (u64, mpsc::Receiver<Frame>) {
+        let (tx, rx) = mpsc::channel(DM_CHANNEL_CAPACITY);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut inner = self.lock();
+        inner.entry(user_id).or_default().push(DmSlot { id, tx });
+        (id, rx)
+    }
+
+    /// Drop this connection's slot — but only the one with this id, so a newer
+    /// connection for the same user is not removed by an older one shutting
+    /// down.
+    pub fn unregister(&self, user_id: UserId, id: u64) {
+        let mut inner = self.lock();
+        if let Some(slots) = inner.get_mut(&user_id) {
+            slots.retain(|slot| slot.id != id);
+            if slots.is_empty() {
+                inner.remove(&user_id);
+            }
+        }
+    }
+
+    /// Deliver `frame` to every live connection of `user_id`. Returns how many
+    /// connections it reached (0 if the user has none). A full per-connection
+    /// channel drops the frame rather than blocking the sender — the client
+    /// gap-fills a missed dm on reconnect.
+    pub fn send(&self, user_id: UserId, frame: Frame) -> usize {
+        // Clone the senders out and drop the lock before sending, so a slow
+        // receiver can't hold the registry.
+        let slots = {
+            let inner = self.lock();
+            match inner.get(&user_id) {
+                Some(slots) => slots.clone(),
+                None => return 0,
+            }
+        };
+        let mut reached = 0;
+        for slot in slots {
+            if slot.tx.try_send(frame.clone()).is_ok() {
+                reached += 1;
+            }
+        }
+        reached
+    }
+
+    /// Lock the registry, recovering from a poisoned lock: a panic elsewhere
+    /// must not take dm delivery down for everyone.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, Vec<DmSlot>>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Registry of live voice-channel memberships.
 ///
 /// Voice presence is ephemeral — a user is "in" a voice channel only while
@@ -178,6 +264,9 @@ pub struct AppState {
     pub events: broadcast::Sender<Event>,
     /// Registry of live connections for targeted WebRTC signaling relay.
     pub signals: Signals,
+    /// Registry of live connections for targeted dm delivery: dm message events
+    /// and dm discovery reach only the participants, not every subscriber.
+    pub dm_router: DmRouter,
     /// Registry of live voice-channel memberships.
     pub voice: VoiceChannels,
 }
@@ -189,6 +278,7 @@ impl AppState {
             db,
             events,
             signals: Signals::default(),
+            dm_router: DmRouter::default(),
             voice: VoiceChannels::default(),
         }
     }
