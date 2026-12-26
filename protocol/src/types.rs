@@ -203,6 +203,14 @@ pub enum Event {
         user_id: UserId,
         handle: String,
     },
+    /// A dm channel involving this user was opened — by them or by their peer.
+    /// Routed **only to the two participants** (the global broadcast would leak
+    /// the dm's existence to everyone). The recipient surfaces the channel live
+    /// instead of waiting for a refresh; `peer` is the other participant.
+    DmChannelOpened {
+        channel_id: ChannelId,
+        peer: UserId,
+    },
 }
 
 /// The role an SDP plays in offer/answer negotiation.

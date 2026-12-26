@@ -1352,6 +1352,18 @@ async fn dispatch(
                         channel_id,
                     }))
                     .await?;
+                    // Announce the channel to the peer so it surfaces live
+                    // instead of on their next refresh. Targeted: broadcasting
+                    // it would leak the dm's existence to everyone. The opener
+                    // already has the DmChannel response above, so only the
+                    // peer is notified; from their side `peer` is the opener.
+                    state.dm_router.send(
+                        peer,
+                        Frame::Event(Event::DmChannelOpened {
+                            channel_id,
+                            peer: user_id,
+                        }),
+                    );
                 }
                 Err(e) => reject(sink, request_id, e).await?,
             }

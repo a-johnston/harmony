@@ -131,6 +131,10 @@ pub enum ConnectionEvent {
     },
 
     // --- Server-pushed events ---
+    /// A dm channel was opened (by this user or their peer) and routed only to
+    /// the participants. The front end surfaces it live instead of waiting for
+    /// a refresh; `peer` is the other participant.
+    DmChannelDiscovered { channel_id: ChannelId, peer: UserId },
     /// A new message appeared in a channel the client follows.
     MessageReceived(Message),
     /// An existing message was edited.
@@ -491,6 +495,15 @@ impl<'d> Connection<'d> {
                 outgoing: vec![],
                 events: vec![ConnectionEvent::HandleChanged { user_id, handle }],
             },
+            Event::DmChannelOpened { channel_id, peer } => {
+                // Track the channel so its messages decrypt, and surface it to
+                // the front end (it appeared without this client opening it).
+                self.dm_channels.insert(channel_id);
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::DmChannelDiscovered { channel_id, peer }],
+                }
+            }
         }
     }
 
@@ -1575,6 +1588,64 @@ mod tests {
             [ConnectionEvent::MessageReceived(m)] => {
                 assert_eq!(m.channel_id, 5);
                 assert_eq!(m.content, "secret meeting");
+            }
+            other => panic!("expected a decrypted MessageReceived, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dm_discovery_tracks_the_channel_and_surfaces_it() {
+        let bob = setup_device(b"bob secret");
+        let mut conn = connected(&bob);
+
+        // Alice (elsewhere) opens a dm with Bob and establishes a key agreement
+        // to Bob's public key. The server routes the channel-open to Bob as a
+        // targeted event (not a response), and the sealed message follows.
+        let alice_ka = DmKeyAgreement::establish(&bob.dm_public_bytes(), 1).unwrap();
+        let ka_env = alice_ka.key_agreement_envelope().unwrap();
+        let sealed = alice_ka
+            .seal(&[0; DM_NONCE_LEN], b"discovered dm", &dm_aad(6))
+            .unwrap();
+
+        // The discovery push surfaces the channel to the front end ...
+        let update = conn.handle(Frame::Event(Event::DmChannelOpened {
+            channel_id: 6,
+            peer: 8,
+        }));
+        match &update.events[..] {
+            [ConnectionEvent::DmChannelDiscovered { channel_id, peer }] => {
+                assert_eq!(*channel_id, 6);
+                assert_eq!(*peer, 8);
+            }
+            other => panic!("expected DmChannelDiscovered, got {other:?}"),
+        }
+
+        // ... and tracks it, so the dm's messages decrypt rather than pass
+        // through as ciphertext.
+        let dm_message = |id: MessageId, content: String| Message {
+            id,
+            channel_id: 6,
+            author: 8,
+            position_seq: id,
+            revision_seq: 1,
+            content,
+            created_at: 0,
+            edited_at: None,
+        };
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            1, ka_env,
+        )))));
+        assert!(
+            update.events.is_empty(),
+            "a key agreement surfaces no message"
+        );
+        let update = conn.handle(Frame::Event(Event::NewMessage(Box::new(dm_message(
+            2, sealed,
+        )))));
+        match &update.events[..] {
+            [ConnectionEvent::MessageReceived(m)] => {
+                assert_eq!(m.channel_id, 6);
+                assert_eq!(m.content, "discovered dm");
             }
             other => panic!("expected a decrypted MessageReceived, got {other:?}"),
         }

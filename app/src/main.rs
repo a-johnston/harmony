@@ -325,6 +325,23 @@ async fn route_event(
                 msgs.push(msg);
             }
         }
+        ConnectionEvent::DmChannelDiscovered { channel_id, peer } => {
+            // A dm channel involving this user was opened (by the peer, or by
+            // this user from another device): surface it live instead of
+            // waiting for a refresh. Added to the server's channel list; the
+            // dm section renders it labelled with the peer's handle once known.
+            let mut st = state.write();
+            if let Some(chs) = st.channels_by_server.get_mut(&server_id) {
+                if !chs.iter().any(|c| c.id == channel_id) {
+                    chs.push(ChannelInfo {
+                        id: channel_id,
+                        kind: ChannelKind::Dm,
+                        name: None,
+                        peer: Some(peer),
+                    });
+                }
+            }
+        }
         ConnectionEvent::HandlesReceived { handles } => {
             let mut st = state.write();
             let entry = st.handles_by_server.entry(server_id).or_default();

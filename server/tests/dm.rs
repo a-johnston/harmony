@@ -386,3 +386,37 @@ async fn dm_message_event_reaches_only_its_participants() {
         "non-participant C must not receive dm events, got {c_frame:?}"
     );
 }
+
+/// Live dm discovery: when one side opens a dm channel, the peer is notified
+/// (targeted) so the channel surfaces without a refresh. The opener gets the
+/// DmChannel response instead; a non-participant is not told at all.
+#[tokio::test]
+async fn open_dm_notifies_the_peer_live() {
+    let (_tmp, addr, _db) = spawn_server().await;
+    let mut a = TestClient::connect(addr).await.expect("connect A");
+    let mut b = TestClient::connect(addr).await.expect("connect B");
+    let mut c = TestClient::connect(addr).await.expect("connect C");
+
+    // A opens a dm with B.
+    let dm_ab = open_dm(&mut a, 1, b.user_id).await;
+
+    // B is notified of the channel, with A as the peer.
+    match b
+        .recv_until(|f| matches!(f, Frame::Event(Event::DmChannelOpened { .. })))
+        .await
+        .expect("peer B must be notified of the dm channel")
+    {
+        Frame::Event(Event::DmChannelOpened { channel_id, peer }) => {
+            assert_eq!(channel_id, dm_ab);
+            assert_eq!(peer, a.user_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // C (a non-participant) is not told: targeted delivery only.
+    let c_frame = tokio::time::timeout(Duration::from_millis(500), c.recv()).await;
+    assert!(
+        c_frame.is_err(),
+        "non-participant C must not learn of the dm channel, got {c_frame:?}"
+    );
+}

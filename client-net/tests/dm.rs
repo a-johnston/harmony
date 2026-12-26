@@ -104,6 +104,9 @@ async fn a_dm_is_encrypted_at_rest_and_read_by_the_recipient() -> Result<()> {
             }
             ConnectionEvent::SyncSummaryReceived { .. } => continue,
             ConnectionEvent::HandlesReceived { .. } => continue,
+            // Alice opening the dm notifies Bob (targeted discovery); it is
+            // incidental to what this test checks.
+            ConnectionEvent::DmChannelDiscovered { .. } => continue,
             other => panic!("expected a decrypted DM message, got {other:?}"),
         }
     }
@@ -184,6 +187,9 @@ async fn send_dm_by_user_id_is_frontend_agnostic() -> Result<()> {
             }
             ConnectionEvent::SyncSummaryReceived { .. } => continue,
             ConnectionEvent::HandlesReceived { .. } => continue,
+            // Alice opening the dm notifies Bob (targeted discovery); it is
+            // incidental to what this test checks.
+            ConnectionEvent::DmChannelDiscovered { .. } => continue,
             other => panic!("expected a decrypted DM message, got {other:?}"),
         }
     }
