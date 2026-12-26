@@ -20,7 +20,7 @@
 
 use base64::{engine::general_purpose, Engine as _};
 use dioxus::prelude::*;
-use harmony_client_lib::{ConnectionEvent, Device};
+use harmony_client_lib::{ConnectionEvent, Device, PairingSession, RootChoice};
 use harmony_client_net::{
     load_device, load_settings, save_device, save_registry, save_settings, JoinedServer,
     ServerEntryId, ServerPool, ServerRegistry, Settings, Theme,
@@ -64,6 +64,18 @@ enum UiCommand {
     /// Apply a newly imported recovery device live: rebuild every connection
     /// with it instead of waiting for a reload.
     ReidentifyDevice,
+    /// Start the pairing wizard. `true` runs this device as the joiner (the new
+    /// device being added); `false` runs it as the anchor (the device already in
+    /// the history). The pool task owns the exchange session.
+    PairingStart(bool),
+    /// Submit a blob pasted from the counterparty — the offer, accept, or
+    /// confirm the wizard is currently expecting.
+    PairingSubmit(String),
+    /// Confirm the displayed fingerprint and advance the wizard: produce the
+    /// next blob, or finish the pairing.
+    PairingProceed,
+    /// Abandon the pairing wizard.
+    PairingCancel,
 }
 
 fn channel_label(ch: &ChannelInfo, handles: &HashMap<UserId, String>) -> String {
@@ -210,6 +222,40 @@ struct AppState {
     /// The colour theme (from persisted settings). The app root carries it as
     /// `data-theme` so CSS can force the palette.
     theme: Theme,
+    /// The pairing wizard's visible state, or `None` when no pairing is in
+    /// progress. The pool task (which owns the exchange session) drives it.
+    pairing: Option<PairingView>,
+}
+
+/// The pairing wizard's visible state. The pool task owns the exchange session
+/// and renders its progress into this; the modal reads it. Its presence in
+/// `AppState.pairing` means a pairing is in progress.
+#[derive(Clone)]
+struct PairingView {
+    /// True when this device is the joiner (the new device being added); false
+    /// for the anchor (the device already in the history).
+    is_joiner: bool,
+    /// The blob to copy to the counterparty (offer / accept / confirm).
+    out_blob: String,
+    /// The counterparty fingerprint to confirm out-of-band before proceeding.
+    fingerprint: String,
+    /// The instruction for the current step.
+    hint: String,
+    /// A failure reason.
+    error: String,
+    /// Whether this device finished the exchange and adopted the merged
+    /// identity (the counterparty may still have a blob to copy).
+    done: bool,
+}
+
+/// The pool task's half of the pairing wizard: the exchange session (which owns
+/// its device) plus the two things the session does not expose — the role, for
+/// routing the UI's commands, and whether the anchor has already sent its
+/// accept, so the next paste is the confirm rather than the offer.
+struct PairingFlow {
+    is_joiner: bool,
+    session: PairingSession,
+    accept_sent: bool,
 }
 
 /// The command channel + send helper, per target. The UI holds the sender (in a
@@ -354,6 +400,230 @@ async fn reidentify(
     seed_state(&new_pool, registry, state).await;
     state.write().status = "device imported — re-identified".into();
     Some((new_pool, new_device))
+}
+
+/// Lowercase hex, for rendering a fingerprint for out-of-band comparison.
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Record a failure reason on the visible pairing wizard.
+fn set_pairing_err(state: &mut Signal<AppState>, msg: String) {
+    if let Some(v) = state.write().pairing.as_mut() {
+        v.error = msg;
+    }
+}
+
+/// Start the pairing wizard: open an exchange session over a clone of this
+/// device. The joiner immediately produces its offer; the anchor waits for the
+/// joiner's.
+fn pairing_start(
+    is_joiner: bool,
+    pairing: &mut Option<PairingFlow>,
+    device: &Device,
+    state: &mut Signal<AppState>,
+) {
+    let session = if is_joiner {
+        PairingSession::joiner(device.clone())
+    } else {
+        PairingSession::anchor(device.clone(), RootChoice::Anchor)
+    };
+    let mut flow = PairingFlow {
+        is_joiner,
+        session,
+        accept_sent: false,
+    };
+    let mut view = PairingView {
+        is_joiner,
+        out_blob: String::new(),
+        fingerprint: String::new(),
+        hint: String::new(),
+        error: String::new(),
+        done: false,
+    };
+    if is_joiner {
+        match flow.session.create_offer() {
+            Ok(offer) => {
+                view.out_blob = general_purpose::STANDARD.encode(&offer);
+                view.hint = "Copy this offer to the device you are pairing with. When it answers, paste its accept below.".into();
+            }
+            Err(e) => view.error = format!("could not create the offer: {e}"),
+        }
+    } else {
+        view.hint = "Paste the offer from the new device.".into();
+    }
+    *pairing = Some(flow);
+    state.write().pairing = Some(view);
+}
+
+/// Process a blob the user pasted from the counterparty, advancing the wizard
+/// or recording a failure. The anchor's final paste (its confirm) completes the
+/// exchange and adopts the merged identity.
+fn pairing_submit(
+    blob: &str,
+    pairing: &mut Option<PairingFlow>,
+    device: &mut Device,
+    state: &mut Signal<AppState>,
+) {
+    let Some(flow) = pairing.as_mut() else {
+        return;
+    };
+    let sealed = match general_purpose::STANDARD.decode(blob.trim().as_bytes()) {
+        Ok(b) => b,
+        Err(e) => {
+            set_pairing_err(state, format!("the pasted blob is not valid base64: {e}"));
+            return;
+        }
+    };
+    if flow.is_joiner {
+        // The joiner pastes the anchor's Accept.
+        match flow.session.process_accept(&sealed) {
+            Ok(info) => {
+                if let Some(v) = state.write().pairing.as_mut() {
+                    v.fingerprint = to_hex(&info.fingerprint);
+                    v.out_blob = String::new();
+                    v.hint =
+                        "Check this fingerprint against the other device. If it matches, continue."
+                            .into();
+                    v.error = String::new();
+                }
+            }
+            Err(e) => set_pairing_err(state, format!("the accept was rejected: {e}")),
+        }
+    } else if !flow.accept_sent {
+        // The anchor pastes the joiner's Offer.
+        match flow.session.process_offer(&sealed) {
+            Ok(info) => {
+                if let Some(v) = state.write().pairing.as_mut() {
+                    v.fingerprint = to_hex(&info.fingerprint);
+                    v.out_blob = String::new();
+                    v.hint =
+                        "Check this fingerprint against the new device. If it matches, continue."
+                            .into();
+                    v.error = String::new();
+                }
+            }
+            Err(e) => set_pairing_err(state, format!("the offer was rejected: {e}")),
+        }
+    } else {
+        // The anchor pastes the joiner's Confirm — the exchange is complete.
+        match flow.session.process_confirm(&sealed) {
+            Ok(()) => match finalize(flow, device) {
+                Ok(()) => {
+                    if let Some(v) = state.write().pairing.as_mut() {
+                        v.hint =
+                            "Pairing complete — this device now signs as the paired user.".into();
+                        // The anchor has nothing left to hand back once it has
+                        // processed the confirm — clear the accept it showed.
+                        v.out_blob = String::new();
+                        v.done = true;
+                        v.error = String::new();
+                    }
+                }
+                Err(e) => {
+                    set_pairing_err(state, format!("could not adopt the merged identity: {e}"))
+                }
+            },
+            Err(e) => set_pairing_err(state, format!("the confirm was rejected: {e}")),
+        }
+    }
+}
+
+/// Advance the wizard after the user confirms the fingerprint: the joiner
+/// produces its confirm (and finishes, adopting the merged identity); the anchor
+/// produces its accept.
+fn pairing_proceed(
+    pairing: &mut Option<PairingFlow>,
+    device: &mut Device,
+    state: &mut Signal<AppState>,
+) {
+    let Some(flow) = pairing.as_mut() else {
+        return;
+    };
+    if flow.is_joiner {
+        match flow.session.create_confirm() {
+            Ok(confirm) => {
+                let out = general_purpose::STANDARD.encode(&confirm);
+                match finalize(flow, device) {
+                    Ok(()) => {
+                        if let Some(v) = state.write().pairing.as_mut() {
+                            v.out_blob = out;
+                            v.fingerprint = String::new();
+                            v.hint =
+                                "Pairing complete. Copy this confirm to the other device.".into();
+                            v.done = true;
+                            v.error = String::new();
+                        }
+                    }
+                    Err(e) => {
+                        set_pairing_err(state, format!("could not adopt the merged identity: {e}"))
+                    }
+                }
+            }
+            Err(e) => set_pairing_err(state, format!("could not create the confirm: {e}")),
+        }
+    } else {
+        match flow.session.create_accept() {
+            Ok(accept) => {
+                flow.accept_sent = true;
+                if let Some(v) = state.write().pairing.as_mut() {
+                    v.out_blob = general_purpose::STANDARD.encode(&accept);
+                    v.fingerprint = String::new();
+                    v.hint =
+                        "Copy this accept to the new device. When it answers, paste its confirm below.".into();
+                    v.error = String::new();
+                }
+            }
+            Err(e) => set_pairing_err(state, format!("could not create the accept: {e}")),
+        }
+    }
+}
+
+/// Adopt the merged identity: present the merged chain, take the user's DM
+/// keypair (the joiner enrolled it during the exchange), and persist. The device
+/// now connects as the user it paired with.
+fn finalize(flow: &PairingFlow, device: &mut Device) -> Result<(), String> {
+    let merged = flow.session.merged_chain().map_err(|e| e.to_string())?;
+    device.set_presentation_chain(merged);
+    if flow.is_joiner {
+        if let Some(dm) = flow.session.enrolled_dm_keypair() {
+            device.set_dm_keypair(dm.clone());
+        }
+    }
+    save_device(device).map_err(|e| e.to_string())
+}
+
+/// Handle one command from the UI. Shared by the desktop and wasm pool loops:
+/// the exchange session, the pool, the registry, the device, and the state all
+/// live here, so pairing and re-identify can rebind what they replace.
+async fn dispatch_command(
+    cmd: UiCommand,
+    pairing: &mut Option<PairingFlow>,
+    pool: &mut ServerPool,
+    registry: &mut ServerRegistry,
+    device: &mut Device,
+    state: &mut Signal<AppState>,
+) {
+    match cmd {
+        UiCommand::ReidentifyDevice => {
+            // A new device was imported: drop any pairing in flight (its session
+            // belongs to the old device) and rebuild every connection.
+            *pairing = None;
+            state.write().pairing = None;
+            if let Some((new_pool, new_device)) = reidentify(registry, state).await {
+                *pool = new_pool;
+                *device = new_device;
+            }
+        }
+        UiCommand::PairingStart(is_joiner) => pairing_start(is_joiner, pairing, device, state),
+        UiCommand::PairingSubmit(blob) => pairing_submit(&blob, pairing, device, state),
+        UiCommand::PairingProceed => pairing_proceed(pairing, device, state),
+        UiCommand::PairingCancel => {
+            *pairing = None;
+            state.write().pairing = None;
+        }
+        cmd => handle_command(cmd, pool, registry, device, state).await,
+    }
 }
 
 /// Fold a server push into the UI state: a new message extends the history of
@@ -703,6 +973,13 @@ async fn handle_command(
         // owned pool and device (this function only holds references). Reaching
         // here means that dispatch was bypassed, so there is nothing to do.
         UiCommand::ReidentifyDevice => {}
+        // Intercepted by `dispatch_command`, which owns the exchange session and
+        // the device it mutates. Reaching here means that dispatch was bypassed,
+        // so there is nothing to do.
+        UiCommand::PairingStart(_)
+        | UiCommand::PairingSubmit(_)
+        | UiCommand::PairingProceed
+        | UiCommand::PairingCancel => {}
     }
 }
 
@@ -720,24 +997,14 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
         let Some((mut pool, mut registry, mut device)) = bootstrap(&mut state).await else {
             return;
         };
+        // The pairing wizard's exchange session, held across the UI's commands.
+        let mut pairing: Option<PairingFlow> = None;
         loop {
             tokio::select! {
                 ev = pool.next_event() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
-                    if let UiCommand::ReidentifyDevice = cmd {
-                        // A recovery device was imported: rebuild every
-                        // connection with it live, replacing the pool and the
-                        // device future joins use.
-                        if let Some((new_pool, new_device)) =
-                            reidentify(&registry, &mut state).await
-                        {
-                            pool = new_pool;
-                            device = new_device;
-                        }
-                        continue;
-                    }
-                    handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;
+                    dispatch_command(cmd, &mut pairing, &mut pool, &mut registry, &mut device, &mut state).await;
                 }
             }
         }
@@ -759,6 +1026,8 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
         let Some((mut pool, mut registry, mut device)) = bootstrap(&mut state).await else {
             return;
         };
+        // The pairing wizard's exchange session, held across the UI's commands.
+        let mut pairing: Option<PairingFlow> = None;
         loop {
             // `futures_util::select!` requires each branch future to be a
             // `FusedFuture`, hence the `.fuse()` calls.
@@ -766,19 +1035,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
                 ev = pool.next_event().fuse() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.next().fuse() => {
                     let Some(cmd) = cmd else { break };
-                    if let UiCommand::ReidentifyDevice = cmd {
-                        // A recovery device was imported: rebuild every
-                        // connection with it live, replacing the pool and the
-                        // device future joins use.
-                        if let Some((new_pool, new_device)) =
-                            reidentify(&registry, &mut state).await
-                        {
-                            pool = new_pool;
-                            device = new_device;
-                        }
-                        continue;
-                    }
-                    handle_command(cmd, &mut pool, &mut registry, &device, &mut state).await;
+                    dispatch_command(cmd, &mut pairing, &mut pool, &mut registry, &mut device, &mut state).await;
                 }
             }
         }
@@ -800,6 +1057,10 @@ fn app() -> Element {
     let mut recovery_in = use_signal(String::new);
     let mut recovery_pass_in = use_signal(String::new);
     let mut recovery_err = use_signal(String::new);
+    // Pairing wizard state: the open flag plus the paste field. The wizard's
+    // progress lives in `AppState.pairing`, driven by the pool task.
+    let mut pairing_open = use_signal(|| false);
+    let mut pairing_blob_in = use_signal(String::new);
     // Profile form state: the open flag plus the handle field.
     let mut profile_open = use_signal(|| false);
     let mut profile_handle = use_signal(String::new);
@@ -916,6 +1177,29 @@ fn app() -> Element {
             })
             .unwrap_or_else(|| "connecting...".to_string())
     };
+    // The pairing wizard's visible state, precomputed for rendering (rsx has no
+    // `if let`): the owned fields the modal reads, plus whether one is active.
+    let pairing = st.pairing.clone();
+    let pairing_active = pairing.is_some();
+    let pairing_role_label: String = match &pairing {
+        Some(v) if v.is_joiner => "This device is the new one".into(),
+        Some(_) => "This device is already set up".into(),
+        None => String::new(),
+    };
+    let pairing_out: String = pairing
+        .as_ref()
+        .map(|v| v.out_blob.clone())
+        .unwrap_or_default();
+    let pairing_fingerprint: String = pairing
+        .as_ref()
+        .map(|v| v.fingerprint.clone())
+        .unwrap_or_default();
+    let pairing_hint: String = pairing.as_ref().map(|v| v.hint.clone()).unwrap_or_default();
+    let pairing_err: String = pairing
+        .as_ref()
+        .map(|v| v.error.clone())
+        .unwrap_or_default();
+    let pairing_done = pairing.as_ref().is_some_and(|v| v.done);
     // The app root carries the theme so CSS can force the palette (System
     // leaves it to the prefers-color-scheme media query).
     let theme_attr = match st.theme {
@@ -960,6 +1244,13 @@ fn app() -> Element {
                         recovery_open.set(true);
                     },
                     "🔑"
+                }
+                button {
+                    class: "server pair",
+                    onclick: move |_| {
+                        pairing_open.set(true);
+                    },
+                    "🔗"
                 }
                 button {
                     class: "server profile",
@@ -1240,6 +1531,119 @@ fn app() -> Element {
                                     recovery_open.set(false);
                                 },
                                 "Cancel"
+                            }
+                        }
+                    }
+                }
+            }
+            if pairing_open() {
+                div { class: "modal-overlay",
+                    div { class: "modal wide pairing",
+                        p { class: "modal-title", "Pair a device" }
+                        if !pairing_active {
+                            p { class: "recovery-label",
+                                "Pair this device with another so they share one identity. Choose the role this device plays:"
+                            }
+                            div { class: "modal-actions",
+                                button {
+                                    class: "join",
+                                    onclick: move |_| {
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::PairingStart(true));
+                                    },
+                                    "Join an existing account"
+                                }
+                                button {
+                                    class: "join",
+                                    onclick: move |_| {
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::PairingStart(false));
+                                    },
+                                    "Add a new device"
+                                }
+                                button {
+                                    class: "cancel",
+                                    onclick: move |_| {
+                                        pairing_open.set(false);
+                                    },
+                                    "Cancel"
+                                }
+                            }
+                        }
+                        if pairing_active {
+                            p { class: "recovery-label", "{pairing_role_label}" }
+                            if !pairing_hint.is_empty() {
+                                p { class: "recovery-label", "{pairing_hint}" }
+                            }
+                            if !pairing_out.is_empty() {
+                                p { class: "recovery-label", "Copy this to the other device:" }
+                                textarea {
+                                    class: "recovery-blob",
+                                    readonly: true,
+                                    rows: 4,
+                                    value: "{pairing_out}",
+                                }
+                            }
+                            if !pairing_fingerprint.is_empty() {
+                                p { class: "pairing-fingerprint", "Fingerprint: {pairing_fingerprint}" }
+                                div { class: "modal-actions",
+                                    button {
+                                        class: "join",
+                                        onclick: move |_| {
+                                            let tx = cmd_tx.read();
+                                            platform::send(&tx, UiCommand::PairingProceed);
+                                        },
+                                        "Fingerprint matches — continue"
+                                    }
+                                }
+                            }
+                            if !pairing_done && pairing_fingerprint.is_empty() {
+                                textarea {
+                                    class: "recovery-blob",
+                                    rows: 4,
+                                    value: "{pairing_blob_in}",
+                                    oninput: move |e| pairing_blob_in.set(e.value()),
+                                    placeholder: "Paste the other device's blob",
+                                }
+                                div { class: "modal-actions",
+                                    button {
+                                        class: "join",
+                                        onclick: move |_| {
+                                            let blob = pairing_blob_in();
+                                            let tx = cmd_tx.read();
+                                            platform::send(&tx, UiCommand::PairingSubmit(blob));
+                                            pairing_blob_in.set(String::new());
+                                        },
+                                        "Submit"
+                                    }
+                                }
+                            }
+                            if !pairing_err.is_empty() {
+                                p { class: "recovery-error", "{pairing_err}" }
+                            }
+                            div { class: "modal-actions",
+                                if pairing_done {
+                                    button {
+                                        class: "join",
+                                        onclick: move |_| {
+                                            pairing_open.set(false);
+                                            pairing_blob_in.set(String::new());
+                                        },
+                                        "Done"
+                                    }
+                                }
+                                if !pairing_done {
+                                    button {
+                                        class: "cancel",
+                                        onclick: move |_| {
+                                            let tx = cmd_tx.read();
+                                            platform::send(&tx, UiCommand::PairingCancel);
+                                            pairing_open.set(false);
+                                            pairing_blob_in.set(String::new());
+                                        },
+                                        "Cancel"
+                                    }
+                                }
                             }
                         }
                     }

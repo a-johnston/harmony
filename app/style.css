@@ -495,7 +495,8 @@ body {
 }
 
 .server.account,
-.server.profile {
+.server.profile,
+.server.pair {
     font-size: 18px;
 }
 
@@ -528,4 +529,17 @@ body {
     font-size: 12px;
     color: #f04747;
     word-break: break-word;
+}
+
+/* Pairing wizard: the fingerprint to compare out-of-band against the other
+   device, rendered monospace and wrapping so it is easy to read character by
+   character. */
+.pairing-fingerprint {
+    font-family: monospace;
+    font-size: 12px;
+    color: var(--text);
+    word-break: break-all;
+    background: var(--draft-bg);
+    border-radius: 4px;
+    padding: 8px 10px;
 }
