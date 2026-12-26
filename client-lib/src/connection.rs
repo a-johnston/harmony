@@ -533,6 +533,20 @@ impl<'d> Connection<'d> {
         // recipient's secret — so open under that cache; key agreements and
         // unopenable content stay skipped.
         if Some(message.author) == self.user_id {
+            // The user's own self-wrap: recover the send agreement so this
+            // device can open the user's sent messages (and send more).
+            if matches!(
+                dm_content_kind(&message.content),
+                Ok(DmContentKind::SelfAgreement)
+            ) {
+                if let Ok(ka) = self.device.recover_dm_send_agreement(&message.content) {
+                    self.dm_send_agreements.insert(message.channel_id, ka);
+                }
+                return ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![],
+                };
+            }
             let plaintext = self
                 .dm_send_agreements
                 .get(&message.channel_id)
@@ -572,6 +586,11 @@ impl<'d> Connection<'d> {
                     .map(ConnectionEvent::MessageReceived)
                     .collect(),
             },
+            Ok(DmContentKind::SelfAgreement) => ConnectionUpdate {
+                // Another user's self-wrap: not ours to unwrap; stays hidden.
+                outgoing: vec![],
+                events: vec![],
+            },
             Err(_) => ConnectionUpdate {
                 outgoing: vec![],
                 events: vec![],
@@ -596,9 +615,9 @@ impl<'d> Connection<'d> {
     /// Decrypt a page of dm-channel history. History is newest-first, so a key
     /// agreement can appear *after* the messages it protects; recover agreements
     /// in a first pass, then decrypt messages in a second. The sender's own
-    /// messages open under their cached *send* agreement (skipped when the
-    /// agreement is not cached — e.g. history predating this session); key
-    /// agreements themselves stay hidden (control material). Non-dm pages pass
+    /// messages open under their *send* agreement — either the one cached at
+    /// send time or one recovered from this page's self-wrap; key agreements and
+    /// self-wraps themselves stay hidden (control material). Non-dm pages pass
     /// through unchanged.
     fn process_dm_history(&mut self, messages: Vec<Message>) -> Vec<Message> {
         let is_dm = messages
@@ -608,10 +627,18 @@ impl<'d> Connection<'d> {
             return messages;
         }
         for m in messages.iter() {
+            let kind = dm_content_kind(&m.content);
             if Some(m.author) == self.user_id {
+                // The user's own self-wrap: recover the send agreement so this
+                // device can open the user's sent messages (and send more).
+                if matches!(kind, Ok(DmContentKind::SelfAgreement)) {
+                    if let Ok(ka) = self.device.recover_dm_send_agreement(&m.content) {
+                        self.dm_send_agreements.insert(m.channel_id, ka);
+                    }
+                }
                 continue;
             }
-            if let Ok(DmContentKind::KeyAgreement) = dm_content_kind(&m.content) {
+            if let Ok(DmContentKind::KeyAgreement) = kind {
                 if let Ok(ka) = self.device.recover_dm_key_agreement(&m.content) {
                     self.dm_recv_agreements.insert(m.channel_id, ka);
                 }
@@ -810,7 +837,12 @@ impl<'d> Connection<'d> {
             Some(agreement) => agreement,
             None => {
                 let agreement = DmKeyAgreement::establish(recipient_dm_public, DM_SEND_SECRET_ID)?;
-                frames.push(self.send_message(channel_id, &agreement.key_agreement_envelope()?));
+                let ka_env = agreement.key_agreement_envelope()?;
+                // Wrap the shared secret to this user's own DM key so the user's
+                // other devices can read — and send in — this dm.
+                let self_env = agreement.self_envelope(&self.device.dm_public_bytes())?;
+                frames.push(self.send_message(channel_id, &ka_env));
+                frames.push(self.send_message(channel_id, &self_env));
                 self.dm_send_agreements
                     .insert(channel_id, agreement.clone());
                 agreement
@@ -1815,25 +1847,32 @@ mod tests {
     }
 
     #[test]
-    fn send_dm_emits_the_key_agreement_once_then_seals() {
+    fn send_dm_emits_the_key_agreement_and_self_wrap_once_then_seals() {
         let alice = setup_device(b"alice secret");
         let bob = setup_device(b"bob secret");
         let mut conn = connected(&alice);
 
-        // The first send emits the key agreement, then the sealed message.
+        // The first send emits the key agreement, the sender's self-wrap, then
+        // the sealed message.
         let frames = conn
             .send_dm(5, &bob.dm_public_bytes(), b"hello dm")
             .expect("send_dm");
-        assert_eq!(frames.len(), 2, "key agreement then message");
+        assert_eq!(frames.len(), 3, "key agreement + self-wrap + message");
         let ka_env = send_content(&frames[0]);
-        let sealed = send_content(&frames[1]);
+        let self_env = send_content(&frames[1]);
+        let sealed = send_content(&frames[2]);
         assert_eq!(
             dm_content_kind(&ka_env).unwrap(),
             DmContentKind::KeyAgreement
         );
+        assert_eq!(
+            dm_content_kind(&self_env).unwrap(),
+            DmContentKind::SelfAgreement
+        );
         assert_eq!(dm_content_kind(&sealed).unwrap(), DmContentKind::Message);
 
-        // Bob recovers the agreement and opens the message under the channel AAD.
+        // Bob (the recipient) recovers the agreement and opens the message under
+        // the channel AAD.
         let bob_ka = bob.recover_dm_key_agreement(&ka_env).expect("recover");
         assert_eq!(bob_ka.open(&sealed, &dm_aad(5)).unwrap(), b"hello dm");
 
@@ -1844,5 +1883,73 @@ mod tests {
         assert_eq!(frames.len(), 1, "the agreement is reused");
         let sealed2 = send_content(&frames[0]);
         assert_eq!(bob_ka.open(&sealed2, &dm_aad(5)).unwrap(), b"again");
+    }
+
+    #[test]
+    fn a_new_session_recovers_the_send_agreement_from_the_self_wrap() {
+        let alice = setup_device(b"alice secret");
+        let bob = setup_device(b"bob secret");
+        let mut conn = connected(&alice);
+        let alice_id = conn.user_id().expect("connected");
+
+        // Alice opens the dm channel with Bob and sends a first message: the
+        // key agreement, her self-wrap, and the sealed message go out.
+        let open = conn.open_dm(8);
+        let rid = match &open {
+            Frame::OpenDm { request_id, .. } => *request_id,
+            other => panic!("expected OpenDm, got {other:?}"),
+        };
+        conn.handle(Frame::DmChannel {
+            request_id: rid,
+            channel_id: 5,
+        });
+        let frames = conn
+            .send_dm(5, &bob.dm_public_bytes(), b"hello dm")
+            .expect("send_dm");
+        assert_eq!(frames.len(), 3);
+        let self_env = send_content(&frames[1]);
+        let sealed = send_content(&frames[2]);
+
+        // A *fresh* connection for the same device — a new session — has no
+        // cached send agreement. It tracks the channel, then loads a history
+        // page whose message precedes the self-wrap that protects it.
+        let mut conn2 = connected(&alice);
+        let open2 = conn2.open_dm(8);
+        let rid2 = match &open2 {
+            Frame::OpenDm { request_id, .. } => *request_id,
+            other => panic!("expected OpenDm, got {other:?}"),
+        };
+        conn2.handle(Frame::DmChannel {
+            request_id: rid2,
+            channel_id: 5,
+        });
+
+        let dm_msg = |id: MessageId, content: String| Message {
+            id,
+            channel_id: 5,
+            author: alice_id,
+            position_seq: id,
+            revision_seq: 1,
+            content,
+            created_at: 0,
+            edited_at: None,
+        };
+        let fetch = conn2.fetch_history(5, 0, 50);
+        let fetch_rid = match &fetch {
+            Frame::History { request_id, .. } => *request_id,
+            other => panic!("expected History, got {other:?}"),
+        };
+        // Newest-first: the message (position 2) precedes the self-wrap (position 1).
+        let update = conn2.handle(Frame::HistoryOk {
+            request_id: fetch_rid,
+            messages: vec![dm_msg(2, sealed), dm_msg(1, self_env)],
+        });
+        match &update.events[..] {
+            [ConnectionEvent::HistoryReceived { messages, .. }] => {
+                assert_eq!(messages.len(), 1, "the self-wrap is not surfaced");
+                assert_eq!(messages[0].content, "hello dm");
+            }
+            other => panic!("expected HistoryReceived, got {other:?}"),
+        }
     }
 }

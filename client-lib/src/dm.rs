@@ -1,12 +1,14 @@
 //! End-to-end encryption for direct messages (M6).
 //!
 //! A dm channel's `Message.content` holds an encoded [`DmEnvelope`]: either a
-//! lightweight `Message` (a nonce + ciphertext under the DM's shared secret) or
-//! a one-time `KeyAgreement` carrying the ML-KEM encapsulated key so the
-//! recipient can recover that shared secret. The asymmetric encapsulation
-//! happens once per DM (per direction); per-message work is symmetric. The key
-//! agreement rides along with the channel history — it is an ordinary message —
-//! so loading a channel fetches it and individual messages stay lightweight.
+//! lightweight `Message` (a nonce + ciphertext under the DM's shared secret), a
+//! one-time `KeyAgreement` carrying the ML-KEM encapsulated key so the recipient
+//! can recover that shared secret, or a `SelfAgreement` — the sender's own
+//! wrapped copy of the send secret so the sender's *other* devices can read and
+//! send in the dm. The asymmetric encapsulation happens once per DM (per
+//! direction); per-message work is symmetric. The key agreement and the
+//! self-wrap ride along with the channel history — they are ordinary messages —
+//! so loading a channel fetches them and individual messages stay lightweight.
 //!
 //! This module is pure (no I/O, no async), sitting on the `harmony-crypto` DM
 //! primitives, so the E2EE logic is testable in isolation like the rest of
@@ -56,6 +58,16 @@ enum DmEnvelope {
     /// A one-time key agreement: the ML-KEM encapsulated key the recipient
     /// decapsulates with their DM secret to recover the shared secret.
     KeyAgreement { secret_id: u64, ct: Vec<u8> },
+    /// The sender's own wrapped copy of a send agreement, so the sender's other
+    /// devices can read — and send in — the dm. `ct` is an ML-KEM encapsulation
+    /// to the sender's own DM public key; `wrapped` is the agreement's shared
+    /// secret encrypted under that self-derived secret.
+    SelfAgreement {
+        secret_id: u64,
+        ct: Vec<u8>,
+        nonce: [u8; DM_NONCE_LEN],
+        wrapped: Vec<u8>,
+    },
 }
 
 /// What a dm message's content envelope carries.
@@ -63,11 +75,13 @@ enum DmEnvelope {
 /// The recipient uses this to dispatch a freshly loaded channel: a
 /// [`KeyAgreement`](DmContentKind::KeyAgreement) is recovered into a
 /// [`DmKeyAgreement`], a [`Message`](DmContentKind::Message) is opened with an
-/// already-recovered agreement.
+/// already-recovered agreement, and a [`SelfAgreement`](DmContentKind::SelfAgreement)
+/// is the sender's own wrapped copy, recovered by the sender's other devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmContentKind {
     KeyAgreement,
     Message,
+    SelfAgreement,
 }
 
 /// Classify a dm message's content envelope without exposing its payload.
@@ -75,6 +89,7 @@ pub fn dm_content_kind(content: &str) -> Result<DmContentKind> {
     Ok(match decode_envelope(content)? {
         DmEnvelope::Message { .. } => DmContentKind::Message,
         DmEnvelope::KeyAgreement { .. } => DmContentKind::KeyAgreement,
+        DmEnvelope::SelfAgreement { .. } => DmContentKind::SelfAgreement,
     })
 }
 
@@ -154,7 +169,9 @@ impl DmKeyAgreement {
                     shared,
                 })
             }
-            DmEnvelope::Message { .. } => Err(anyhow!("expected a key-agreement envelope")),
+            DmEnvelope::Message { .. } | DmEnvelope::SelfAgreement { .. } => {
+                Err(anyhow!("expected a key-agreement envelope"))
+            }
         }
     }
 
@@ -171,7 +188,57 @@ impl DmKeyAgreement {
                 }
                 Ok(dm_decrypt(&self.shared, &nonce, aad, &ciphertext)?)
             }
-            DmEnvelope::KeyAgreement { .. } => Err(anyhow!("expected a message envelope")),
+            DmEnvelope::KeyAgreement { .. } | DmEnvelope::SelfAgreement { .. } => {
+                Err(anyhow!("expected a message envelope"))
+            }
+        }
+    }
+
+    /// Sender side: wrap this agreement's shared secret to the sender's own DM
+    /// public key, as a `SelfAgreement` envelope. The sender's other devices —
+    /// which hold the same DM secret — recover it and can then read, and send
+    /// in, the dm. It rides the channel history as an ordinary (hidden) message,
+    /// so a sender device that loads the channel recovers the agreement without
+    /// any device-to-device exchange.
+    pub fn self_envelope(&self, sender_dm_public: &[u8]) -> Result<String> {
+        let (ct, self_secret) = dm_encapsulate(sender_dm_public)?;
+        // The encapsulation is fresh per call, so the self-derived secret — and
+        // thus the fixed nonce — is unique per wrap (mirrors enrollment).
+        let nonce = [0u8; DM_NONCE_LEN];
+        let wrapped = dm_encrypt(&self_secret, &nonce, SELF_AGREEMENT_DOMAIN, &self.shared)?;
+        encode_envelope(&DmEnvelope::SelfAgreement {
+            secret_id: self.secret_id,
+            ct,
+            nonce,
+            wrapped,
+        })
+    }
+
+    /// Device side: recover the send agreement from a `SelfAgreement` envelope
+    /// using this device's DM secret. The result is a send-side agreement
+    /// (shared secret + secret id) usable to seal and open; the recipient's
+    /// encapsulated key is only needed to emit the key agreement once, so `ct`
+    /// is left empty.
+    pub fn recover_from_self(dm_secret: &[u8], self_envelope: &str) -> Result<Self> {
+        match decode_envelope(self_envelope)? {
+            DmEnvelope::SelfAgreement {
+                secret_id,
+                ct,
+                nonce,
+                wrapped,
+            } => {
+                let self_secret = dm_decapsulate(dm_secret, &ct)?;
+                let shared = dm_decrypt(&self_secret, &nonce, SELF_AGREEMENT_DOMAIN, &wrapped)?;
+                let shared: [u8; SHARED_SECRET_LEN] = shared
+                    .try_into()
+                    .map_err(|_| anyhow!("self-wrapped shared secret has the wrong length"))?;
+                Ok(Self {
+                    secret_id,
+                    ct: Vec::new(),
+                    shared,
+                })
+            }
+            _ => Err(anyhow!("expected a self-agreement envelope")),
         }
     }
 }
@@ -180,6 +247,11 @@ impl DmKeyAgreement {
 /// key-auth domains so a wrapped enrollment blob can never be confused with (or
 /// replayed as) other DM crypto.
 const ENROLLMENT_DOMAIN: &[u8] = b"harmony/dm-enrollment/v1";
+
+/// Domain separation for the sender's self-wrap of a send agreement, distinct
+/// from the message, key-auth, and enrollment domains so a self-wrap blob can
+/// never be confused with (or replayed as) other DM crypto.
+const SELF_AGREEMENT_DOMAIN: &[u8] = b"harmony/dm-self-agreement/v1";
 
 /// A user's DM keypair, wrapped for enrollment of a newly paired device.
 ///
@@ -357,5 +429,47 @@ mod tests {
         let enrollment = wrap_dm_keypair(&user, &joiner_wrapping.public_bytes()).expect("wrap");
         // Mallory has the enrollment blob but not the joiner's wrapping secret.
         assert!(unwrap_dm_keypair(&mallory_wrapping.secret_bytes(), &enrollment).is_err());
+    }
+
+    #[test]
+    fn self_wrap_round_trips() {
+        let user = DmKeyPair::generate();
+        let recipient = DmKeyPair::generate();
+        let agreement = DmKeyAgreement::establish(&recipient.public_bytes(), 1).unwrap();
+        let self_env = agreement.self_envelope(&user.public_bytes()).unwrap();
+        assert_eq!(
+            dm_content_kind(&self_env).unwrap(),
+            DmContentKind::SelfAgreement
+        );
+        // The sender's device (same DM secret) recovers the agreement ...
+        let recovered = DmKeyAgreement::recover_from_self(&user.secret_bytes(), &self_env).unwrap();
+        assert_eq!(recovered.shared, agreement.shared);
+        // ... opens a message sealed under it ...
+        let sealed = agreement
+            .seal(&[9; DM_NONCE_LEN], b"sent secret", b"")
+            .unwrap();
+        assert_eq!(recovered.open(&sealed, b"").unwrap(), b"sent secret");
+        // ... and seals a message the original agreement opens.
+        let sealed2 = recovered.seal(&[8; DM_NONCE_LEN], b"again", b"").unwrap();
+        assert_eq!(agreement.open(&sealed2, b"").unwrap(), b"again");
+    }
+
+    #[test]
+    fn self_wrap_with_the_wrong_dm_secret_fails() {
+        let user = DmKeyPair::generate();
+        let mallory = DmKeyPair::generate();
+        let recipient = DmKeyPair::generate();
+        let agreement = DmKeyAgreement::establish(&recipient.public_bytes(), 1).unwrap();
+        let self_env = agreement.self_envelope(&user.public_bytes()).unwrap();
+        // Mallory has the self-wrap but not the user's DM secret.
+        assert!(DmKeyAgreement::recover_from_self(&mallory.secret_bytes(), &self_env).is_err());
+    }
+
+    #[test]
+    fn a_non_self_envelope_is_rejected_by_recover_from_self() {
+        let recipient = DmKeyPair::generate();
+        let agreement = DmKeyAgreement::establish(&recipient.public_bytes(), 1).unwrap();
+        let sealed = agreement.seal(&[9; DM_NONCE_LEN], b"x", b"").unwrap();
+        assert!(DmKeyAgreement::recover_from_self(&[0u8; 64], &sealed).is_err());
     }
 }

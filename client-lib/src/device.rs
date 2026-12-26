@@ -74,6 +74,17 @@ impl Device {
         crate::dm::DmKeyAgreement::recover(&self.dm_keypair.secret_bytes(), key_agreement)
     }
 
+    /// Recover a send agreement from a self-wrap envelope using this device's
+    /// DM secret, so the device can read — and send in — DMs the user sent. The
+    /// secret stays inside the device; the caller gets back a
+    /// [`DmKeyAgreement`] to seal/open with.
+    pub fn recover_dm_send_agreement(
+        &self,
+        self_envelope: &str,
+    ) -> anyhow::Result<crate::dm::DmKeyAgreement> {
+        crate::dm::DmKeyAgreement::recover_from_self(&self.dm_keypair.secret_bytes(), self_envelope)
+    }
+
     /// Wrap this device's DM keypair to a recipient's ML-KEM wrapping public key,
     /// enrolling a newly paired device into the user's DMs. The recipient
     /// unwraps it with its wrapping secret (see [`crate::dm::unwrap_dm_keypair`]).
