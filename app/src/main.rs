@@ -62,6 +62,11 @@ enum UiCommand {
     /// Open (or resume) the DM channel with `peer` on the selected server and
     /// jump to it.
     OpenDm(UserId),
+    /// Join the voice channel `ch` on the selected server. Membership is
+    /// confirmed by the `VoiceMemberJoined` push, not by this command.
+    JoinVoice(ChannelId),
+    /// Leave the voice channel currently joined on the selected server.
+    LeaveVoice,
 }
 
 fn channel_label(ch: &ChannelInfo, handles: &HashMap<UserId, String>) -> String {
@@ -153,6 +158,18 @@ fn import_recovery_blob(blob_b64: &str, passphrase: &str) -> anyhow::Result<()> 
     save_device(&device)
 }
 
+/// One server's voice state: the channel joined (if any), its member list,
+/// the join spinner flag, and a join-failure reason. Membership is server-owned
+/// true state: the join spinner drops when the self `VoiceMemberJoined`
+/// broadcast arrives, and a rejected join surfaces its reason here.
+#[derive(Clone, Default)]
+struct VoiceState {
+    channel: Option<ChannelId>,
+    members: Vec<UserId>,
+    joining: bool,
+    error: String,
+}
+
 /// Everything the UI renders, keyed by server so many deployments show side by
 /// side. The pool task mutates it; `app` reads a snapshot each render.
 #[derive(Clone, Default)]
@@ -171,6 +188,8 @@ struct AppState {
     /// Display handles per server (user id -> handle), folded from the
     /// on-connect `HandlesReceived` push and live `HandleChanged` broadcasts.
     handles_by_server: HashMap<ServerEntryId, HashMap<UserId, String>>,
+    /// Voice state per server (one active voice channel at a time).
+    voice_by_server: HashMap<ServerEntryId, VoiceState>,
     status: String,
 }
 
@@ -294,6 +313,55 @@ fn route_event(ev: anyhow::Result<(ServerEntryId, ConnectionEvent)>, state: &mut
                 .entry(server_id)
                 .or_default()
                 .insert(user_id, handle);
+        }
+        ConnectionEvent::VoiceMemberJoined {
+            user_id,
+            channel_id,
+        } => {
+            let self_id = state.read().user_id_by_server.get(&server_id).copied();
+            let mut st = state.write();
+            if let Some(v) = st.voice_by_server.get_mut(&server_id) {
+                if v.channel == Some(channel_id) {
+                    if !v.members.contains(&user_id) {
+                        v.members.push(user_id);
+                    }
+                    // The joiner's own broadcast is the true state that drops
+                    // the spinner (DESIGN.md -> Voice and video).
+                    if Some(user_id) == self_id {
+                        v.joining = false;
+                    }
+                }
+            }
+        }
+        ConnectionEvent::VoiceMemberLeft {
+            user_id,
+            channel_id,
+        } => {
+            let self_id = state.read().user_id_by_server.get(&server_id).copied();
+            let mut st = state.write();
+            if let Some(v) = st.voice_by_server.get_mut(&server_id) {
+                if v.channel == Some(channel_id) {
+                    v.members.retain(|m| *m != user_id);
+                    if Some(user_id) == self_id {
+                        v.channel = None;
+                        v.members.clear();
+                        v.joining = false;
+                    }
+                }
+            }
+        }
+        ConnectionEvent::RequestFailed { message, .. } => {
+            // A correlated RPC failure normally goes to the call that issued
+            // it; the one that surfaces here is a rejected voice join (the
+            // join is fire-and-forget). Drop the spinner and show why.
+            let mut st = state.write();
+            if let Some(v) = st.voice_by_server.get_mut(&server_id) {
+                if v.joining {
+                    v.joining = false;
+                    v.channel = None;
+                    v.error = format!("join failed: {message}");
+                }
+            }
         }
         _ => {}
     }
@@ -424,6 +492,73 @@ async fn handle_command(
                             }
                         }
                         Err(e) => state.write().status = format!("dm failed: {e}"),
+                    }
+                }
+            }
+        }
+        UiCommand::JoinVoice(ch) => {
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                if let Some(conn) = pool.conn(sid) {
+                    // One active voice per server: leave a previous channel
+                    // before joining the new one.
+                    let previous = state
+                        .read()
+                        .voice_by_server
+                        .get(&sid)
+                        .and_then(|v| v.channel);
+                    if let Some(old) = previous {
+                        if old != ch {
+                            let _ = conn.voice_leave(old).await;
+                        }
+                    }
+                    {
+                        let mut st = state.write();
+                        let v = st.voice_by_server.entry(sid).or_default();
+                        v.channel = Some(ch);
+                        v.members.clear();
+                        v.joining = true;
+                        v.error.clear();
+                    }
+                    if let Err(e) = conn.voice_join(ch).await {
+                        let mut st = state.write();
+                        let v = st.voice_by_server.entry(sid).or_default();
+                        v.channel = None;
+                        v.joining = false;
+                        v.error = format!("join failed: {e}");
+                    } else if let Ok(members) = conn.voice_members(ch).await {
+                        // The server processes the join before this query, so
+                        // the list already includes us; later joins arrive as
+                        // broadcasts.
+                        let mut st = state.write();
+                        let v = st.voice_by_server.entry(sid).or_default();
+                        v.members = members;
+                    }
+                }
+            }
+        }
+        UiCommand::LeaveVoice => {
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                let current = state
+                    .read()
+                    .voice_by_server
+                    .get(&sid)
+                    .and_then(|v| v.channel);
+                if let Some(ch) = current {
+                    if let Some(conn) = pool.conn(sid) {
+                        if let Err(e) = conn.voice_leave(ch).await {
+                            state.write().voice_by_server.entry(sid).or_default().error =
+                                format!("leave failed: {e}");
+                        }
+                    }
+                    // Clear locally for responsiveness; the self
+                    // `VoiceMemberLeft` broadcast is the confirming true state.
+                    let mut st = state.write();
+                    if let Some(v) = st.voice_by_server.get_mut(&sid) {
+                        v.channel = None;
+                        v.members.clear();
+                        v.joining = false;
                     }
                 }
             }
@@ -583,6 +718,22 @@ fn app() -> Element {
     let profile_is_self = profile_target.is_some_and(|id| Some(id) == self_id);
     // The id line is only worth showing when a handle differs from it.
     let profile_has_handle = profile_target.is_some_and(|id| handles.contains_key(&id));
+    // The selected channel's voice state and membership, for the voice panel.
+    let selected_channel_id = st.selected_channel;
+    let selected_is_voice = selected_server
+        .and_then(|sid| st.channels_by_server.get(&sid))
+        .and_then(|chs| chs.iter().find(|c| Some(c.id) == selected_channel_id))
+        .is_some_and(|c| c.kind == ChannelKind::Voice);
+    let voice: VoiceState = selected_server
+        .and_then(|sid| st.voice_by_server.get(&sid))
+        .cloned()
+        .unwrap_or_default();
+    let in_voice = voice.channel.is_some() && voice.channel == selected_channel_id;
+    let member_rows: Vec<(u32, String)> = voice
+        .members
+        .iter()
+        .map(|uid| (avatar_hue(*uid), display_name(*uid, &handles)))
+        .collect();
     let who = selected_server
         .and_then(|sid| st.user_id_by_server.get(&sid).copied())
         .map(|id| match handles.get(&id) {
@@ -682,23 +833,68 @@ fn app() -> Element {
             main { class: "main",
                 p { class: "status", "{st.status}" }
                 p { class: "who", "{who}" }
-                div { class: "messages",
-                    for (author, hue, name, time, content) in rows {
-                        div { class: "message",
-                            div {
-                                class: "avatar",
-                                style: format!("background: hsl({hue}, 55%, 45%)"),
-                            }
-                            div { class: "message-body",
-                                div { class: "message-header",
-                                    span {
-                                        class: "message-author",
-                                        onclick: move |_| profile_user.set(Some(author)),
-                                        "{name}"
+                if selected_is_voice {
+                    div { class: "voice-panel",
+                        p { class: "voice-title", "Voice" }
+                        if voice.joining {
+                            p { class: "voice-status", "connecting..." }
+                        }
+                        if !voice.error.is_empty() {
+                            p { class: "recovery-error", "{voice.error}" }
+                        }
+                        if in_voice {
+                            div { class: "voice-members",
+                                for (hue, name) in member_rows {
+                                    div { class: "voice-member",
+                                        div {
+                                            class: "avatar",
+                                            style: format!("background: hsl({hue}, 55%, 45%)"),
+                                        }
+                                        span { class: "voice-member-name", "{name}" }
                                     }
-                                    span { class: "message-time", "{time}" }
                                 }
-                                div { class: "message-content", "{content}" }
+                            }
+                            button {
+                                class: "voice-leave",
+                                onclick: move |_| {
+                                    let tx = cmd_tx.read();
+                                    platform::send(&tx, UiCommand::LeaveVoice);
+                                },
+                                "Leave"
+                            }
+                        } else if !voice.joining {
+                            button {
+                                class: "voice-join",
+                                onclick: move |_| {
+                                    let tx = cmd_tx.read();
+                                    platform::send(
+                                        &tx,
+                                        UiCommand::JoinVoice(selected_channel_id.unwrap_or(0)),
+                                    );
+                                },
+                                "Join"
+                            }
+                        }
+                    }
+                } else {
+                    div { class: "messages",
+                        for (author, hue, name, time, content) in rows {
+                            div { class: "message",
+                                div {
+                                    class: "avatar",
+                                    style: format!("background: hsl({hue}, 55%, 45%)"),
+                                }
+                                div { class: "message-body",
+                                    div { class: "message-header",
+                                        span {
+                                            class: "message-author",
+                                            onclick: move |_| profile_user.set(Some(author)),
+                                            "{name}"
+                                        }
+                                        span { class: "message-time", "{time}" }
+                                    }
+                                    div { class: "message-content", "{content}" }
+                                }
                             }
                         }
                     }

@@ -116,6 +116,79 @@ body {
     padding: 8px 8px 2px;
 }
 
+/* Voice panel (shown when a voice channel is selected). */
+.voice-panel {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.voice-title {
+    font-weight: 600;
+    color: var(--text-strong);
+    font-size: 15px;
+}
+
+.voice-status {
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
+.voice-members {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.voice-member {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.voice-member .avatar {
+    width: 28px;
+    height: 28px;
+    margin-top: 0;
+}
+
+.voice-member-name {
+    font-size: 14px;
+    color: var(--text);
+}
+
+.voice-join,
+.voice-leave {
+    padding: 8px 16px;
+    border-radius: 4px;
+    cursor: pointer;
+    align-self: flex-start;
+    font-size: 14px;
+}
+
+.voice-join {
+    border: none;
+    background: var(--accent);
+    color: var(--on-accent);
+}
+
+.voice-join:hover {
+    background: var(--accent-hover);
+}
+
+.voice-leave {
+    border: 1px solid var(--text-muted);
+    background: transparent;
+    color: var(--text);
+}
+
+.voice-leave:hover {
+    background: var(--hover-bg);
+}
+
 .channel,
 .refresh {
     text-align: left;
