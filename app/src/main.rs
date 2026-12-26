@@ -64,10 +64,16 @@ enum UiCommand {
     OpenDm(UserId),
 }
 
-fn channel_label(ch: &ChannelInfo) -> String {
+fn channel_label(ch: &ChannelInfo, handles: &HashMap<UserId, String>) -> String {
     match ch.kind {
-        // A dm channel carries no name; show its id so it is distinguishable.
-        ChannelKind::Dm => format!("dm #{}", ch.id),
+        // A dm channel is labelled with its peer's handle when known.
+        ChannelKind::Dm => match ch.peer {
+            Some(peer) => match handles.get(&peer) {
+                Some(h) => format!("DM with {h}"),
+                None => format!("DM with user {peer}"),
+            },
+            None => format!("dm #{}", ch.id),
+        },
         ChannelKind::Text | ChannelKind::Voice => {
             ch.name.clone().unwrap_or_else(|| "(unnamed)".to_string())
         }
@@ -523,10 +529,27 @@ fn app() -> Element {
         .and_then(|sid| servers.iter().find(|(id, _)| *id == sid))
         .map(|(_, name)| name.clone())
         .unwrap_or_default();
-    let channels: Vec<(ChannelId, String)> = selected_server
-        .and_then(|sid| st.channels_by_server.get(&sid))
-        .map(|chs| chs.iter().map(|ch| (ch.id, channel_label(ch))).collect())
+    // Owned handle map for the selected server, for name rendering.
+    let handles: HashMap<UserId, String> = selected_server
+        .and_then(|sid| st.handles_by_server.get(&sid))
+        .cloned()
         .unwrap_or_default();
+    // The channel list splits into community channels and direct messages
+    // (dms render below them), each labelled for rendering.
+    let mut community: Vec<(ChannelId, String)> = Vec::new();
+    let mut dms: Vec<(ChannelId, String)> = Vec::new();
+    if let Some(sid) = selected_server {
+        if let Some(chs) = st.channels_by_server.get(&sid) {
+            for ch in chs {
+                let label = channel_label(ch, &handles);
+                if ch.kind == ChannelKind::Dm {
+                    dms.push((ch.id, label));
+                } else {
+                    community.push((ch.id, label));
+                }
+            }
+        }
+    }
     let messages: Vec<Message> = match (selected_server, st.selected_channel) {
         (Some(sid), Some(ch)) => st
             .messages_by_channel
@@ -535,11 +558,6 @@ fn app() -> Element {
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    // Owned handle map for the selected server, for name rendering.
-    let handles: HashMap<UserId, String> = selected_server
-        .and_then(|sid| st.handles_by_server.get(&sid))
-        .cloned()
-        .unwrap_or_default();
     // Owned per-message render data: the author-name onclick closure captures
     // a Copy user id rather than a reference into this render's snapshot
     // (event handlers must be 'static).
@@ -563,6 +581,8 @@ fn app() -> Element {
         .unwrap_or_default();
     let self_id = selected_server.and_then(|sid| st.user_id_by_server.get(&sid).copied());
     let profile_is_self = profile_target.is_some_and(|id| Some(id) == self_id);
+    // The id line is only worth showing when a handle differs from it.
+    let profile_has_handle = profile_target.is_some_and(|id| handles.contains_key(&id));
     let who = selected_server
         .and_then(|sid| st.user_id_by_server.get(&sid).copied())
         .map(|id| match handles.get(&id) {
@@ -633,7 +653,7 @@ fn app() -> Element {
                         },
                         "Refresh"
                     }
-                    for (ch_id, label) in channels {
+                    for (ch_id, label) in community {
                         button {
                             class: if st.selected_channel == Some(ch_id) { "channel active" } else { "channel" },
                             onclick: move |_| {
@@ -641,6 +661,19 @@ fn app() -> Element {
                                 platform::send(&tx, UiCommand::SelectChannel(ch_id));
                             },
                             "{label}"
+                        }
+                    }
+                    if !dms.is_empty() {
+                        p { class: "dm-heading", "Direct messages" }
+                        for (ch_id, label) in dms {
+                            button {
+                                class: if st.selected_channel == Some(ch_id) { "channel active" } else { "channel" },
+                                onclick: move |_| {
+                                    let tx = cmd_tx.read();
+                                    platform::send(&tx, UiCommand::SelectChannel(ch_id));
+                                },
+                                "{label}"
+                            }
                         }
                     }
                 }
@@ -851,7 +884,9 @@ fn app() -> Element {
                 div { class: "modal-overlay",
                     div { class: "modal",
                         p { class: "modal-title", "{profile_name}" }
-                        p { class: "recovery-label", "user {profile_target.unwrap_or(0)}" }
+                        if profile_has_handle {
+                            p { class: "recovery-label", "user {profile_target.unwrap_or(0)}" }
+                        }
                         if !profile_is_self {
                             div { class: "modal-actions",
                                 button {
