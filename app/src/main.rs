@@ -668,6 +668,11 @@ async fn route_event(
                 entry.insert(h.user_id, h.handle);
             }
         }
+        ConnectionEvent::TurnServersReceived { servers } => {
+            // Store the deployment's TURN relay so this server's voice/video can
+            // relay through it when STUN alone finds no path.
+            pool.set_turn_servers(server_id, servers);
+        }
         ConnectionEvent::HandleChanged { user_id, handle } => {
             state
                 .write()
