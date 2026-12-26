@@ -186,6 +186,11 @@ body {
     font-weight: 600;
     color: var(--text-strong);
     font-size: 15px;
+    cursor: pointer;
+}
+
+.message-author:hover {
+    text-decoration: underline;
 }
 
 .message-time {

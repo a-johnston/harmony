@@ -59,6 +59,9 @@ enum UiCommand {
     JoinServer(String, String),
     /// Set this device's display handle on the selected server.
     SetHandle(String),
+    /// Open (or resume) the DM channel with `peer` on the selected server and
+    /// jump to it.
+    OpenDm(UserId),
 }
 
 fn channel_label(ch: &ChannelInfo) -> String {
@@ -378,6 +381,33 @@ async fn handle_command(
                 }
             }
         }
+        UiCommand::OpenDm(peer) => {
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                if let Some(conn) = pool.conn(sid) {
+                    match conn.open_dm(peer).await {
+                        Ok(channel_id) => {
+                            // Surface the dm channel in the list and jump to it.
+                            if let Ok(chs) = conn.list_channels().await {
+                                state.write().channels_by_server.insert(sid, chs);
+                            }
+                            if let Ok(hist) = conn.fetch_history(channel_id, 0, 50).await {
+                                state
+                                    .write()
+                                    .messages_by_channel
+                                    .insert((sid, channel_id), hist);
+                            }
+                            {
+                                let mut st = state.write();
+                                st.selected_channel = Some(channel_id);
+                                st.status = "dm opened".into();
+                            }
+                        }
+                        Err(e) => state.write().status = format!("dm failed: {e}"),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -454,6 +484,8 @@ fn app() -> Element {
     // Profile form state: the open flag plus the handle field.
     let mut profile_open = use_signal(|| false);
     let mut profile_handle = use_signal(String::new);
+    // Profile panel: the user whose profile is open (set by an author click).
+    let mut profile_user = use_signal(|| None::<UserId>);
 
     // Command channel: the UI sends commands, the pool task owns the pool and
     // executes them. `Signal` is `Copy`, so the sender is readable from any
@@ -494,6 +526,29 @@ fn app() -> Element {
         .and_then(|sid| st.handles_by_server.get(&sid))
         .cloned()
         .unwrap_or_default();
+    // Owned per-message render data: the author-name onclick closure captures
+    // a Copy user id rather than a reference into this render's snapshot
+    // (event handlers must be 'static).
+    let rows: Vec<(UserId, u32, String, String, String)> = messages
+        .iter()
+        .map(|m| {
+            (
+                m.author,
+                avatar_hue(m.author),
+                display_name(m.author, &handles),
+                message_time(m.created_at),
+                m.content.clone(),
+            )
+        })
+        .collect();
+    // The profile-panel target, precomputed for rendering: rsx has no
+    // `if let`, so the modal gates on `is_some` and reads the owned values.
+    let profile_target = profile_user();
+    let profile_name: String = profile_target
+        .map(|id| display_name(id, &handles))
+        .unwrap_or_default();
+    let self_id = selected_server.and_then(|sid| st.user_id_by_server.get(&sid).copied());
+    let profile_is_self = profile_target.is_some_and(|id| Some(id) == self_id);
     let who = selected_server
         .and_then(|sid| st.user_id_by_server.get(&sid).copied())
         .map(|id| match handles.get(&id) {
@@ -581,21 +636,22 @@ fn app() -> Element {
                 p { class: "status", "{st.status}" }
                 p { class: "who", "{who}" }
                 div { class: "messages",
-                    for msg in messages.iter() {
+                    for (author, hue, name, time, content) in rows {
                         div { class: "message",
                             div {
                                 class: "avatar",
-                                style: format!(
-                                    "background: hsl({}, 55%, 45%)",
-                                    avatar_hue(msg.author)
-                                ),
+                                style: format!("background: hsl({hue}, 55%, 45%)"),
                             }
                             div { class: "message-body",
                                 div { class: "message-header",
-                                    span { class: "message-author", "{display_name(msg.author, &handles)}" }
-                                    span { class: "message-time", "{message_time(msg.created_at)}" }
+                                    span {
+                                        class: "message-author",
+                                        onclick: move |_| profile_user.set(Some(author)),
+                                        "{name}"
+                                    }
+                                    span { class: "message-time", "{time}" }
                                 }
-                                div { class: "message-content", "{msg.content}" }
+                                div { class: "message-content", "{content}" }
                             }
                         }
                     }
@@ -772,6 +828,35 @@ fn app() -> Element {
                                     profile_open.set(false);
                                 },
                                 "Cancel"
+                            }
+                        }
+                    }
+                }
+            }
+            if profile_target.is_some() {
+                div { class: "modal-overlay",
+                    div { class: "modal",
+                        p { class: "modal-title", "{profile_name}" }
+                        p { class: "recovery-label", "user {profile_target.unwrap_or(0)}" }
+                        if !profile_is_self {
+                            div { class: "modal-actions",
+                                button {
+                                    class: "join",
+                                    onclick: move |_| {
+                                        let target = profile_target.unwrap_or(0);
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::OpenDm(target));
+                                        profile_user.set(None);
+                                    },
+                                    "Start DM"
+                                }
+                                button {
+                                    class: "cancel",
+                                    onclick: move |_| {
+                                        profile_user.set(None);
+                                    },
+                                    "Close"
+                                }
                             }
                         }
                     }
