@@ -101,7 +101,8 @@ with zero front-end involvement.
 - **Recovery blobs** (`crypto::secret_box`): the portable, optionally
   passphrase-sealed export of a device for restoring it elsewhere
   ([identity.md](identity.md) → Where it lives). Import saves the device;
-  applying it live is planned work (today it takes effect on reload).
+  the app then re-identifies live, rebuilding every connection with the new
+  identity.
 - **Pairing blobs** (native only): the file-based pairing exchange needs a
   filesystem, so it is native-only.
 

@@ -80,8 +80,8 @@ success ([protocol.md](protocol.md) → True state).
   this device's display handle on the selected server).
 - **Device recovery modal** (🔑) — export the device as a recovery blob
   (optionally passphrase-sealed) or import one; import saves the device and
-  takes effect on reload (live re-identity is planned work —
-  [roadmap.md](roadmap.md)).
+  re-identifies live — the pool rebuilds every connection with the new
+  identity and re-seeds the state, so no reload is needed.
 
 ## Names and labels
 

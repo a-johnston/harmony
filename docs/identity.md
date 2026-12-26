@@ -149,5 +149,5 @@ revocation propagates, and a thief who learns the secret has everything.
 - **Recovery blobs (`crypto::secret_box`):** the portable export of a device
   — optionally sealed under a passphrase with Argon2id + AEAD — that lets a
   device be restored elsewhere. The client UI exports/imports these; import
-  currently requires a reload to take effect (live re-identity is planned
-  work — see [roadmap.md](roadmap.md)).
+  re-identifies live — the client rebuilds every connection with the restored
+  device, so no reload is needed.
