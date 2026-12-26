@@ -6,8 +6,21 @@
 //! completion: the anchor's and joiner's signatures verify across the file
 //! boundary, and both devices assemble a byte-identical co-signed pairing event.
 
+use std::time::Duration;
+
+use anyhow::Result;
 use harmony_client_lib::{setup_device, PairingSession, RootChoice};
-use harmony_client_net::{read_blob, write_blob, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB};
+use harmony_client_net::{
+    read_blob, write_blob, DesktopConnection, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB,
+};
+use harmony_server::{db::Db, AppState};
+use sqlx::sqlite::SqliteConnectOptions;
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+
+/// How long to wait for any single step, so a hang fails loudly instead of
+/// stalling the suite.
+const STEP: Duration = Duration::from_secs(5);
 
 #[test]
 fn two_devices_pair_by_moving_blobs_between_files() {
@@ -57,4 +70,68 @@ fn two_devices_pair_by_moving_blobs_between_files() {
     // joiner was shown the anchor.
     assert_eq!(joiner_info.device_public, *joiner.public_key());
     assert_eq!(anchor_info.device_public, *anchor.public_key());
+}
+
+/// The point of pairing: a device that joined through the exchange and adopted
+/// the merged chain can connect to a live server and is resolved to the SAME
+/// user as the anchor it paired with — not a fresh one.
+#[tokio::test]
+async fn a_paired_joiner_connects_as_the_anchor_s_user() -> Result<()> {
+    // A fresh temp DB and a server on an ephemeral port.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(tmp.path().join("test.db"))
+            .create_if_missing(true),
+    )
+    .await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let state = AppState::new(db.clone(), 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    // Two devices pair by moving blobs, before either connects.
+    let mut anchor = setup_device(b"anchor secret");
+    let mut joiner = setup_device(b"joiner secret");
+    let (merged_anchor, merged_joiner) = {
+        let mut a = PairingSession::anchor(&anchor, RootChoice::Anchor);
+        let mut j = PairingSession::joiner(&joiner);
+        let offer = j.create_offer().expect("offer");
+        a.process_offer(&offer).expect("process offer");
+        let accept = a.create_accept().expect("accept");
+        j.process_accept(&accept).expect("process accept");
+        let confirm = j.create_confirm().expect("confirm");
+        a.process_confirm(&confirm).expect("process confirm");
+        (
+            a.merged_chain().expect("anchor merged chain"),
+            j.merged_chain().expect("joiner merged chain"),
+        )
+    };
+    assert_eq!(
+        merged_anchor, merged_joiner,
+        "both devices must derive the same merged chain"
+    );
+
+    // Each device adopts the merged history as what it presents, so it resolves
+    // to the user it joined rather than presenting a chain the fold rejects.
+    anchor.set_presentation_chain(merged_anchor);
+    joiner.set_presentation_chain(merged_joiner);
+
+    // The anchor connects first, establishing the user.
+    let anchor_client = timeout(STEP, DesktopConnection::connect(addr, anchor))
+        .await
+        .expect("anchor connect timed out")?;
+    let anchor_user = anchor_client.user_id();
+    assert_ne!(anchor_user, 0, "the server assigned the anchor a user id");
+
+    // The joiner connects with the merged chain and must land on the same user.
+    let joiner_client = timeout(STEP, DesktopConnection::connect(addr, joiner))
+        .await
+        .expect("joiner connect timed out")?;
+    assert_eq!(
+        joiner_client.user_id(),
+        anchor_user,
+        "the paired joiner must resolve to the anchor's user"
+    );
+    Ok(())
 }
