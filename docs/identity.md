@@ -139,8 +139,13 @@ revocation propagates, and a thief who learns the secret has everything.
 - **`client-lib`:** device setup and the pairing exchange. `setup_device`
   generates the key, derives the transfer key from the secret, and emits the
   genesis; `PairingSession` runs the out-of-band pairing exchange (offer /
-  confirm / accept blobs moved between devices) and signs the resulting
-  events.
+  accept / confirm blobs moved between devices). The offer and accept each carry
+  the sender's full identity chain, so both sides verify the peer's history (it
+  must fold, match the declared head, and be rooted at the peer's key) and
+  assemble the merged history — base chain first, then the joiner's, then the
+  co-signed pairing, in the order the fold accepts. The paired device adopts
+  that merged chain as what it presents, so it connects and is resolved to the
+  user it joined rather than a fresh one.
 - **`client-net`:** persistence — the device is stored as a file under
   `~/.harmony/` on desktop, or in `localStorage` on web (base64-encoded;
   localStorage cannot be protected from XSS anyway, so the durable protection

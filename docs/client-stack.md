@@ -41,9 +41,12 @@ history, and decrypts with the cached agreements
 **Device and pairing.** `setup_device` generates the device key, derives the
 transfer key from the secret, and emits the genesis
 ([identity.md](identity.md)). `PairingSession` runs the out-of-band pairing
-exchange (offer / confirm / accept blobs) and signs the resulting events.
-`Device` serializes to bytes and to recovery blobs
-(`crypto::secret_box`).
+exchange (offer / accept / confirm blobs); the offer and accept each carry the
+sender's full identity chain, so both sides verify the peer's history and
+assemble the merged one — base chain first, then the joiner's, then the
+co-signed pairing, in the order the fold accepts. The paired device adopts that
+merged chain as what it presents, so it connects as the user it joined.
+`Device` serializes to bytes and to recovery blobs (`crypto::secret_box`).
 
 ## Transports: `client-net`
 
