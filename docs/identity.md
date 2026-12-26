@@ -101,12 +101,13 @@ revocation propagates, and a thief who learns the secret has everything.
 - **Revocation.** A device un-pairs another; because authorization is
   reachability, removing a device also isolates anything reachable only
   through it. The root cannot be un-paired, and only the root can move the
-  root. Until some device carrying the updated chain reconnects, a server
-  that has not yet seen a revocation may still accept the unpaired device —
-  a window inherent to having no central revocation service, accepted.
-  Un-pairing severs the chain but does not move root: after A un-pairs from
-  B, A can still connect as its user on that server, but B remains root on
-  other servers until root is migrated or reassigned.
+  root. The un-pair is pushed to the server as soon as it is signed, so the
+  server revokes the unpaired device's live connections and rejects it on any
+  later connect; if the push cannot reach the server, the un-pair rides the
+  chain the device presents on its next connect. Un-pairing severs the chain
+  but does not move root: after A un-pairs from B, A can still connect as its
+  user on that server, but B remains root on other servers until root is
+  migrated or reassigned.
 - **Root migration.** For moving between devices the user still controls (a
   lost phone but the PC in hand, or transferring off a device that will be
   wiped). It is **not** a takeover defense: a thief holding the root device's

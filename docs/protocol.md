@@ -67,6 +67,9 @@ conditional: no relay configured means no frame, and clients stay STUN-only.
 - *DM keyserver:* `PublishDmKey` (with the owner's ML-DSA signature over the
   key; the server stores it but does not verify the signature — trusted
   keyserver), `FetchDmKey`, `OpenDm`.
+- *Identity:* `IdentityEvent` — pushes a signed identity event (currently
+  unpair only) so a revocation takes effect immediately instead of waiting
+  for the unpaired device's next connect ([identity.md](identity.md)).
 - *Administration:* `ListRoles`, `GrantRole`, `RevokeRole`, `CreateInvite`,
   `ListInvites`, `RevokeInvite`, `ListPendingUsers`, `ApproveUser`,
   `RejectUser`, `SetWaitingRoom`, `RedeemInvite`, `KickUser`, `BanUser`,

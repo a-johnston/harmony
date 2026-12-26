@@ -14,12 +14,6 @@ actually taken and is stale.
   the native `webrtc-rs` path is dormant (its crypto backends do not support
   wasm, and it was never wired into the app). Whether desktop voice is worth
   a native WebRTC integration, or stays web-only, is an open decision.
-- **Device unpairing flow.** An un-pair can be signed and folded, and the
-  server already rejects devices unauthorized in its stored history, but there
-  is no user-facing flow to unpair a device or propagate the event: identity
-  events reach the server only via the chain a device presents at connect.
-  Initiation, propagation, mid-session revocation, and client-side key/DM
-  cleanup are deferred device-lifecycle work.
 - **DM attachments.** The design calls for DM attachments encrypted before
   storage and channel attachments server-readable, gated by role and max
   filesize; the attachment path is not built yet.
