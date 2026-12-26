@@ -15,9 +15,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use harmony_identity::DevicePublicKey;
 use harmony_protocol::{
-    Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, Event, Frame, Message, MessageId,
-    PositionSeq, RequestId, RevisionSeq, SignalPayload, TurnServer, UserHandle, UserId,
-    PROTOCOL_VERSION,
+    Change, ChannelId, ChannelInfo, ChannelKind, ChannelSummary, Event, Frame, IdentityEvent,
+    Message, MessageId, PositionSeq, RequestId, RevisionSeq, SignalPayload, TurnServer, UserHandle,
+    UserId, PROTOCOL_VERSION,
 };
 
 use crate::device::Device;
@@ -801,6 +801,16 @@ impl<'d> Connection<'d> {
         debug_assert!(self.is_connected(), "open_dm before connected");
         let request_id = self.begin_request();
         Frame::OpenDm { request_id, peer }
+    }
+
+    /// Push an identity event (an un-pair) to the server for the live path.
+    /// The event should already be recorded on the device (see
+    /// [`Device::unpair`]) so the on-reconnect fallback presents it if this
+    /// push fails; the server's ack merely confirms the live revocation.
+    pub fn push_identity_event(&mut self, event: IdentityEvent) -> Frame {
+        debug_assert!(self.is_connected(), "push_identity_event before connected");
+        let request_id = self.begin_request();
+        Frame::IdentityEvent { request_id, event }
     }
 
     /// Request to send a message. The server assigns its `position_seq` and

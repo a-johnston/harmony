@@ -142,6 +142,16 @@ impl Device {
         }
     }
 
+    /// Un-pair `target`: sign an un-pair event chained off the current head,
+    /// record it so the local chain advances and it is presented on the next
+    /// connect (the on-reconnect fallback if the live push fails), and return it
+    /// so the caller can push it to the server for the live revocation.
+    pub fn unpair(&mut self, target: DevicePublicKey) -> IdentityEvent {
+        let event = self.sign_unpair(target);
+        self.record_event(&event);
+        event
+    }
+
     /// Sign a root transfer to `new_root`, chained off the device's current head.
     ///
     /// The fold enforces that only the current root may do this.

@@ -42,6 +42,17 @@ pub enum Frame {
         root: DevicePublicKey,
         authorized: Vec<DevicePublicKey>,
     },
+    /// Client -> server: push a new identity event — an un-pair, say — for
+    /// immediate processing instead of waiting for the device's next connect to
+    /// present it. The server folds it into its stored history and reconciles
+    /// (an un-pair drops the target device's access and kicks its live
+    /// connection), replying with an `Ack` or an `Error`. A push that cannot be
+    /// applied now is not lost: the device's next connect presents the full
+    /// chain, which carries the event anyway.
+    IdentityEvent {
+        request_id: RequestId,
+        event: IdentityEvent,
+    },
     /// Server -> client: the reconnect sync summary — the latest `position_seq`
     /// and this user's last-read seq for every visible channel. Sent right after
     /// `IdentityState` so a client can show unread indicators without fetching
