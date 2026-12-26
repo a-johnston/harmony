@@ -1,13 +1,21 @@
-//! Browser-native WebRTC voice for the wasm target: the p2p mesh behind a
-//! joined voice channel (DESIGN.md -> Voice and video).
+//! Browser-native WebRTC voice *and video* for the wasm target: the p2p mesh
+//! behind a joined voice channel (DESIGN.md -> Voice and video).
 //!
 //! One [`RtcPeerConnection`] per peer in the channel — voice channels stay
-//! small in practice, so a mesh scales fine and avoids running an audio
-//! relay. The browser does DTLS / SRTP natively; this module only wires
-//! capture, the connection mesh, and playback. SDP and trickle-ICE candidates
-//! travel over the server's signal relay ([`SignalPayload`]); the
-//! deterministic rule "the lower user id creates the offer" avoids glare
-//! when both sides add each other at once.
+//! small in practice, so a mesh scales fine and avoids running a media relay.
+//! The browser does DTLS / SRTP natively; this module only wires capture, the
+//! connection mesh, and playback. SDP and trickle-ICE candidates travel over
+//! the server's signal relay ([`SignalPayload`]); the deterministic rule "the
+//! lower user id creates the offer" avoids glare when both sides add each
+//! other at once.
+//!
+//! Capture is microphone + camera together. If the camera is unavailable or
+//! denied, the session falls back to audio-only so voice still works without a
+//! camera. Each peer gets a `<video>` tile in a session-owned grid (plus a
+//! muted self-view tile); a `<video>` element plays both the audio and video
+//! tracks of a stream, so one tile per peer carries sound and picture. The
+//! camera toggle flips the local video track's `enabled` flag — the track stays
+//! negotiated, so toggling stops frames flowing without renegotiation.
 //!
 //! Wasm-only: `RtcPeerConnection` here is the browser's, reached through
 //! `web-sys`. The desktop target has no webview-provided WebRTC yet, so the
@@ -28,9 +36,14 @@
 //!   Their boxed closures are leaked with `forget` — bounded (one set per
 //!   negotiation) and freed when the page goes away.
 //!
+//! The video tiles live in a grid container the session appends to
+//! `document.body` and removes on drop — deliberately outside the front end's
+//! DOM, so dioxus reconciliation never touches the media elements or races
+//! session startup.
+//!
 //! The mesh has no other observable state from the front end, so key steps
-//! and ICE state changes go to the console — voice failures are otherwise
-//! silent.
+//! and ICE state changes go to the console — voice/video failures are
+//! otherwise silent.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -43,8 +56,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::console;
 use web_sys::{
-    HtmlAudioElement, MediaStream, MediaStreamConstraints, MediaStreamTrack, RtcConfiguration,
-    RtcIceCandidateInit, RtcPeerConnection, RtcSdpType, RtcSessionDescription,
+    HtmlElement, HtmlVideoElement, MediaStream, MediaStreamConstraints, MediaStreamTrack,
+    RtcConfiguration, RtcIceCandidateInit, RtcPeerConnection, RtcSdpType, RtcSessionDescription,
     RtcSessionDescriptionInit, RtcTrackEvent,
 };
 
@@ -57,25 +70,28 @@ const STUN_URL: &str = "stun:stun.l.google.com:19302";
 /// connection's signal relay).
 type SignalSend = Rc<dyn Fn(UserId, SignalPayload)>;
 
-/// One peer's connection plus its playback element.
+/// One peer's connection plus its video tile.
 struct Peer {
     pc: RtcPeerConnection,
-    #[allow(dead_code)] // kept for a future per-peer mute control
-    audio: HtmlAudioElement,
+    video: HtmlVideoElement,
 }
 
 /// A voice channel's media session: the local capture plus one mesh peer per
 /// channel member. Created when a join is confirmed and dropped on leave,
-/// which closes every connection.
+/// which closes every connection and removes the video tiles.
 pub struct VoiceSession {
     self_id: UserId,
     local: MediaStream,
     on_signal: SignalSend,
     peers: HashMap<UserId, Peer>,
+    /// The body-owned grid the tiles are appended to (removed on drop).
+    grid: HtmlElement,
+    /// The muted self-view tile playing the local capture.
+    self_video: HtmlVideoElement,
 }
 
 impl VoiceSession {
-    /// Capture the microphone. `self_id` breaks offer/answer glare
+    /// Capture the microphone and camera. `self_id` breaks offer/answer glare
     /// deterministically (the lower id offers); `on_signal` routes signaling.
     pub async fn new(self_id: UserId, on_signal: SignalSend) -> Result<Self> {
         let window = web_sys::window().ok_or_else(|| anyhow!("no window"))?;
@@ -83,28 +99,103 @@ impl VoiceSession {
             .navigator()
             .media_devices()
             .map_err(|e| anyhow!("this browser has no media devices: {e:?}"))?;
-        let constraints = MediaStreamConstraints::new();
-        constraints.set_audio(&JsValue::TRUE);
-        let promise = devices
-            .get_user_media_with_constraints(&constraints)
+
+        // Microphone + camera together. If the camera is unavailable or
+        // denied, fall back to audio-only so voice still works without a
+        // camera.
+        let av = MediaStreamConstraints::new();
+        av.set_audio_bool(true);
+        av.set_video_bool(true);
+        let av_promise = devices
+            .get_user_media_with_constraints(&av)
             .map_err(|e| anyhow!("media capture failed: {e:?}"))?;
-        let stream = JsFuture::from(promise)
-            .await
-            .map_err(|e| anyhow!("microphone unavailable: {e:?}"))?
-            .dyn_into::<MediaStream>()
-            .map_err(|_| anyhow!("media capture did not return a stream"))?;
-        console::log_1(&"voice: microphone captured".into());
+        let local = match JsFuture::from(av_promise).await {
+            Ok(v) => v
+                .dyn_into::<MediaStream>()
+                .map_err(|_| anyhow!("media capture did not return a stream"))?,
+            Err(_) => {
+                console::log_1(&"voice: camera unavailable, audio-only".into());
+                let audio = MediaStreamConstraints::new();
+                audio.set_audio_bool(true);
+                let audio_promise = devices
+                    .get_user_media_with_constraints(&audio)
+                    .map_err(|e| anyhow!("media capture failed: {e:?}"))?;
+                JsFuture::from(audio_promise)
+                    .await
+                    .map_err(|e| anyhow!("microphone unavailable: {e:?}"))?
+                    .dyn_into::<MediaStream>()
+                    .map_err(|_| anyhow!("media capture did not return a stream"))?
+            }
+        };
+        let has_video = local.get_video_tracks().length() > 0;
+        console::log_1(&format!("voice: capture ready (video: {has_video})").into());
+
+        let document = window.document().ok_or_else(|| anyhow!("no document"))?;
+
+        // The video grid: a body-owned container the session appends tiles to,
+        // kept out of the front end's DOM so reconciliation never races or
+        // wipes the media elements.
+        let grid = document
+            .create_element("div")
+            .map_err(|e| anyhow!("video grid: {e:?}"))?
+            .dyn_into::<HtmlElement>()
+            .map_err(|_| anyhow!("video grid is not an element"))?;
+        grid.set_class_name("voice-video-grid");
+        document
+            .body()
+            .ok_or_else(|| anyhow!("no document body"))?
+            .append_child(&grid)
+            .map_err(|e| anyhow!("video grid: {e:?}"))?;
+
+        // Self-view: the local capture, muted so it cannot feed back, as the
+        // first tile in the grid.
+        let self_video = document
+            .create_element("video")
+            .map_err(|e| anyhow!("self video element: {e:?}"))?
+            .dyn_into::<HtmlVideoElement>()
+            .map_err(|_| anyhow!("self video element cast"))?;
+        self_video.set_autoplay(true);
+        self_video.set_muted(true);
+        self_video.set_class_name("voice-self-video");
+        self_video.set_src_object(Some(&local));
+        grid.append_child(&self_video)
+            .map_err(|e| anyhow!("self video: {e:?}"))?;
+        let _ = self_video.play();
+
         Ok(Self {
             self_id,
-            local: stream,
+            local,
             on_signal,
             peers: HashMap::new(),
+            grid,
+            self_video,
         })
     }
 
-    /// The captured local stream (diagnostics / a future self-view).
+    /// The captured local stream (diagnostics).
     pub fn local_stream(&self) -> &MediaStream {
         &self.local
+    }
+
+    /// Whether the local capture includes a camera (false when the session
+    /// fell back to audio-only).
+    pub fn has_video(&self) -> bool {
+        self.local.get_video_tracks().length() > 0
+    }
+
+    /// Toggle the local camera. The track stays negotiated; disabling it stops
+    /// frames flowing (peers see the picture go static) without renegotiation.
+    /// No-op when there is no camera.
+    pub fn set_video_enabled(&self, on: bool) {
+        if let Ok(track) = self
+            .local
+            .get_video_tracks()
+            .get(0)
+            .dyn_into::<MediaStreamTrack>()
+        {
+            track.set_enabled(on);
+            console::log_1(&format!("voice: camera {}", if on { "on" } else { "off" }).into());
+        }
     }
 
     /// The peers currently connected to.
@@ -112,8 +203,8 @@ impl VoiceSession {
         self.peers.keys().copied()
     }
 
-    /// Connect to `peer`: carry the local track and attach playback. Offers
-    /// are driven separately ([`offer_for`](Self::offer_for)).
+    /// Connect to `peer`: carry the local tracks and attach a video tile.
+    /// Offers are driven separately ([`offer_for`](Self::offer_for)).
     pub fn add_peer(&mut self, peer: UserId) -> Result<()> {
         if peer == self.self_id || self.peers.contains_key(&peer) {
             return Ok(());
@@ -132,8 +223,8 @@ impl VoiceSession {
         let pc = RtcPeerConnection::new_with_configuration(&config)
             .map_err(|e| anyhow!("peer connection: {e:?}"))?;
 
-        // The local microphone track rides every connection. The list getter
-        // yields a raw `JsValue` (`undefined` when empty).
+        // The local microphone and camera tracks ride every connection. The
+        // list getters yield a raw `JsValue` (`undefined` when empty).
         if let Ok(track) = self
             .local
             .get_audio_tracks()
@@ -144,27 +235,37 @@ impl VoiceSession {
         } else {
             console::log_1(&"voice: WARNING — no local audio track to add".into());
         }
-
-        // Remote audio: a per-peer element, attached when the first track
-        // arrives. The element lives in the DOM (hidden) so playback is
-        // JS-inspectable and a future per-peer mute control can find it.
-        // Autoplay may need a user gesture — the join click usually covers it.
-        let audio = HtmlAudioElement::new().map_err(|e| anyhow!("audio element: {e:?}"))?;
-        audio.set_autoplay(true);
-        audio.set_class_name("voice-peer-audio");
-        if let Some(body) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.body())
+        if let Ok(track) = self
+            .local
+            .get_video_tracks()
+            .get(0)
+            .dyn_into::<MediaStreamTrack>()
         {
-            let _ = body.append_child(&audio);
+            let _sender = pc.add_track(&track, &self.local, &js_sys::Array::new());
         }
-        let audio_for_track = audio.clone();
+
+        // Remote audio+video: a per-peer `<video>` tile in the grid, with
+        // `srcObject` set when the first track arrives. One tile carries both
+        // the stream's audio and video. Autoplay may need a user gesture — the
+        // join click usually covers it.
+        let document = web_sys::window()
+            .and_then(|w| w.document())
+            .ok_or_else(|| anyhow!("no document"))?;
+        let video = document
+            .create_element("video")
+            .map_err(|e| anyhow!("video element: {e:?}"))?
+            .dyn_into::<HtmlVideoElement>()
+            .map_err(|_| anyhow!("video element cast"))?;
+        video.set_autoplay(true);
+        video.set_class_name("voice-peer-video");
+        let _ = self.grid.append_child(&video);
+        let video_for_track = video.clone();
 
         let on_track = Closure::wrap(Box::new(move |event: RtcTrackEvent| {
             console::log_1(&format!("voice: peer {peer} track arrived").into());
             if let Ok(stream) = event.streams().get(0).dyn_into::<MediaStream>() {
-                audio_for_track.set_src_object(Some(&stream));
-                let _ = audio_for_track.play();
+                video_for_track.set_src_object(Some(&stream));
+                let _ = video_for_track.play();
             }
         }) as Box<dyn FnMut(RtcTrackEvent)>)
         .into_js_value()
@@ -208,7 +309,7 @@ impl VoiceSession {
         pc.set_oniceconnectionstatechange(Some(state_cb.as_ref().unchecked_ref()));
         state_cb.forget();
 
-        self.peers.insert(peer, Peer { pc, audio });
+        self.peers.insert(peer, Peer { pc, video });
         console::log_1(&format!("voice: peer {peer} mesh set up").into());
         Ok(())
     }
@@ -383,28 +484,32 @@ impl VoiceSession {
         Ok(())
     }
 
-    /// Drop the connection to `peer` (and its playback element).
+    /// Drop the connection to `peer` (and its video tile).
     pub fn remove_peer(&mut self, peer: UserId) {
         if let Some(p) = self.peers.remove(&peer) {
             p.pc.close();
-            Self::remove_audio(&p.audio);
-        }
-    }
-
-    fn remove_audio(audio: &HtmlAudioElement) {
-        if let Some(parent) = audio.parent_node() {
-            let _ = parent.remove_child(audio);
+            if let Some(parent) = p.video.parent_node() {
+                let _ = parent.remove_child(&p.video);
+            }
         }
     }
 }
 
 impl Drop for VoiceSession {
-    /// Closing the session closes every peer connection and removes its
-    /// playback elements from the DOM.
+    /// Closing the session closes every peer connection and removes the video
+    /// tiles and the grid container from the DOM.
     fn drop(&mut self) {
         for p in self.peers.values() {
             p.pc.close();
-            Self::remove_audio(&p.audio);
+            if let Some(parent) = p.video.parent_node() {
+                let _ = parent.remove_child(&p.video);
+            }
+        }
+        if let Some(parent) = self.self_video.parent_node() {
+            let _ = parent.remove_child(&self.self_video);
+        }
+        if let Some(parent) = self.grid.parent_node() {
+            let _ = parent.remove_child(&self.grid);
         }
     }
 }

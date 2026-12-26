@@ -67,6 +67,9 @@ enum UiCommand {
     JoinVoice(ChannelId),
     /// Leave the voice channel currently joined on the selected server.
     LeaveVoice,
+    /// Toggle the local camera on the selected server's voice session (the
+    /// track stays negotiated; this only stops/starts frames).
+    ToggleVideo,
 }
 
 fn channel_label(ch: &ChannelInfo, handles: &HashMap<UserId, String>) -> String {
@@ -159,15 +162,32 @@ fn import_recovery_blob(blob_b64: &str, passphrase: &str) -> anyhow::Result<()> 
 }
 
 /// One server's voice state: the channel joined (if any), its member list,
-/// the join spinner flag, and a join-failure reason. Membership is server-owned
-/// true state: the join spinner drops when the self `VoiceMemberJoined`
-/// broadcast arrives, and a rejected join surfaces its reason here.
-#[derive(Clone, Default)]
+/// the join spinner flag, a join-failure reason, and whether the local camera
+/// is streaming. Membership is server-owned true state: the join spinner drops
+/// when the self `VoiceMemberJoined` broadcast arrives, and a rejected join
+/// surfaces its reason here.
+#[derive(Clone)]
 struct VoiceState {
     channel: Option<ChannelId>,
     members: Vec<UserId>,
     joining: bool,
     error: String,
+    /// Whether the local camera is streaming. Defaults on: a session captures
+    /// the camera when it starts, and the camera button flips this (and the
+    /// track's `enabled` flag) from here.
+    video_on: bool,
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        Self {
+            channel: None,
+            members: Vec::new(),
+            joining: false,
+            error: String::new(),
+            video_on: true,
+        }
+    }
 }
 
 /// Everything the UI renders, keyed by server so many deployments show side by
@@ -546,6 +566,9 @@ async fn handle_command(
                         v.members.clear();
                         v.joining = true;
                         v.error.clear();
+                        // A fresh session captures the camera on; reset the
+                        // toggle to match (it persists in the state otherwise).
+                        v.video_on = true;
                     }
                     if let Err(e) = conn.voice_join(ch).await {
                         let mut st = state.write();
@@ -590,6 +613,24 @@ async fn handle_command(
                     // Drop the media session (closing peer connections).
                     pool.stop_voice(sid);
                 }
+            }
+        }
+        UiCommand::ToggleVideo => {
+            let selected = state.read().selected_server;
+            if let Some(sid) = selected {
+                let new_on = !state
+                    .read()
+                    .voice_by_server
+                    .get(&sid)
+                    .map(|v| v.video_on)
+                    .unwrap_or(true);
+                state
+                    .write()
+                    .voice_by_server
+                    .entry(sid)
+                    .or_default()
+                    .video_on = new_on;
+                pool.set_video_enabled(sid, new_on);
             }
         }
     }
@@ -763,6 +804,11 @@ fn app() -> Element {
         .iter()
         .map(|uid| (avatar_hue(*uid), display_name(*uid, &handles)))
         .collect();
+    let camera_label = if voice.video_on {
+        "Camera: on"
+    } else {
+        "Camera: off"
+    };
     let who = selected_server
         .and_then(|sid| st.user_id_by_server.get(&sid).copied())
         .map(|id| match handles.get(&id) {
@@ -883,13 +929,23 @@ fn app() -> Element {
                                     }
                                 }
                             }
-                            button {
-                                class: "voice-leave",
-                                onclick: move |_| {
-                                    let tx = cmd_tx.read();
-                                    platform::send(&tx, UiCommand::LeaveVoice);
-                                },
-                                "Leave"
+                            div { class: "voice-controls",
+                                button {
+                                    class: "voice-camera",
+                                    onclick: move |_| {
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::ToggleVideo);
+                                    },
+                                    "{camera_label}"
+                                }
+                                button {
+                                    class: "voice-leave",
+                                    onclick: move |_| {
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::LeaveVoice);
+                                    },
+                                    "Leave"
+                                }
                             }
                         } else if !voice.joining {
                             button {

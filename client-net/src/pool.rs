@@ -143,6 +143,9 @@ mod desktop {
             _payload: &harmony_protocol::SignalPayload,
         ) {
         }
+
+        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
+        pub fn set_video_enabled(&mut self, _sid: ServerEntryId, _on: bool) {}
     }
 }
 
@@ -323,6 +326,15 @@ mod wasm {
         ) {
             if let Some(session) = self.voice.get_mut(&sid) {
                 let _ = session.handle_signal(from, payload);
+            }
+        }
+
+        /// Toggle the local camera for `sid`'s session (a no-op when there is
+        /// no session or no camera). The video track stays negotiated; disabling
+        /// it stops frames flowing without renegotiation.
+        pub fn set_video_enabled(&mut self, sid: ServerEntryId, on: bool) {
+            if let Some(session) = self.voice.get(&sid) {
+                session.set_video_enabled(on);
             }
         }
     }

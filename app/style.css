@@ -189,10 +189,52 @@ body {
     background: var(--hover-bg);
 }
 
-/* Per-peer remote-audio playback elements, appended by the WebRTC voice
-   session (wasm); hidden — playback is what matters. */
-.voice-peer-audio {
-    display: none;
+.voice-controls {
+    display: flex;
+    gap: 8px;
+    align-self: flex-start;
+}
+
+.voice-camera {
+    padding: 8px 16px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 14px;
+    border: 1px solid var(--text-muted);
+    background: transparent;
+    color: var(--text);
+}
+
+.voice-camera:hover {
+    background: var(--hover-bg);
+}
+
+/* Video tiles appended by the WebRTC voice session (wasm) into a grid
+   container the session owns and attaches to the body — kept outside the
+   front end's DOM so reconciliation never touches them. */
+.voice-video-grid {
+    position: fixed;
+    right: 16px;
+    bottom: 72px; /* clear the draft/send row */
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 8px;
+    width: 400px;
+    max-height: 50vh;
+    overflow-y: auto;
+    padding: 8px;
+    background: var(--hover-bg);
+    border-radius: 8px;
+    z-index: 20;
+}
+
+.voice-peer-video,
+.voice-self-video {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border-radius: 6px;
+    object-fit: cover;
 }
 
 .channel,
