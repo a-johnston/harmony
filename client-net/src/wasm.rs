@@ -19,8 +19,8 @@ use futures_util::{stream::select, SinkExt, StreamExt};
 use gloo_net::websocket::{futures::WebSocket, Message as WsMessage, WebSocketError};
 use harmony_client_lib::{Connection, ConnectionEvent, Device, IdentityInfo};
 use harmony_protocol::{
-    decode, encode, Change, ChannelId, ChannelInfo, Message, PositionSeq, RequestId, RevisionSeq,
-    SignalPayload, UserId,
+    decode, encode, Change, ChannelId, ChannelInfo, IdentityEvent, Message, PositionSeq, RequestId,
+    RevisionSeq, SignalPayload, UserId,
 };
 use wasm_bindgen_futures::spawn_local;
 
@@ -69,6 +69,12 @@ enum Rpc {
     },
     SetHandle {
         handle: String,
+    },
+    /// Push a signed identity event (an un-pair) for the live revocation. The
+    /// event is already signed and recorded by the caller; this only puts it on
+    /// the wire and waits for the server's ack.
+    PushIdentityEvent {
+        event: IdentityEvent,
     },
 }
 
@@ -251,6 +257,9 @@ impl WebConnection {
                                     Rpc::SetHandle { handle } => {
                                         Ok(vec![connection.set_handle(&handle)])
                                     }
+                                    Rpc::PushIdentityEvent { event } => {
+                                        Ok(vec![connection.push_identity_event(event)])
+                                    }
                                 };
                                 match result {
                                     Ok(frames) => (frames, Some(reply)),
@@ -374,6 +383,17 @@ impl WebConnection {
             })
             .await?
         {
+            ConnectionEvent::ReadAcknowledged { .. } => Ok(()),
+            ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
+            other => Err(anyhow!("unexpected response: {other:?}")),
+        }
+    }
+
+    /// Push a signed identity event (an un-pair) to the server for the live
+    /// revocation. The event is already signed and recorded on the device; this
+    /// waits for the server's ack (or the validation error).
+    pub async fn push_identity_event(&self, event: IdentityEvent) -> Result<()> {
+        match self.rpc(Rpc::PushIdentityEvent { event }).await? {
             ConnectionEvent::ReadAcknowledged { .. } => Ok(()),
             ConnectionEvent::RequestFailed { message, .. } => Err(anyhow!(message)),
             other => Err(anyhow!("unexpected response: {other:?}")),
