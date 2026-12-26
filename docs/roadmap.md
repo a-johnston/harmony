@@ -8,13 +8,6 @@ system docs as they land.
 This file supersedes `PLAN.md` (repo root), which predates the build order
 actually taken and is stale.
 
-## Near-term, in the agreed order
-
-1. **TURN for hard-NAT peers.** Voice and video negotiate with STUN only;
-   peers behind symmetric NATs need a TURN relay to find a path. It needs a
-   config source (relay url, username, credential) and a local coturn to
-   verify against.
-
 ## Open questions
 
 - **Desktop voice.** The desktop target has no webview-provided WebRTC, and

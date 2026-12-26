@@ -26,8 +26,11 @@ relay. Voice channels stay small in practice, so a mesh's scaling limits and
 the host-uplink concern do not bind, and p2p avoids running a media relay. Each
 connection carries the local **microphone and camera tracks** and:
 
-- uses **STUN only** (`stun:stun.l.google.com:19302`) for server-reflexive
-  candidates; **TURN is the hard-NAT fallback and is deferred**,
+- uses **STUN** (`stun:stun.l.google.com:19302`) for server-reflexive
+  candidates and folds in any **TURN relays the deployment supplies** — the
+  server pushes them on connect and the session adds them to the ICE config,
+  so hard-NAT peers relay when STUN alone finds no path (STUN-only when the
+  deployment configures no relay),
 - attaches a per-peer playback tile (below).
 
 **Capture.** The session captures microphone and camera together

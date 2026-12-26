@@ -14,7 +14,7 @@ payload; direction is implicit in the variant — some frames only ever travel
 one way. RPCs are correlated by a `request_id` chosen by the client: the
 request carries it, the response or error echoes it, and the client matches
 them up. Push frames that are not responses (`SyncSummary`, `HandlesReceived`,
-`Event`) carry no `request_id`.
+`TurnServers`, `Event`) carry no `request_id`.
 
 **Versioning.** `PROTOCOL_VERSION` is a constant negotiated in the `Auth`
 frame: the client presents the version it speaks, and the server rejects a
@@ -50,6 +50,12 @@ On connect, in order:
 
 Steps 5–7 are pushed unconditionally after auth; a client's strict frame
 ordering expectation is part of the handshake contract.
+
+When the deployment configures TURN relays, the server also pushes
+`TurnServers { servers }` right after `HandlesReceived` — each entry a relay
+url with an optional username/credential — so voice/video ICE can relay
+hard-NAT peers ([voice-and-video.md](voice-and-video.md)). The push is
+conditional: no relay configured means no frame, and clients stay STUN-only.
 
 ## Frame families
 

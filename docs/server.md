@@ -6,10 +6,12 @@ WebSocket connection per device. The wire contract it speaks is in
 
 ## Shape
 
-One process (`server/src/main.rs`) configured by two environment variables —
-`HARMONY_ADDR` (listen address) and `HARMONY_DB` (SQLite URL) — that binds a
-TCP listener and runs the accept loop. Each accepted socket is handed to
-`handle_socket`, which owns that connection for its lifetime.
+One process (`server/src/main.rs`) configured by environment variables —
+`HARMONY_ADDR` (listen address), `HARMONY_DB` (SQLite URL), and optionally
+`HARMONY_TURN_URL` with `HARMONY_TURN_USER` / `HARMONY_TURN_PASS` for a
+credentialed relay — that binds a TCP listener and runs the accept loop. Each
+accepted socket is handed to `handle_socket`, which owns that connection for
+its lifetime.
 
 The shared state is an `AppState`:
 
@@ -21,6 +23,9 @@ The shared state is an `AppState`:
   signaling (below).
 - **`voice`** — the `VoiceChannels` registry tracking who is in which voice
   channel.
+- **`turn_servers`** — the deployment's TURN relays from `HARMONY_TURN_*`,
+  pushed to each client right after auth so voice/video ICE can relay
+  hard-NAT peers; empty when no relay is configured.
 
 The accept loop spawns a task per socket; there is no shared per-connection
 state outside `AppState` and the connection's own dispatch context.
@@ -34,7 +39,8 @@ state outside `AppState` and the connection's own dispatch context.
    signature, and folds the device's presented identity chain against the
    history it stores (the key-server silo, below), resolving or creating the
    user. It then replies `AuthOk` and pushes the initial state:
-   `IdentityState`, `SyncSummary`, `HandlesReceived`
+   `IdentityState`, `SyncSummary`, `HandlesReceived` — and, when a relay is
+   configured, `TurnServers`
    ([protocol.md](protocol.md) → The handshake).
 2. **Dispatch loop.** A `select` over three sources: inbound WebSocket frames
    (RPCs), the broadcast channel (events to fan out to this client), and the
