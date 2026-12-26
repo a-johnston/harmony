@@ -146,6 +146,16 @@ mod desktop {
 
         /// No-op on desktop (see [`start_voice`](Self::start_voice)).
         pub fn set_video_enabled(&mut self, _sid: ServerEntryId, _on: bool) {}
+
+        /// No-op on desktop: there is no voice session to feed ICE, so the
+        /// deployment's TURN servers are accepted and dropped (see
+        /// [`start_voice`](Self::start_voice)).
+        pub fn set_turn_servers(
+            &mut self,
+            _sid: ServerEntryId,
+            _servers: Vec<harmony_protocol::TurnServer>,
+        ) {
+        }
     }
 }
 
@@ -158,7 +168,7 @@ mod wasm {
     use futures_channel::mpsc;
     use futures_util::StreamExt;
     use harmony_client_lib::{ConnectionEvent, Device};
-    use harmony_protocol::{ChannelId, SignalPayload, UserId};
+    use harmony_protocol::{ChannelId, SignalPayload, TurnServer, UserId};
     use std::collections::HashMap;
     use std::rc::Rc;
     use wasm_bindgen_futures::spawn_local;
@@ -171,6 +181,9 @@ mod wasm {
         /// One browser-native WebRTC voice session per server (see
         /// [`start_voice`](Self::start_voice)).
         voice: HashMap<ServerEntryId, VoiceSession>,
+        /// The deployment's TURN relay servers per server, from the on-connect
+        /// `TurnServers` push; used for that server's voice/video ICE.
+        turn: HashMap<ServerEntryId, Vec<TurnServer>>,
     }
 
     impl ServerPool {
@@ -186,6 +199,7 @@ mod wasm {
                 event_rx,
                 event_tx,
                 voice: HashMap::new(),
+                turn: HashMap::new(),
             };
             for srv in registry.list() {
                 pool.connect_one(srv, &device).await?;
@@ -275,11 +289,13 @@ mod wasm {
                 .voice_members(channel_id)
                 .await
                 .unwrap_or_default();
+            let turn = self.turn.get(&sid).cloned().unwrap_or_default();
             let mut session = VoiceSession::new(
                 self_id,
                 Rc::new(move |peer, payload| {
                     let _ = handle.signal_now(channel_id, peer, payload);
                 }),
+                turn,
             )
             .await?;
             for peer in members {
@@ -296,6 +312,13 @@ mod wasm {
         /// peer connection and playback element.
         pub fn stop_voice(&mut self, sid: ServerEntryId) {
             self.voice.remove(&sid);
+        }
+
+        /// Record the deployment's TURN relay servers for `sid`, from the
+        /// on-connect `TurnServers` push. Voice/video started later for this
+        /// server relay through them when STUN alone finds no path.
+        pub fn set_turn_servers(&mut self, sid: ServerEntryId, servers: Vec<TurnServer>) {
+            self.turn.insert(sid, servers);
         }
 
         /// Fold a voice membership change into `sid`'s session (a no-op when

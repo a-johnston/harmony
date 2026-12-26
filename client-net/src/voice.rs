@@ -49,7 +49,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
-use harmony_protocol::{SdpKind, SignalPayload, UserId};
+use harmony_protocol::{SdpKind, SignalPayload, TurnServer, UserId};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -61,9 +61,9 @@ use web_sys::{
     RtcSessionDescriptionInit, RtcTrackEvent,
 };
 
-/// Public STUN server for server-reflexive candidates; TURN is the hard-NAT
-/// fallback and lands with the network-polish work (DESIGN.md -> Voice and
-/// video).
+/// Public STUN server for server-reflexive candidates. Hard-NAT peers relay
+/// through the deployment's TURN servers: the server pushes `TurnServers` on
+/// connect and `add_peer` folds them into the ICE config.
 const STUN_URL: &str = "stun:stun.l.google.com:19302";
 
 /// Routes an outgoing signal to a peer (the pool wires this to the
@@ -88,12 +88,20 @@ pub struct VoiceSession {
     grid: HtmlElement,
     /// The muted self-view tile playing the local capture.
     self_video: HtmlVideoElement,
+    /// The deployment's TURN relay servers for this session's ICE, so hard-NAT
+    /// peers can relay when STUN alone finds no path. Empty when there is none.
+    turn: Vec<TurnServer>,
 }
 
 impl VoiceSession {
     /// Capture the microphone and camera. `self_id` breaks offer/answer glare
-    /// deterministically (the lower id offers); `on_signal` routes signaling.
-    pub async fn new(self_id: UserId, on_signal: SignalSend) -> Result<Self> {
+    /// deterministically (the lower id offers); `on_signal` routes signaling;
+    /// `turn` are the deployment's TURN relays for ICE.
+    pub async fn new(
+        self_id: UserId,
+        on_signal: SignalSend,
+        turn: Vec<TurnServer>,
+    ) -> Result<Self> {
         let window = web_sys::window().ok_or_else(|| anyhow!("no window"))?;
         let devices = window
             .navigator()
@@ -169,6 +177,7 @@ impl VoiceSession {
             peers: HashMap::new(),
             grid,
             self_video,
+            turn,
         })
     }
 
@@ -219,6 +228,35 @@ impl VoiceSession {
         )
         .map_err(|e| anyhow!("stun config: {e:?}"))?;
         servers.push(&stun);
+        // The deployment's TURN relays, so hard-NAT peers can relay when STUN
+        // alone finds no path. Credentials are optional (an open relay omits
+        // them).
+        for turn in &self.turn {
+            let ice = js_sys::Object::new();
+            js_sys::Reflect::set(
+                &ice,
+                &JsValue::from_str("urls"),
+                &JsValue::from_str(&turn.url),
+            )
+            .map_err(|e| anyhow!("turn config: {e:?}"))?;
+            if let Some(username) = &turn.username {
+                js_sys::Reflect::set(
+                    &ice,
+                    &JsValue::from_str("username"),
+                    &JsValue::from_str(username),
+                )
+                .map_err(|e| anyhow!("turn config: {e:?}"))?;
+            }
+            if let Some(credential) = &turn.credential {
+                js_sys::Reflect::set(
+                    &ice,
+                    &JsValue::from_str("credential"),
+                    &JsValue::from_str(credential),
+                )
+                .map_err(|e| anyhow!("turn config: {e:?}"))?;
+            }
+            servers.push(&ice);
+        }
         config.set_ice_servers(&servers);
         let pc = RtcPeerConnection::new_with_configuration(&config)
             .map_err(|e| anyhow!("peer connection: {e:?}"))?;

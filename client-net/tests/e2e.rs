@@ -87,3 +87,58 @@ async fn a_client_connects_lists_creates_and_sends_over_a_live_server() -> Resul
 
     Ok(())
 }
+
+/// A server configured with a TURN relay pushes it to the client right after
+/// the handshake, so even a hard-NAT peer is told how to reach the relay. This
+/// is the server→client half of the TURN path; the client feeds the list into
+/// its WebRTC ICE config when it next sets up a voice session.
+#[tokio::test]
+async fn turn_servers_configured_on_the_server_are_pushed_to_clients() -> Result<()> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("test.db");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut state = AppState::new(db.clone(), 256);
+    state.turn_servers.push(harmony_protocol::TurnServer {
+        url: "turn:relay.example.test:3478".into(),
+        username: Some("relayuser".into()),
+        credential: Some("relaypass".into()),
+    });
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    let device = setup_device(b"a turn config e2e secret");
+    let mut client = timeout(STEP, DesktopConnection::connect(addr, device))
+        .await
+        .expect("connect timed out")?;
+
+    // The reconnect summary and the handle list are pushed first; the TURN
+    // configuration follows them.
+    let mut servers = None;
+    for _ in 0..6 {
+        match timeout(STEP, client.next_event())
+            .await
+            .expect("next_event timed out")?
+        {
+            ConnectionEvent::TurnServersReceived { servers: pushed } => {
+                servers = Some(pushed);
+                break;
+            }
+            ConnectionEvent::SyncSummaryReceived { .. }
+            | ConnectionEvent::HandlesReceived { .. } => {}
+            other => panic!("unexpected event while waiting for the TURN push: {other:?}"),
+        }
+    }
+    let servers = servers.expect("the server never pushed its TURN configuration");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].url, "turn:relay.example.test:3478");
+    assert_eq!(servers[0].username.as_deref(), Some("relayuser"));
+    assert_eq!(servers[0].credential.as_deref(), Some("relaypass"));
+
+    Ok(())
+}
