@@ -20,11 +20,13 @@ use anyhow::Result;
 use harmony_client_lib::{setup_device, Device};
 
 use crate::registry::ServerRegistry;
+use crate::settings::Settings;
 
 /// Storage item names. On desktop an item `name` is the file
 /// `~/.harmony/{name}.bin`; on web it is the `localStorage` key `harmony-{name}`.
 const DEVICE_ITEM: &str = "device";
 const REGISTRY_ITEM: &str = "servers";
+const SETTINGS_ITEM: &str = "settings";
 
 /// Load the persisted device, if one exists.
 pub fn load_device() -> Result<Option<Device>> {
@@ -63,6 +65,20 @@ pub fn load_registry() -> Result<ServerRegistry> {
 /// Persist the joined-server registry so the next launch sees the same list.
 pub fn save_registry(registry: &ServerRegistry) -> Result<()> {
     platform::save_bytes(REGISTRY_ITEM, &registry.to_bytes())
+}
+
+/// Load the persisted settings, or defaults when nothing has been saved — or
+/// the stored blob cannot be read. Settings are non-critical, so a corrupt blob
+/// falls back to defaults rather than bricking the launch.
+pub fn load_settings() -> Result<Settings> {
+    Ok(platform::load_bytes(SETTINGS_ITEM)?
+        .and_then(|bytes| Settings::from_bytes(&bytes).ok())
+        .unwrap_or_default())
+}
+
+/// Persist the settings so the next launch restores them.
+pub fn save_settings(settings: &Settings) -> Result<()> {
+    platform::save_bytes(SETTINGS_ITEM, &settings.to_bytes())
 }
 
 /// Desktop: item files under `~/.harmony`.

@@ -75,6 +75,8 @@ mod pairing;
 mod store;
 // The client-side list of servers the user has joined.
 mod registry;
+// User-configurable settings, persisted like the device and registry.
+mod settings;
 // Always-on connections to every joined server, merged into one event stream.
 mod pool;
 
@@ -84,7 +86,11 @@ pub use desktop::DesktopConnection;
 pub use pairing::{read_blob, write_blob, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB};
 pub use pool::ServerPool;
 pub use registry::{JoinedServer, ServerEntryId, ServerRegistry};
-pub use store::{load_device, load_or_create_device, load_registry, save_device, save_registry};
+pub use settings::{Settings, Theme};
+pub use store::{
+    load_device, load_or_create_device, load_registry, load_settings, save_device, save_registry,
+    save_settings,
+};
 #[cfg(feature = "wasm")]
 pub use voice::VoiceSession;
 #[cfg(feature = "wasm")]
