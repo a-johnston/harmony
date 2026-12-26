@@ -543,3 +543,18 @@ body {
     border-radius: 4px;
     padding: 8px 10px;
 }
+/* Device un-pair list (M9.5): each paired device with its short key + an
+   un-pair action. */
+.device-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 0;
+}
+
+.device-key {
+    font-family: monospace;
+    font-size: 13px;
+    color: var(--text-muted);
+}

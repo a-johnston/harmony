@@ -20,7 +20,7 @@
 
 use base64::{engine::general_purpose, Engine as _};
 use dioxus::prelude::*;
-use harmony_client_lib::{ConnectionEvent, Device, PairingSession, RootChoice};
+use harmony_client_lib::{ConnectionEvent, Device, IdentityInfo, PairingSession, RootChoice};
 use harmony_client_net::{
     load_device, load_settings, save_device, save_registry, save_settings, JoinedServer,
     ServerEntryId, ServerPool, ServerRegistry, Settings, Theme,
@@ -53,6 +53,11 @@ enum UiCommand {
     /// Open (or resume) the DM channel with `peer` on the selected server and
     /// jump to it.
     OpenDm(UserId),
+    /// Un-pair the device with public key `target` from this user's identity on
+    /// the selected server. The event is signed + recorded locally, then pushed
+    /// for the live revocation; the unpaired device is dropped and can no longer
+    /// reconnect.
+    UnpairDevice(Vec<u8>),
     /// Join the voice channel `ch` on the selected server. Membership is
     /// confirmed by the `VoiceMemberJoined` push, not by this command.
     JoinVoice(ChannelId),
@@ -213,6 +218,12 @@ struct AppState {
     messages_by_channel: HashMap<(ServerEntryId, ChannelId), Vec<Message>>,
     /// The user id each server assigned this device.
     user_id_by_server: HashMap<ServerEntryId, UserId>,
+    /// The identity (root + authorized device keys) each server confirmed for
+    /// this device, used to render the "your devices" list.
+    identity_by_server: HashMap<ServerEntryId, IdentityInfo>,
+    /// This device's public key, so the devices list can mark (and exclude from
+    /// un-pairing) the device currently in use.
+    self_device_key: Vec<u8>,
     /// Display handles per server (user id -> handle), folded from the
     /// on-connect `HandlesReceived` push and live `HandleChanged` broadcasts.
     handles_by_server: HashMap<ServerEntryId, HashMap<UserId, String>>,
@@ -328,6 +339,7 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
     };
     state.write().theme = settings.theme;
     seed_state(&pool, &registry, state).await;
+    state.write().self_device_key = device.public_key().clone();
     Some((pool, registry, device))
 }
 
@@ -354,10 +366,17 @@ async fn seed_state(pool: &ServerPool, registry: &ServerRegistry, state: &mut Si
         st.handles_by_server.clear();
         st.voice_by_server.clear();
         st.user_id_by_server.clear();
+        st.identity_by_server.clear();
     }
     for srv in registry.list() {
         if let Some(uid) = pool.user_id(srv.id) {
             state.write().user_id_by_server.insert(srv.id, uid);
+        }
+        if let Some(conn) = pool.conn(srv.id) {
+            state
+                .write()
+                .identity_by_server
+                .insert(srv.id, conn.identity().clone());
         }
     }
     // Load the selected server's channels up front.
@@ -611,9 +630,39 @@ async fn dispatch_command(
             *pairing = None;
             state.write().pairing = None;
             if let Some((new_pool, new_device)) = reidentify(registry, state).await {
+                state.write().self_device_key = new_device.public_key().clone();
                 *pool = new_pool;
                 *device = new_device;
             }
+        }
+        UiCommand::UnpairDevice(target) => {
+            // Sign + record the un-pair on this device (advancing the head so a
+            // reconnect presents it — the on-reconnect fallback), persist it,
+            // then push it to the selected server for the live revocation.
+            let event = device.unpair(target.clone());
+            if let Err(e) = save_device(device) {
+                state.write().status = format!("un-pair failed to persist: {e}");
+                return;
+            }
+            let selected = state.read().selected_server;
+            let mut pushed = false;
+            if let Some(sid) = selected {
+                if let Some(conn) = pool.conn(sid) {
+                    pushed = conn.push_identity_event(event).await.is_ok();
+                }
+            }
+            // The server does not push a new IdentityState mid-session, so drop
+            // the unpaired key from the local identity view directly.
+            if let Some(sid) = selected {
+                if let Some(info) = state.write().identity_by_server.get_mut(&sid) {
+                    info.authorized.retain(|k| *k != target);
+                }
+            }
+            state.write().status = if pushed {
+                "device unpaired".into()
+            } else {
+                "un-pair failed".into()
+            };
         }
         UiCommand::PairingStart(is_joiner) => pairing_start(is_joiner, pairing, device, state),
         UiCommand::PairingSubmit(blob) => pairing_submit(&blob, pairing, device, state),
@@ -978,6 +1027,11 @@ async fn handle_command(
         // owned pool and device (this function only holds references). Reaching
         // here means that dispatch was bypassed, so there is nothing to do.
         UiCommand::ReidentifyDevice => {}
+        // Intercepted by `dispatch_command`, which signs + records the un-pair
+        // on the owned device (this function only holds a shared reference).
+        // Reaching here means that dispatch was bypassed, so there is nothing
+        // to do.
+        UiCommand::UnpairDevice(_) => {}
         // Intercepted by `dispatch_command`, which owns the exchange session and
         // the device it mutates. Reaching here means that dispatch was bypassed,
         // so there is nothing to do.
@@ -1098,6 +1152,24 @@ fn app() -> Element {
     let handles: HashMap<UserId, String> = selected_server
         .and_then(|sid| st.handles_by_server.get(&sid))
         .cloned()
+        .unwrap_or_default();
+    // The devices the user can un-pair on the selected server (this device's
+    // own key excluded), as owned (key, short label) pairs so the un-pair
+    // handler can capture an owned key (handlers must be 'static).
+    let self_key = st.self_device_key.clone();
+    let unpairable: Vec<(Vec<u8>, String)> = selected_server
+        .and_then(|sid| st.identity_by_server.get(&sid))
+        .cloned()
+        .map(|info| {
+            info.authorized
+                .into_iter()
+                .filter(|k| *k != self_key)
+                .map(|k| {
+                    let short: String = k.iter().take(8).map(|b| format!("{b:02x}")).collect();
+                    (k, short)
+                })
+                .collect()
+        })
         .unwrap_or_default();
     // The channel list splits into community channels and direct messages
     // (dms render below them), each labelled for rendering.
@@ -1687,6 +1759,26 @@ fn app() -> Element {
                             value: "{profile_handle}",
                             oninput: move |e| profile_handle.set(e.value()),
                             placeholder: "e.g. alice",
+                        }
+                        p { class: "recovery-label", "Devices" }
+                        if unpairable.is_empty() {
+                            p { class: "recovery-label", "No other devices paired." }
+                        }
+                        for (key, short) in &unpairable {
+                            div { class: "device-row",
+                                span { class: "device-key", "{short}" }
+                                button {
+                                    class: "cancel",
+                                    onclick: {
+                                        let k = key.clone();
+                                        move |_| {
+                                            let tx = cmd_tx.read();
+                                            platform::send(&tx, UiCommand::UnpairDevice(k.clone()));
+                                        }
+                                    },
+                                    "Unpair"
+                                }
+                            }
                         }
                         div { class: "modal-actions",
                             button {
