@@ -1,0 +1,153 @@
+# Server
+
+The Harmony server: a single binary, an embedded SQLite database, and one
+WebSocket connection per device. The wire contract it speaks is in
+[protocol.md](protocol.md); this doc describes its structure and behavior.
+
+## Shape
+
+One process (`server/src/main.rs`) configured by two environment variables —
+`HARMONY_ADDR` (listen address) and `HARMONY_DB` (SQLite URL) — that binds a
+TCP listener and runs the accept loop. Each accepted socket is handed to
+`handle_socket`, which owns that connection for its lifetime.
+
+The shared state is an `AppState`:
+
+- **`db`** — the SQLite data layer (a connection pool behind a thin data-op
+  interface).
+- **`events`** — the broadcast channel that pushes `Event`s to every
+  subscribed connection.
+- **`signals`** — the `Signals` registry that relays *targeted* WebRTC
+  signaling (below).
+- **`voice`** — the `VoiceChannels` registry tracking who is in which voice
+  channel.
+
+The accept loop spawns a task per socket; there is no shared per-connection
+state outside `AppState` and the connection's own dispatch context.
+
+## The connection lifecycle
+
+`handle_socket` runs the handshake, then a dispatch loop:
+
+1. **Handshake.** The server sends `Challenge { nonce }`, receives `Auth`
+   (version + device public key + signature over the nonce), verifies the
+   signature, and folds the device's presented identity chain against the
+   history it stores (the key-server silo, below), resolving or creating the
+   user. It then replies `AuthOk` and pushes the initial state:
+   `IdentityState`, `SyncSummary`, `HandlesReceived`
+   ([protocol.md](protocol.md) → The handshake).
+2. **Dispatch loop.** A `select` over three sources: inbound WebSocket frames
+   (RPCs), the broadcast channel (events to fan out to this client), and the
+   connection's signal channel (targeted SDP/ICE for this user).
+
+Every RPC is gated **per frame**: the effective permission mask is computed
+from the user's roles, the `ADMIN` permission overrides all checks, and
+actions that require it are refused otherwise. This is deliberate — gating at
+the frame level means a permission change takes effect on the next frame, not
+at the next reconnect.
+
+## Messaging path
+
+`Send` is gated in order: the `SEND_MESSAGES` permission, channel access (a
+DM channel is participants-only; text/voice are open to all), the mute check,
+and a per-connection rate limit. On success the server stores the message
+(assigning `position_seq`/`revision_seq`), acks `SendOk` to the requester,
+and broadcasts `Event::NewMessage` to **every** subscriber — the sender's own
+connection receives it too and dedupes by message id. A failed send is
+rejected, not fatal: the client keeps its pending message and shows the
+reason ([protocol.md](protocol.md) → True state).
+
+Mutes are checked per send frame, so lifting a mute takes effect at once.
+
+**The event fan-out is unfiltered.** Every subscriber receives every event;
+access control lives at the RPC level, and DM content is ciphertext anyway.
+Per-user event filtering (participant-only DM delivery, live DM discovery) is
+planned work — see [roadmap.md](roadmap.md).
+
+## Voice membership
+
+Voice join is gated by the `CONNECT` permission and the mute state. The
+`VoiceChannels` registry tracks membership in memory; joining broadcasts
+`VoiceMemberJoined` and leaving (voluntary or by disconnect) broadcasts
+`VoiceMemberLeft`. **The membership broadcast is the true state** — a client
+renders a member only when the broadcast arrives, never on the strength of
+its own join request ([protocol.md](protocol.md) → The event stream).
+
+The server relays but never inspects WebRTC signaling: `Signal` frames are
+routed through the `Signals` registry **only to the addressed peer's
+connection**, because SDP/ICE reveal peers' network topology. Each
+authenticated socket registers a one-way channel there; signaling for a user
+is pushed down that channel to their connection task, which forwards it to
+the WebSocket. A reconnect replaces the prior connection's registration. The
+channel is bounded (256); if it is ever hit, signals are dropped rather than
+blocking the sender — the WebRTC layer's own timeouts and retries recover a
+lost signal.
+
+## The key-server silo
+
+`keyserver.rs` owns device identity, pairing chains, and the authorization
+decisions, kept deliberately apart from the messaging data layer: a device's
+public key, its pairing chain, its transfer-key commitment, and the checks
+that authorize a device are the key server's job, not the messaging server's.
+Operating on the shared SQLite pool from here is the seam to cut when the key
+server is broken out into its own service.
+
+The fold/validation itself lives in the pure `identity` crate; this module is
+the storage + projection layer wrapped around it: `pairing_chain` stores the
+raw append-only event log (content-addressed, deduplicated by `event_hash`,
+immutable blobs with a format version), and `users.root_device_key` /
+`devices.user_id` cache the folded projections so validation does not re-fold
+on every connect ([identity.md](identity.md)).
+
+## Permissions and administration
+
+The `permissions` crate defines the bit mask and its rules; the server applies
+them:
+
+- Permissions accumulate across a user's roles; the **`ADMIN` permission
+  overrides all checks**.
+- A user who can modify role permissions can only modify roles **strictly
+  below** their highest role (never their own or the admin's).
+- Server-wide gates: sending DMs, creating/invalidating invites, uploading,
+  creating/modifying/removing channels, kicking/banning/muting, modifying
+  role permissions.
+- Per-channel gates: channel visibility, sending/reading in text channels,
+  joining/speaking in voice channels.
+
+Administration surfaces in the protocol: role management (`GrantRole`,
+`RevokeRole`), invites (`CreateInvite`, `RevokeInvite`, `RedeemInvite`), the
+waiting room (`ListPendingUsers`, `ApproveUser`, `RejectUser`,
+`SetWaitingRoom` — newly joined users can be held for per-user approval),
+moderation (`KickUser`, `BanUser`, `UnbanUser`, `MuteUser`, `UnmuteUser`,
+`ReportUser`, `DeleteMessage`), and the audit log (`ListAuditEvents`). Each
+server has a single admin, who can assign moderator roles; the host also has
+the admin page and the break-glass CLI path (out of scope for this crate's
+runtime — the admin page is a separate surface authenticated with password +
+OTP).
+
+## Data layer
+
+SQLite behind a data-op interface, kept portable (no engine-specific types)
+as the natural seam for a future Postgres backend. The schema (in `schema/`,
+applied at connect) carries sixteen tables:
+
+- **Chat state:** `messages` (current folded state, one row per message,
+  tombstones for deletes) and `events` (the append-only audit/moderation
+  log: one global monotonic sequence, retained in full, never pruned — every
+  notable action appends a row). The split is the point: `messages` is
+  optimized for the chat read path; `events` is the durable "everything that
+  happened" trail.
+- **Identity:** `devices`, `users`, `pairing_chain`
+  ([identity.md](identity.md)).
+- **Access and structure:** `channels` (one table, type-discriminated),
+  `roles`, `user_roles`, `last_read`, `invites`, `pending_users`, `settings`.
+- **Moderation:** `bans`, `mutes`, and the audit `events` above.
+- **DMs:** `dm_keys` (the keyserver's public-key store) and `dm_channels`
+  (the canonical user pairs).
+
+## Deployment posture
+
+Single binary, embedded SQLite, expected to run on externally-limited disk;
+the app reports usage and fails uploads gracefully when the disk is full
+rather than quota-ing. Backups and the server-upgrade story are open
+([roadmap.md](roadmap.md)).

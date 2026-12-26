@@ -1,0 +1,110 @@
+# Client stack
+
+The client side of the wire: the pure connection core, the transports that
+carry frames, the pool that keeps every joined server connected, and the
+persistence that survives a restart. The isolation rules this structure
+enforces are in [architecture.md](architecture.md); this doc describes the
+pieces.
+
+## The pure core: `client-lib`
+
+`client-lib` holds the frontend-agnostic, security-bearing client logic. It
+is deliberately pure — no UI framework, no I/O, no async runtime — so the
+logic can be analyzed and tested in isolation. A front end is a thin layer
+over it: it collects the device secret, surfaces confirmations, moves protocol
+blobs between devices, and renders results. **Nothing security-bearing lives
+in the front end.**
+
+**The `Connection` state machine.** `Connection::new(&device)` produces a
+synchronous, I/O-free state machine. Its contract:
+
+- `handle(frame) -> ConnectionUpdate` — feed it one inbound frame; it returns
+  the `outgoing` frames to send back (acks, correlated requests) and the
+  `events` for the front end.
+- Request builders mint the correlated frames: `list_channels`,
+  `create_channel`, `set_handle`, `publish_dm_key`, `fetch_dm_key`, `open_dm`,
+  `send_message`, `send_dm`, `fetch_history`, `gap_fill`, `report_read`,
+  `voice_join`, `voice_leave`, `voice_members`, `signal`.
+- `is_connected`, `user_id`, `identity` expose the confirmed state.
+
+`ConnectionEvent` is what the front end reacts to: `Connected` (handshake
+done, identity confirmed), `Failed`, the RPC acknowledgements correlated by
+request id (`SendAcknowledged`, `HistoryReceived`, `GapFillReceived`,
+`ReadAcknowledged`, `VoiceMembersReceived`, `ChannelsReceived`,
+`ChannelCreated`, `DmKeyReceived`, `DmChannelOpened`), `RequestFailed`, and
+the pushes (`NewMessage`, `Edited`, `Deleted`, `SyncSummary`, `HandlesReceived`,
+`HandleChanged`, voice membership, `SignalReceived`). DM messages arrive
+**decrypted**: the connection tracks DM channels, recovers key agreements from
+history, and decrypts with the cached agreements
+([messaging.md](messaging.md) → Direct messages).
+
+**Device and pairing.** `setup_device` generates the device key, derives the
+transfer key from the secret, and emits the genesis
+([identity.md](identity.md)). `PairingSession` runs the out-of-band pairing
+exchange (offer / confirm / accept blobs) and signs the resulting events.
+`Device` serializes to bytes and to recovery blobs
+(`crypto::secret_box`).
+
+## Transports: `client-net`
+
+`client-net` supplies the other half — a real WebSocket — bundled into a
+client a thin front-end shell can drive without ever touching a frame or a
+socket. The `Connection` core stays synchronous and I/O-free, so the same
+design drives both targets; only the socket plumbing differs:
+
+- **Desktop** (`desktop` feature): `DesktopConnection` over tokio +
+  tokio-tungstenite, for native apps.
+- **Web** (`wasm` feature): `WebConnection` over the browser WebSocket. It
+  also exposes a `SignalHandle` — a cloneable handle the voice mesh uses to
+  push signaling through the connection's command channel
+  ([voice.md](voice.md)).
+
+Both transports own their socket's read/write tasks, feed inbound frames to
+`Connection::handle`, and write the `outgoing` frames; they surface
+`ConnectionEvent`s to whoever drives them.
+
+## The pool: `ServerPool`
+
+A user may join several servers; one device is one unrelated user per server.
+`ServerPool` keeps an always-on connection to every joined server and merges
+their event streams into one, so the front end sees a single stream tagged by
+server. It exists per target (the desktop and wasm twins share the public
+API):
+
+- `connect_all(registry, device)` — connect to every server in the registry.
+- `connect_one(&JoinedServer, &Device)` — join a server *while the pool is
+  running* (the join-server flow), without disturbing existing connections.
+- `next_event()` — the merged event stream: `(ServerEntryId, ConnectionEvent)`.
+- `conn` / `conn_mut` / `user_id` / `server_ids` — access to individual
+  connections and their confirmed identities.
+- Voice session management (`start_voice`, `stop_voice`,
+  `voice_member_joined`, `voice_member_left`, `route_voice_signal`) — real
+  on wasm, no-op stubs on desktop, where `start_voice` reports that voice is
+  web-only for now ([voice.md](voice.md)).
+
+The pool also publishes the device's DM key after connecting, so DMs work
+with zero front-end involvement.
+
+## Persistence
+
+- **Device** (`store.rs`): a file under `~/.harmony/` on desktop, or
+  `localStorage` on web (base64-encoded — localStorage is string-keyed). A
+  reload reuses the stored device, so a user does not mint a new identity on
+  every refresh. `load_or_create_device` bridges setup and reuse.
+- **Server registry** (`registry.rs`): the client-side list of joined
+  servers — each entry an id (handed out in join order), a name, and an
+  address. Persisted alongside the device.
+- **Recovery blobs** (`crypto::secret_box`): the portable, optionally
+  passphrase-sealed export of a device for restoring it elsewhere
+  ([identity.md](identity.md) → Where it lives). Import saves the device;
+  applying it live is planned work (today it takes effect on reload).
+- **Pairing blobs** (native only): the file-based pairing exchange needs a
+  filesystem, so it is native-only.
+
+## How the front end uses it
+
+The dioxus app drives the pool through a command channel: user intents become
+pool operations (`JoinVoice`, `LeaveVoice`, `Send`, …), and the pool's merged
+event stream is folded into UI state by an async `route_event`
+([ui.md](ui.md)). The front end never sees a frame, a key, or ciphertext —
+it renders events and issues intents.

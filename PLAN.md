@@ -1,5 +1,10 @@
 # Harmony — implementation plan
 
+> **Superseded.** This file predates the build order actually taken and is
+> kept for history only. Current direction and planned work live in
+> [`docs/roadmap.md`](docs/roadmap.md); the architecture and per-system docs
+> that describe what is actually built live in [`docs/`](docs/index.md).
+
 Concrete v1 build sequencing derived from `DESIGN.md`. The design (identity model, trust model, protocol, data model) lives in `DESIGN.md`; this file is the order we build it in. Milestones are dependency-ordered, and each carries its own acceptance criteria and tests rather than deferring verification.
 
 ## Approved foundations

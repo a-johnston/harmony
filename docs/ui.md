@@ -1,0 +1,106 @@
+# UI
+
+The dioxus front end: one codebase serving desktop and web, rendering the
+Discord/Slack-style layout — server rail, channel list, message pane — plus
+profiles, DMs, recovery, and the voice panel. The layering rules it respects
+(never touching frames, keys, or ciphertext) are in
+[architecture.md](architecture.md); this doc describes what it renders and
+how state flows.
+
+## Shape
+
+A single dioxus 0.7 app (`app`), compiled two ways by Cargo features:
+
+- **Desktop:** native binary (the `desktop` feature), driving the pool over
+  tokio channels.
+- **Web:** wasm32 build served by trunk (the `web` feature), driving the pool
+  over futures-channels.
+
+The platform split is small and confined: a `platform` module (command-channel
+types and a best-effort send helper — tokio mpsc on desktop, futures-channel
+on web) and two `start_pool` variants. Everything above those lines is
+target-agnostic.
+
+## State
+
+Everything the UI renders lives in one `AppState` signal, **keyed by server**
+so many deployments show side by side:
+
+- `servers` (registry order), `selected_server`, `selected_channel`
+- `channels_by_server` — filled when a server is selected
+- `messages_by_channel` — history per (server, channel), extended live by
+  server pushes
+- `user_id_by_server` — the user id each server assigned this device
+- `handles_by_server` — display handles, folded from the on-connect
+  `HandlesReceived` push and live `HandleChanged` broadcasts
+- `voice_by_server` — per server: the joined voice channel, its member list,
+  a `joining` flag, and an error string (one active voice channel at a time)
+- `status` — the connection/setup status line
+
+The pool task mutates the state; the view reads a snapshot each render.
+
+## Commands and events
+
+User intents are `UiCommand`s sent over the platform command channel to the
+pool task: `SelectServer`, `SelectChannel`, `Send`, `RefreshChannels`,
+`JoinServer`, `SetHandle`, `OpenDm`, `JoinVoice`, `LeaveVoice`. The pool task
+owns the pool, applies commands, and folds the merged event stream back into
+`AppState` via an async `route_event` (it takes `&mut ServerPool` because
+voice membership changes drive pool operations — starting/stopping voice
+sessions and routing signals).
+
+**True state reaches the UI the same way it reaches the wire:** a voice join
+shows a spinner (`joining`) until the self `VoiceMemberJoined` broadcast
+confirms it; a `RequestFailed` drops the spinner and shows the reason; a send
+that fails stays visible and marked failed. The UI never renders an assumed
+success ([protocol.md](protocol.md) → True state).
+
+## Screens and surfaces
+
+- **Server rail** — the joined servers as initial-name tiles; the selected
+  server is highlighted. A "+" opens the join-server flow (name + address →
+  registry add → connect → select), and a key button opens device recovery.
+- **Channel list** — the selected server's channels, community channels on
+  top and a "Direct messages" section below; DM channels are labeled with
+  the peer's display handle ("DM with …"). Selecting a channel loads its
+  history and jumps to the bottom.
+- **Message pane** — message rows (author display name, time, content) with
+  a draft input; the draft clears on send. Clicking an author opens the
+  **profile box** (name, user id, and a "Start DM" action for other users),
+  which opens or resumes the DM channel and jumps to it.
+- **Voice panel** — replaces the message pane when a voice channel is
+  selected: a join/leave control and the member list. Joining is confirmed by
+  the membership broadcast; errors (mic denied, join rejected) show here.
+  See [voice.md](voice.md).
+- **Profile modal** (⚙) — set this device's display handle on the selected
+  server.
+- **Device recovery modal** (🔑) — export the device as a recovery blob
+  (optionally passphrase-sealed) or import one; import saves the device and
+  takes effect on reload (live re-identity is planned work —
+  [roadmap.md](roadmap.md)).
+
+## Names and labels
+
+Display names resolve through per-server handles with a generated fallback:
+a user with a handle shows it; otherwise "User {id}". DM channel labels use
+the peer's handle ("DM with {handle}", falling back to "DM with user {id}").
+Handles need not be unique — they are display names, not identifiers
+([messaging.md](messaging.md) → Display handles).
+
+## Theming
+
+Hand-rolled CSS (no framework): a `:root` dark palette with a
+`prefers-color-scheme: light` override, applied per device. Layout is plain
+CSS grid/flex; the hidden per-peer voice audio elements are styled out of
+flow ([voice.md](voice.md)).
+
+## Verification
+
+The UI is verified in a real browser (Firefox via playwright) against the
+live server and the trunk-served wasm build: multi-server switching, channel
+messaging, handles, DM round-trips (including the E2EE path at rest), the
+voice panel's join/leave/member flows, and the recovery modals. Two operating
+notes learned the hard way: trunk must be launched from `app/` (from the
+workspace root it fails to find the target crate), and dioxus buttons need
+playwright's native click — an injected `element.click()` does not reliably
+trigger the handler.
