@@ -690,6 +690,19 @@ impl<'d> Connection<'d> {
         id
     }
 
+    /// Allocate the next request id for a request the server confirms by
+    /// **broadcast** rather than a correlated response (voice join and leave).
+    /// Such a request has no response to await, so the id is deliberately *not*
+    /// recorded as pending — recording it would leak, because the confirming
+    /// broadcast (`VoiceMemberJoined` / `VoiceMemberLeft`) carries no request id
+    /// to relieve it. A failure still correlates by this id
+    /// (`Error { request_id }` → `RequestFailed`).
+    fn begin_broadcast_request(&mut self) -> RequestId {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        id
+    }
+
     /// Request the list of channels the client can see. Visibility is open for
     /// now (no role gating until M5), so this returns every channel.
     pub fn list_channels(&mut self) -> Frame {
@@ -843,20 +856,23 @@ impl<'d> Connection<'d> {
     }
 
     /// Ask to join a voice channel. Membership is confirmed by the
-    /// `VoiceMemberJoined` broadcast, not by a response.
+    /// `VoiceMemberJoined` broadcast, not by a response — so the request id is
+    /// allocated untracked (see [`begin_broadcast_request`](Self::begin_broadcast_request)).
     pub fn voice_join(&mut self, channel_id: ChannelId) -> Frame {
         debug_assert!(self.is_connected(), "voice_join before connected");
-        let request_id = self.begin_request();
+        let request_id = self.begin_broadcast_request();
         Frame::VoiceJoin {
             request_id,
             channel_id,
         }
     }
 
-    /// Ask to leave a voice channel.
+    /// Ask to leave a voice channel. Confirmed by the `VoiceMemberLeft`
+    /// broadcast, so the request id is allocated untracked (see
+    /// [`begin_broadcast_request`](Self::begin_broadcast_request)).
     pub fn voice_leave(&mut self, channel_id: ChannelId) -> Frame {
         debug_assert!(self.is_connected(), "voice_leave before connected");
-        let request_id = self.begin_request();
+        let request_id = self.begin_broadcast_request();
         Frame::VoiceLeave {
             request_id,
             channel_id,
@@ -1391,6 +1407,26 @@ mod tests {
             }
             other => panic!("expected ReadAcknowledged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn voice_join_leave_do_not_leak_pending_request_ids() {
+        let device = setup_device(b"a device secret");
+        let mut conn = connected(&device);
+
+        // Voice join/leave are confirmed by broadcast (no correlated response),
+        // so their request ids must not be tracked as pending: the confirming
+        // broadcast carries no id to relieve it, so tracking would leak.
+        let _ = conn.voice_join(5);
+        let _ = conn.voice_leave(5);
+        assert!(
+            conn.pending.is_empty(),
+            "voice join/leave must not track a pending request id"
+        );
+
+        // A correlated RPC still tracks its id, relieved by its response.
+        let _ = conn.list_channels();
+        assert_eq!(conn.pending.len(), 1, "a correlated RPC tracks its id");
     }
 
     #[test]
