@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -21,6 +22,16 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 use crate::{correlated_request_id, frame_request_id, SendReceipt};
+
+/// How long the I/O loop waits on a socket read before re-polling it. A rare
+/// dependency-level race can lose the websocket read's wakeup — the frame is
+/// buffered but the task is never woken — and the wake chain is verified
+/// correct on paper, so it cannot be fixed from outside. Re-polling with a
+/// fresh `stream.next()` self-heals it: any bytes already buffered are seen
+/// directly. This mirrors the mitigation in `testing/src/ws.rs` `next_frame`.
+/// 3s bounds the stall on an idle connection; the idle churn (one Pending poll
+/// per interval) is negligible.
+const READ_RETRY: Duration = Duration::from_secs(3);
 
 /// A correlated RPC the front end wants to make. Each maps to a `Connection`
 /// RPC method; the I/O task turns it into a frame and sends it, and the
@@ -130,11 +141,15 @@ impl DesktopConnection {
             let mut connection = Connection::new(&device);
             'io: loop {
                 tokio::select! {
-                    incoming = stream.next() => {
+                    incoming = tokio::time::timeout(READ_RETRY, stream.next()) => {
                         let bytes = match incoming {
-                            Some(Ok(WsMessage::Binary(bytes))) => bytes,
-                            Some(Ok(_)) => continue 'io, // ignore ping/pong/text
-                            Some(Err(_)) | None => break 'io,
+                            Ok(Some(Ok(WsMessage::Binary(bytes)))) => bytes,
+                            Ok(Some(Ok(_))) => continue 'io, // ignore ping/pong/text
+                            Ok(Some(Err(_))) | Ok(None) => break 'io,
+                            // Lost-wake mitigation: the read parked and may have
+                            // missed a wakeup; re-poll with a fresh `stream.next()`
+                            // and any buffered bytes are seen directly.
+                            Err(_elapsed) => continue 'io,
                         };
                         let Ok(frame) = decode(&bytes) else {
                             break 'io;
