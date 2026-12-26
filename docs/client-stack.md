@@ -33,7 +33,7 @@ request id (`SendAcknowledged`, `HistoryReceived`, `GapFillReceived`,
 `ReadAcknowledged`, `VoiceMembersReceived`, `ChannelsReceived`,
 `ChannelCreated`, `DmKeyReceived`, `DmChannelOpened`), `RequestFailed`, and
 the pushes (`NewMessage`, `Edited`, `Deleted`, `SyncSummary`, `HandlesReceived`,
-`HandleChanged`, voice membership, `SignalReceived`). DM messages arrive
+`HandleChanged`, voice membership, `SignalReceived`, `DmChannelDiscovered`). DM messages arrive
 **decrypted**: the connection tracks DM channels, recovers key agreements from
 history, and decrypts with the cached agreements
 ([messaging.md](messaging.md) → Direct messages).

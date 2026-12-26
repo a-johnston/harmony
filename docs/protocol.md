@@ -82,25 +82,30 @@ frames (`ChannelsOk`, `SendOk`, `HistoryOk`, `GapFillOk`, `Ack`,
 
 ## The event stream
 
-Server → client pushes, fanned out from the server's broadcast channel to
-every subscriber (see [server.md](server.md) for who receives what):
+Server → client pushes. Public events are fanned out from the server's
+broadcast channel to every subscriber; dm events are routed **only to the two
+participants** of the dm channel they concern (see [server.md](server.md) for
+who receives what):
 
 - `NewMessage(Message)` / `Edited(Message)` / `Deleted { message_id,
   position_seq, revision_seq }` — message state changes. Deletes are
-  tombstones so gap-fill can replay them.
+  tombstones so gap-fill can replay them. In a dm channel, `NewMessage` and
+  `Deleted` reach only the pair.
 - `VoiceMemberJoined { user_id, channel_id }` / `VoiceMemberLeft { user_id,
   channel_id }` — voice membership. The *broadcast*, not the join request, is
   what tells clients (including the joiner) the membership is real.
 - `HandleChanged { user_id, handle }` — a display handle changed; clients
   re-render names for that user.
+- `DmChannelOpened { channel_id, peer }` — a dm channel involving this user
+  was opened, by them or by their peer. Routed only to the two participants;
+  the recipient surfaces the channel live (`peer` is the other participant).
 
-The event stream is deliberately unfiltered today: every subscriber receives
-every event. Access control happens at the RPC level (a send to a channel you
-cannot access is rejected) and, for DMs, by ciphertext — a non-participant
-who receives a DM event has neither the channel listed nor the key to open
-it. Per-user event filtering (so DM events reach only participants, and new
-DM channels are discovered live) is planned work; see
-[roadmap.md](roadmap.md).
+Public events (text/voice messages, handles, voice membership) reach every
+subscriber: access control happens at the RPC level (a send to a channel you
+cannot access is rejected), and none of them carry secret content. Dm events
+are the exception — they travel a targeted path so neither a dm's metadata
+(channel, author, sequence numbers) nor its very existence reaches a
+non-participant.
 
 ## Types
 

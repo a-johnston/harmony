@@ -10,19 +10,12 @@ actually taken and is stale.
 
 ## Near-term, in the agreed order
 
-1. **Per-user event filtering (server-side).** The event bus is unfiltered
-   today: every subscriber receives every event, DM message events reach all
-   connections (harmless — ciphertext — but wasteful and leaky as metadata),
-   and a DM opened by one side is not announced to the other in real time.
-   Per-user filtering unlocks **live DM discovery** and **participant-only DM
-   broadcast**. This is a protocol/server slice, not a client one.
-
-2. **M5 leftovers.** Desktop socket-read lost-wake hardening; the voice
+1. **M5 leftovers.** Desktop socket-read lost-wake hardening; the voice
    pending-request-id leak; fresh-client DM history behavior (key agreements
    ride with channel history and are recovered on fetch — verify the
    end-to-end behavior for a device that pairs in mid-conversation).
 
-3. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
+2. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
    exists in `client-lib` but has no front end); a settings surface; live
    re-identity after importing a recovery device (today it takes effect on
    reload); TURN for hard-NAT peers.

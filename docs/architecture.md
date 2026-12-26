@@ -82,12 +82,17 @@ variants). Everything below those lines is target-agnostic.
    to a user, and pushes the initial state: `AuthOk`, `IdentityState`,
    `SyncSummary`, `HandlesReceived` ([protocol.md](protocol.md)).
 3. The dispatch loop serves RPCs: each is permission-gated, executed against
-   SQLite (`db`), acked to the requester with its `request_id`, and — for
-   state mutations — broadcast to every subscriber through the `events`
-   channel ([server.md](server.md)).
-4. Targeted WebRTC signaling travels a separate path: the `Signals` registry
-   routes SDP/ICE frames only to the addressed peer's connection, because
-   signaling reveals network topology ([voice-and-video.md](voice-and-video.md)).
+   SQLite (`db`), and acked to the requester with its `request_id`. State
+   mutations are then delivered: public events fan out to every subscriber
+   through the `events` broadcast channel, while dm events route only to the
+   participants through the `DmRouter` registry ([server.md](server.md)).
+4. Targeted frames travel per-user registries rather than the broadcast: the
+   `Signals` registry routes SDP/ICE frames only to the addressed peer's
+   connection (signaling reveals network topology —
+   [voice-and-video.md](voice-and-video.md)), and the `DmRouter` registry
+   routes dm events and dm discovery only to a dm channel's participants (a
+   dm's metadata should not reach non-participants —
+   [messaging.md](messaging.md)).
 
 ### Client side
 
@@ -115,12 +120,14 @@ it. A rejected send comes back as `Frame::Error` with the same `request_id`;
 the client keeps the pending message visible and shows the reason (true
 state).
 
-DM: the same path, except the content is sealed before it leaves the sender's
-device (ML-KEM encapsulation to the recipient's published DM key, authenticated
-by the device's ML-DSA key, then ChaCha20-Poly1305), and the recipient's
-`Connection` opens it on arrival using the cached receive agreement. The
-sender's own echo opens under the cached *send* agreement, because the sender
-cannot re-derive the encapsulated secret ([messaging.md](messaging.md)).
+DM: largely the same path, except the content is sealed before it leaves the
+sender's device (ML-KEM encapsulation to the recipient's published DM key,
+authenticated by the device's ML-DSA key, then ChaCha20-Poly1305), and the
+event is delivered only to the two participants rather than broadcast. The
+recipient's `Connection` opens it on arrival using the cached receive
+agreement. The sender's own echo opens under the cached *send* agreement,
+because the sender cannot re-derive the encapsulated secret
+([messaging.md](messaging.md)).
 
 ## Testing strategy
 

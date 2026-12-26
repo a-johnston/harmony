@@ -122,8 +122,11 @@ way.
 The operator can route and store DMs but cannot read them; DM content cannot
 be moderated (users block or report the *person*).
 
-**Deferred (see [roadmap.md](roadmap.md)):** live DM-channel discovery — the
-event bus is unfiltered today, so a DM opened by one side is not announced to
-the other in real time, and DM message events reach all subscribers rather
-than only participants. Both need per-user event filtering, a server-side
-change.
+**Discovery and delivery.** When one side opens a dm channel, the server
+notifies the other with a targeted `DmChannelOpened` event, so the channel
+appears in the recipient's list live (no refresh); the recipient's client
+tracks the channel and decrypts messages as they arrive. Dm message events
+(`NewMessage`/`Deleted`) are likewise routed only to the two participants —
+the global broadcast that carries public events would otherwise leak dm
+metadata to every subscriber. The opener already learns of the channel through
+the `OpenDm` response, so only the peer is notified.

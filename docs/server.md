@@ -51,18 +51,24 @@ at the next reconnect.
 `Send` is gated in order: the `SEND_MESSAGES` permission, channel access (a
 DM channel is participants-only; text/voice are open to all), the mute check,
 and a per-connection rate limit. On success the server stores the message
-(assigning `position_seq`/`revision_seq`), acks `SendOk` to the requester,
-and broadcasts `Event::NewMessage` to **every** subscriber — the sender's own
-connection receives it too and dedupes by message id. A failed send is
-rejected, not fatal: the client keeps its pending message and shows the
-reason ([protocol.md](protocol.md) → True state).
+(assigning `position_seq`/`revision_seq`) and acks `SendOk` to the requester.
+`Event::NewMessage` is then delivered: for a text or voice channel it is
+broadcast to **every** subscriber; for a dm channel it is routed only to the
+two participants (below). Either way the sender's own connection receives it
+too and dedupes by message id. A failed send is rejected, not fatal: the
+client keeps its pending message and shows the reason
+([protocol.md](protocol.md) → True state).
 
 Mutes are checked per send frame, so lifting a mute takes effect at once.
 
-**The event fan-out is unfiltered.** Every subscriber receives every event;
-access control lives at the RPC level, and DM content is ciphertext anyway.
-Per-user event filtering (participant-only DM delivery, live DM discovery) is
-planned work — see [roadmap.md](roadmap.md).
+**Public events are broadcast; dm events are targeted.** Public events (text/
+voice messages, handles, voice membership) fan out from a broadcast channel to
+every subscriber — access control lives at the RPC level, and none of them
+carry secret content. Dm events take a targeted path instead: the `DmRouter`
+registry maps each user to every live connection (a user's devices should all
+see their dms), and dm message events plus the `DmChannelOpened` discovery
+push route only to the two participants of a dm channel. That keeps a dm's
+metadata — and its very existence — away from non-participants.
 
 ## Voice membership
 
