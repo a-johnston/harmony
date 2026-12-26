@@ -55,9 +55,9 @@ design drives both targets; only the socket plumbing differs:
 - **Desktop** (`desktop` feature): `DesktopConnection` over tokio +
   tokio-tungstenite, for native apps.
 - **Web** (`wasm` feature): `WebConnection` over the browser WebSocket. It
-  also exposes a `SignalHandle` — a cloneable handle the voice mesh uses to
+  also exposes a `SignalHandle` — a cloneable handle the voice/video mesh uses to
   push signaling through the connection's command channel
-  ([voice.md](voice.md)).
+  ([voice-and-video.md](voice-and-video.md)).
 
 Both transports own their socket's read/write tasks, feed inbound frames to
 `Connection::handle`, and write the `outgoing` frames; they surface
@@ -80,7 +80,7 @@ API):
 - Voice session management (`start_voice`, `stop_voice`,
   `voice_member_joined`, `voice_member_left`, `route_voice_signal`) — real
   on wasm, no-op stubs on desktop, where `start_voice` reports that voice is
-  web-only for now ([voice.md](voice.md)).
+  web-only for now ([voice-and-video.md](voice-and-video.md)).
 
 The pool also publishes the device's DM key after connecting, so DMs work
 with zero front-end involvement.

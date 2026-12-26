@@ -17,9 +17,9 @@ rather than by layer of a typical app:
 | `permissions` | The role permission bit mask and its rules (accumulation, admin override, edit-below-highest). | pure |
 | `server` | The single-binary server: accept loop, per-connection protocol handling, the SQLite data layer, the key-server silo, permissions enforcement, and the event broadcast. | IO / async |
 | `client-lib` | The frontend-agnostic client core: the pure `Connection` state machine, device setup, the pairing exchange, and DM sealing/opening. | pure |
-| `client-net` | The client's other half: real WebSocket transports (desktop and browser), the always-on `ServerPool`, device/server-registry persistence, and the browser WebRTC voice mesh. | IO / async |
+| `client-net` | The client's other half: real WebSocket transports (desktop and browser), the always-on `ServerPool`, device/server-registry persistence, and the browser WebRTC voice/video mesh. | IO / async |
 | `app` | The dioxus front end, shared between desktop and web. | UI |
-| `media` | A dormant proof-of-concept that validated the p2p WebRTC approach with `webrtc-rs` on native targets. Not referenced by production code; the live voice path is the browser-native mesh in `client-net` (see [voice.md](voice.md)). | test/PoC |
+| `media` | A dormant proof-of-concept that validated the p2p WebRTC approach with `webrtc-rs` on native targets. Not referenced by production code; the live voice path is the browser-native mesh in `client-net` (see [voice-and-video.md](voice-and-video.md)). | test/PoC |
 | `testing` | Test-only infrastructure: a WebSocket client that performs the auth handshake (`ws`), and WebRTC peer-setup helpers (`webrtc`) for the media PoC. Nothing in the production graph links it. | test |
 
 ## Dependency direction
@@ -65,8 +65,8 @@ One codebase, two delivery targets, chosen by Cargo features:
   `~/.harmony/`.
 - **Web** (`web` feature): compiled to wasm32-unknown-unknown, served by
   trunk, browser WebSocket, device in `localStorage`. The browser also
-  provides WebRTC natively, which is why the voice mesh is browser-native
-  ([voice.md](voice.md)); desktop voice is not implemented yet.
+  provides WebRTC natively, which is why the voice/video mesh is browser-native
+  ([voice-and-video.md](voice-and-video.md)); desktop voice is not implemented yet.
 
 The platform split is confined to `client-net` (two transport modules behind
 the same public API) and `app` (a small `platform` module and two `start_pool`
@@ -87,7 +87,7 @@ variants). Everything below those lines is target-agnostic.
    channel ([server.md](server.md)).
 4. Targeted WebRTC signaling travels a separate path: the `Signals` registry
    routes SDP/ICE frames only to the addressed peer's connection, because
-   signaling reveals network topology ([voice.md](voice.md)).
+   signaling reveals network topology ([voice-and-video.md](voice-and-video.md)).
 
 ### Client side
 

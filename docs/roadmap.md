@@ -10,28 +10,19 @@ actually taken and is stale.
 
 ## Near-term, in the agreed order
 
-1. **Video on the existing voice mesh.** The hard parts are proven — the peer
-   mesh, the signaling relay, the glare rule, the callback-SDP chain, ICE
-   ([voice.md](voice.md)). Video is a delta: camera capture alongside the
-   microphone, a video track per peer connection, visible per-peer `<video>`
-   elements in a grid, and a camera toggle in the voice panel. It closes out
-   the original "risky WebRTC first" bet now that the p2p path is validated
-   end to end. Verifiable in the browser with fake media devices, like voice
-   was.
-
-2. **Per-user event filtering (server-side).** The event bus is unfiltered
+1. **Per-user event filtering (server-side).** The event bus is unfiltered
    today: every subscriber receives every event, DM message events reach all
    connections (harmless — ciphertext — but wasteful and leaky as metadata),
    and a DM opened by one side is not announced to the other in real time.
    Per-user filtering unlocks **live DM discovery** and **participant-only DM
    broadcast**. This is a protocol/server slice, not a client one.
 
-3. **M5 leftovers.** Desktop socket-read lost-wake hardening; the voice
+2. **M5 leftovers.** Desktop socket-read lost-wake hardening; the voice
    pending-request-id leak; fresh-client DM history behavior (key agreements
    ride with channel history and are recovered on fetch — verify the
    end-to-end behavior for a device that pairs in mid-conversation).
 
-4. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
+3. **Polish bundle.** Pairing UI and `set_dm_keypair` (the pairing exchange
    exists in `client-lib` but has no front end); a settings surface; live
    re-identity after importing a recovery device (today it takes effect on
    reload); TURN for hard-NAT peers.

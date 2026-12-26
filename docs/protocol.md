@@ -67,7 +67,7 @@ ordering expectation is part of the handshake contract.
   `UnbanUser`, `ListBans`, `MuteUser`, `UnmuteUser`, `ReportUser`,
   `ListAuditEvents`.
 - *Voice:* `VoiceJoin`, `VoiceLeave`, `VoiceMembers`.
-- *Signaling:* `Signal` (SDP/ICE for a peer — see [voice.md](voice.md)).
+- *Signaling:* `Signal` (SDP/ICE for a peer — see [voice-and-video.md](voice-and-video.md)).
 
 **Server → client responses:** the matching `*Ok` / `*Received` / `*Created`
 frames (`ChannelsOk`, `SendOk`, `HistoryOk`, `GapFillOk`, `Ack`,

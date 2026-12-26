@@ -28,7 +28,7 @@ order actually taken and is superseded by [roadmap.md](roadmap.md).
      and voice membership.
    - [client-stack.md](client-stack.md) — the pure client core, transports,
      the server pool, and persistence.
-   - [voice.md](voice.md) — the browser-native WebRTC voice mesh.
+   - [voice-and-video.md](voice-and-video.md) — the browser-native WebRTC voice and video mesh.
    - [ui.md](ui.md) — the dioxus front end.
 
 ## Conventions

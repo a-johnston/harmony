@@ -71,7 +71,7 @@ success ([protocol.md](protocol.md) → True state).
 - **Voice panel** — replaces the message pane when a voice channel is
   selected: a join/leave control and the member list. Joining is confirmed by
   the membership broadcast; errors (mic denied, join rejected) show here.
-  See [voice.md](voice.md).
+  See [voice-and-video.md](voice-and-video.md).
 - **Profile modal** (⚙) — set this device's display handle on the selected
   server.
 - **Device recovery modal** (🔑) — export the device as a recovery blob
@@ -92,7 +92,7 @@ Handles need not be unique — they are display names, not identifiers
 Hand-rolled CSS (no framework): a `:root` dark palette with a
 `prefers-color-scheme: light` override, applied per device. Layout is plain
 CSS grid/flex; the hidden per-peer voice audio elements are styled out of
-flow ([voice.md](voice.md)).
+flow ([voice-and-video.md](voice-and-video.md)).
 
 ## Verification
 
