@@ -34,15 +34,6 @@ use std::collections::HashMap;
 /// same identity on every server instead of minting new users).
 const DEVICE_SECRET: &[u8] = b"harmony dev client secret";
 
-/// The local dev server seeded into the registry on first run. A settings /
-/// join-server screen is a follow-up; for now the client targets a locally
-/// running server. Desktop takes a bare `host:port`; web takes the full
-/// WebSocket URL.
-#[cfg(feature = "desktop")]
-const SERVER: &str = "127.0.0.1:9000";
-#[cfg(feature = "web")]
-const SERVER: &str = "ws://127.0.0.1:9000";
-
 /// A command from the UI to the background pool task. The task owns the pool,
 /// so every action that touches it is routed here.
 enum UiCommand {
@@ -265,18 +256,13 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
             return None;
         }
     };
-    let mut registry = match load_registry() {
+    let registry = match load_registry() {
         Ok(r) => r,
         Err(e) => {
             state.write().status = format!("registry load failed: {e}");
             return None;
         }
     };
-    // First run: seed the local dev server so there is something to show.
-    if registry.list().is_empty() {
-        registry.add("Local", SERVER);
-        let _ = save_registry(&registry);
-    }
     let pool = match ServerPool::connect_all(&registry, device.clone()).await {
         Ok(p) => p,
         Err(e) => {
@@ -287,7 +273,13 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
     {
         let mut st = state.write();
         st.servers = registry.list().to_vec();
-        st.status = "connected".into();
+        // An empty registry means no servers yet: invite adding one rather
+        // than claim a connection that does not exist.
+        st.status = if registry.list().is_empty() {
+            "no servers yet — add one with +".to_string()
+        } else {
+            "connected".into()
+        };
         st.selected_server = registry.list().first().map(|s| s.id);
     }
     for srv in registry.list() {
@@ -826,13 +818,19 @@ fn app() -> Element {
     } else {
         "Camera: off"
     };
-    let who = selected_server
-        .and_then(|sid| st.user_id_by_server.get(&sid).copied())
-        .map(|id| match handles.get(&id) {
-            Some(h) => format!("you are {h}"),
-            None => format!("you are user {id}"),
-        })
-        .unwrap_or_else(|| "connecting...".to_string());
+    // With no servers joined yet, there is nothing to be "connecting" to —
+    // the status line invites adding one instead.
+    let who = if st.servers.is_empty() {
+        String::new()
+    } else {
+        selected_server
+            .and_then(|sid| st.user_id_by_server.get(&sid).copied())
+            .map(|id| match handles.get(&id) {
+                Some(h) => format!("you are {h}"),
+                None => format!("you are user {id}"),
+            })
+            .unwrap_or_else(|| "connecting...".to_string())
+    };
     // Owned copy for the Send handler: event handlers must be 'static, so they
     // capture values, not references into this render's snapshot.
     let send_channel = st.selected_channel;
