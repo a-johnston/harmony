@@ -1,23 +1,25 @@
 # Voice and video
 
-The voice channel experience: a browser-native WebRTC peer mesh behind a voice
-channel, carrying audio and video, with the server relaying only signaling.
-The design rationale (why p2p mesh, why not a relay) is in
-[DESIGN.md](../DESIGN.md) → Voice and video; this doc describes what is built
-and why it is shaped this way.
+The voice channel experience: a WebRTC peer mesh behind a voice channel, with
+the server relaying only signaling. Each target implements the mesh with its
+own WebRTC stack — the browser natively (audio and video), the desktop over
+webrtc-rs + opus + cpal (audio only). The design rationale (why p2p mesh, why
+not a relay) is in [DESIGN.md](../DESIGN.md) → Voice and video; this doc
+describes what is built and why it is shaped this way.
 
 ## Status
 
-**Voice and video are implemented for the web target only.** The browser
-provides WebRTC natively (via `web-sys`), and the mesh runs entirely in the
-page. The desktop target has no webview-provided WebRTC yet, so the desktop
-pool exposes no-op voice/video methods and `start_voice` reports that voice is
-web-only for now.
+**Voice is implemented for both targets; video is web-only.** The web target
+uses browser-native WebRTC (via `web-sys`) and carries microphone and camera;
+the desktop target runs `webrtc-rs` negotiation with the `opus` codec and
+`cpal` capture/playback — voice only, no camera track yet. Both share one mesh
+policy (`VoiceSession`) above a target-neutral `VoiceBackend` trait; the
+mechanics live in `voice/web.rs` and `voice/desktop.rs`.
 
-The earlier native `webrtc-rs` exploration (the `media` crate) validated the
-p2p approach but is dormant: its crypto backends do not support
-wasm32-unknown-unknown, so it cannot back the web path, and the browser-native
-mesh superseded it.
+The earlier native `webrtc-rs` exploration (the `media` crate) remains
+dormant: its crypto backends do not support wasm32-unknown-unknown, so it
+cannot back the web path. The desktop path is a direct webrtc-rs (0.21.5)
+integration, not that code.
 
 ## The mesh
 
@@ -66,6 +68,39 @@ topology, so it never rides the global event bus ([server.md](server.md) →
 Voice membership). The server treats the payload as opaque; the typed shape
 lives in `protocol` so the wire contract is self-documenting and independent
 of any one WebRTC implementation's types.
+
+## The desktop target
+
+The desktop has no webview-provided WebRTC, so it carries its own stack:
+**webrtc-rs** (0.21.5) negotiates and moves the RTP, the **opus** crate
+encodes/decodes, and **cpal** drives the microphone and speaker. The mesh,
+glare rule and signal dispatch are the same `VoiceSession` policy; only the
+mechanics differ (`voice/desktop.rs`).
+
+Audio crosses thread boundaries through rings, not tasks-per-frame:
+
+- **Capture.** The cpal input callback mixes the device's channels down to
+  mono and feeds a mic ring. A tokio task wakes every 20 ms, linearly
+  resamples the ring to 48 kHz, encodes one Opus frame per 20 ms of audio and
+  writes it to every peer whose offer/answer has settled (the negotiated
+  payload type is read back from the sender; until then the peer is skipped).
+- **Playback.** Each receiving peer's `on_track` spawns a decode loop:
+  `track.poll()` → Opus decode → resample to the speaker's rate → a per-peer
+  playback ring. The cpal output callback mixes the rings into the speaker.
+  A gap in the RTP sequence numbers triggers packet-loss concealment (a
+  comfort frame per lost packet, capped) in the decode loop.
+- **Device rates.** Opus runs at 48 kHz; devices commonly run at 44.1 kHz, so
+  both directions linearly resample at the device boundary (voice-grade MVP —
+  a proper source converter can replace it behind the same interface).
+
+**Signaling order.** webrtc-rs trickles ICE candidates from its own tasks, so
+candidates gathered before the SDP has been signalled are held at a per-peer
+gate and released after it. The server relays in arrival order, so the peer
+must never see a candidate for a connection it does not know about yet. (The
+web backend gets the same ordering from the browser's own gathering.)
+
+Diagnostics go to **stderr** (connection state changes, negotiation and codec
+failures) — a voice failure is otherwise silent.
 
 ## The callback-SDP design (the important part)
 
@@ -119,8 +154,10 @@ The session lives in the pool, one per joined voice channel per server:
    `handle_signal`: an answer completes our offer, an offer gets answered,
    and candidates are added as they trickle in. Signals from unknown peers
    (who left before the signal arrived) are ignored.
-4. **Leave tears everything down.** Dropping the session closes every peer
-   connection and removes every tile and the grid container from the DOM.
+4. **Leave tears everything down.** The session's `shutdown` closes every
+   peer connection and stops local media: the web backend also removes every
+   tile and the grid container from the DOM; the desktop backend stops the
+   capture/playback streams and the capture task.
 
 ## Diagnostics
 
@@ -128,11 +165,13 @@ The mesh has no other observable state from the front end, so key steps and
 ICE state changes go to the console: capture ready (with the video flag), peer
 mesh set up, offering / offer sent / answer sent, signal received, track
 arrived, camera on/off, and ICE state transitions. Failures that do surface in
-the UI (mic or camera denied, join rejected) are shown in the voice panel.
+the UI (mic or camera denied, join rejected) are shown in the voice panel. On
+desktop the equivalent events (connection state changes, negotiation and codec
+failures) go to stderr.
 
 ## Verification
 
-The path is verified in a real browser (Firefox via playwright) with fake
+The web path is verified in a real browser (Firefox via playwright) with fake
 media devices, against the live server: two sessions join the same voice
 channel, the offer/answer/ICE chain completes on both sides
 (`ice: Connected`), remote audio and video tracks arrive and play
@@ -140,8 +179,22 @@ channel, the offer/answer/ICE chain completes on both sides
 flips the track's `enabled` flag without renegotiation, and on leave the tiles
 and grid tear down and the rosters converge on both sides.
 
+The desktop codec + negotiation pipeline was proven end-to-end in a standalone
+spike (two webrtc-rs peers, real Opus frames, zero loss over the wire); in the
+app, the gate covers compile and tests. Two desktop clients hearing each other
+is still pending acceptance: the app loads one persisted device identity, so
+two instances on one machine are the same user — acceptance needs two machines
+(or two identities).
+
 ## Refinements not yet done
 
+- **Desktop voice is audio-only** — no camera track yet (`has_video()` is
+  false and the camera toggle is inert); desktop video follows the
+  bridged-video work.
+- **Linear resampling** at the device-rate boundaries; a proper source
+  converter would improve quality on non-48 kHz devices.
+- **The f32 stream format is assumed** on desktop — a device that only offers
+  integer formats fails to start the session.
 - **`playsinline`** is not exposed by web-sys 0.3.107; it matters for
   fullscreen autoplay on mobile Safari. Not needed for the desktop/Firefox
   path verified here.

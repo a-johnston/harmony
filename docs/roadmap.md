@@ -10,10 +10,6 @@ actually taken and is stale.
 
 ## Open questions
 
-- **Desktop voice.** The desktop target has no webview-provided WebRTC, and
-  the native `webrtc-rs` path is dormant (its crypto backends do not support
-  wasm, and it was never wired into the app). Whether desktop voice is worth
-  a native WebRTC integration, or stays web-only, is an open decision.
 - **DM attachments.** The design calls for DM attachments encrypted before
   storage and channel attachments server-readable, gated by role and max
   filesize; the attachment path is not built yet.
@@ -26,6 +22,8 @@ actually taken and is stale.
   for the cases where the broadcaster's uplink is the constraint: the
   broadcaster uploads once and the host fans out to viewers. Mirrors the
   voice decision — p2p by default, bridge when it actually helps.
+- **Desktop video.** Desktop voice is audio-only; a desktop camera track and
+  the video grid the web target has would follow the bridged-video work.
 - **Encrypted non-DM channels (moderated E2EE).** Evolve channels from
   server-readable to encrypted, with the server admin key as the first entry
   in the channel's ratchet keychain: the server keeps access control but
