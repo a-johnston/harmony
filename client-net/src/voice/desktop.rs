@@ -132,6 +132,11 @@ impl PlaybackRing {
             *slot = 0.0;
         }
     }
+
+    /// Samples currently buffered.
+    fn buffered(&self) -> usize {
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 /// What the capture task needs to write one peer's audio: the track, its
@@ -533,6 +538,50 @@ impl DesktopVoiceBackend {
             input_stream: Some(Box::new(input_stream)),
             output_stream: Some(Box::new(output_stream)),
         })
+    }
+
+    /// Build the backend **without opening audio devices**: no cpal streams,
+    /// and the capture task runs at a nominal 48 kHz (no resampling). For
+    /// tests and harnesses that drive [`push_mic_samples`] and read the
+    /// playback rings with [`playback_samples`]. Not a supported surface —
+    /// [`new`](Self::new) is the production path.
+    #[doc(hidden)]
+    pub fn new_for_tests(signal: VoiceSignalHandle, turn: Vec<TurnServer>) -> Result<Self> {
+        let runtime = default_runtime().ok_or_else(|| anyhow!("no webrtc runtime enabled"))?;
+        let audio: Arc<SharedAudio> = Arc::new(SharedAudio::default());
+        spawn_capture_task(Arc::clone(&audio), SAMPLE_RATE);
+        Ok(Self {
+            signal,
+            turn,
+            runtime,
+            audio,
+            out_rate: SAMPLE_RATE,
+            peers: HashMap::new(),
+            input_stream: None,
+            output_stream: None,
+        })
+    }
+
+    /// Feed the capture path directly: samples enter the mic ring at 48 kHz,
+    /// as the microphone callback would deliver them. Test seam.
+    #[doc(hidden)]
+    pub fn push_mic_samples(&self, samples: &[f32]) {
+        self.audio
+            .mic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(samples);
+    }
+
+    /// Samples sitting in `peer`'s playback ring. Test seam.
+    #[doc(hidden)]
+    pub fn playback_samples(&self, peer: UserId) -> usize {
+        self.audio
+            .playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .map_or(0, |ring| ring.buffered())
     }
 
     /// The ICE servers for this session: public STUN plus the deployment's

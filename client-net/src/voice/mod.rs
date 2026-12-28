@@ -154,3 +154,112 @@ impl VoiceSession {
         self.backend.shutdown().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmony_protocol::SdpKind;
+    use std::sync::{Arc, Mutex};
+
+    /// A scriptable backend that records what the session asked it to do in a
+    /// shared log the test can read (the session owns the backend, so the
+    /// records have to live outside it).
+    #[derive(Default, Clone)]
+    struct MockBackend {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MockBackend {
+        fn record(&self, entry: &str) {
+            self.log.lock().unwrap().push(entry.to_string());
+        }
+
+        fn entries(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl VoiceBackend for MockBackend {
+        fn has_video(&self) -> bool {
+            false
+        }
+
+        fn set_video_enabled(&self, _on: bool) {}
+
+        async fn add_peer(&mut self, peer: UserId) -> Result<()> {
+            self.record(&format!("add {peer}"));
+            Ok(())
+        }
+
+        async fn offer(&mut self, peer: UserId) {
+            self.record(&format!("offer {peer}"));
+        }
+
+        async fn handle_signal(&mut self, peer: UserId, _payload: &SignalPayload) -> Result<()> {
+            self.record(&format!("signal {peer}"));
+            Ok(())
+        }
+
+        async fn remove_peer(&mut self, peer: UserId) {
+            self.record(&format!("remove {peer}"));
+        }
+
+        async fn shutdown(&mut self) {
+            self.record("shutdown");
+        }
+    }
+
+    fn sdp(kind: SdpKind) -> SignalPayload {
+        SignalPayload::Sdp {
+            kind,
+            sdp: "v=0".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn add_peer_skips_self_and_duplicates() -> Result<()> {
+        let mock = MockBackend::default();
+        let mut session = VoiceSession::new(1, Box::new(mock.clone()));
+        session.add_peer(1).await?; // self — skipped
+        session.add_peer(2).await?;
+        session.add_peer(2).await?; // duplicate — skipped
+        session.add_peer(3).await?;
+        assert_eq!(mock.entries(), ["add 2", "add 3"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_lower_id_offers_and_unknown_peers_are_ignored() -> Result<()> {
+        // Higher id: does not offer, even for a mesh peer.
+        let mock = MockBackend::default();
+        let mut session = VoiceSession::new(2, Box::new(mock.clone()));
+        session.add_peer(1).await?;
+        session.offer_for(1).await;
+        session.offer_for(99).await; // not in the mesh
+        assert_eq!(mock.entries(), ["add 1"]);
+
+        // Lower id: offers; signals from mesh peers pass, strangers do not.
+        let mock2 = MockBackend::default();
+        let mut session2 = VoiceSession::new(1, Box::new(mock2.clone()));
+        session2.add_peer(5).await?;
+        session2.offer_for(5).await;
+        session2.handle_signal(5, &sdp(SdpKind::Offer)).await?;
+        session2.handle_signal(77, &sdp(SdpKind::Offer)).await?; // stranger — ignored
+        assert_eq!(mock2.entries(), ["add 5", "offer 5", "signal 5"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_leaves_the_mesh_and_shutdown_reaches_the_backend() -> Result<()> {
+        let mock = MockBackend::default();
+        let mut session = VoiceSession::new(1, Box::new(mock.clone()));
+        session.add_peer(2).await?;
+        session.remove_peer(2).await;
+        session.remove_peer(2).await; // gone — the backend is not called again
+        session.handle_signal(2, &sdp(SdpKind::Answer)).await?; // stranger now — ignored
+        session.shutdown().await;
+        assert_eq!(mock.entries(), ["add 2", "remove 2", "shutdown"]);
+        Ok(())
+    }
+}

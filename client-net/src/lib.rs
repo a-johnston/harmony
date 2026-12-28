@@ -90,6 +90,8 @@ pub use store::{
     load_device, load_or_create_device, load_registry, load_settings, save_device, save_registry,
     save_settings,
 };
+#[cfg(feature = "desktop")]
+pub use voice::DesktopVoiceBackend;
 pub use voice::{VoiceBackend, VoiceSession};
 #[cfg(feature = "wasm")]
 pub use wasm::WebConnection;
