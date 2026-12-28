@@ -29,6 +29,10 @@ mod desktop;
 #[cfg(feature = "desktop")]
 pub use desktop::DesktopVoiceBackend;
 
+/// macOS microphone permission (TCC) handling — desktop voice only.
+#[cfg(feature = "desktop")]
+mod permission;
+
 /// The platform-specific half of a voice session: local media capture plus one
 /// connection per peer. The shared [`VoiceSession`] drives this for the mesh,
 /// the glare rule and signal dispatch; the backend itself never decides *who*

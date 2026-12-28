@@ -479,6 +479,11 @@ impl DesktopVoiceBackend {
     /// start the capture task. `signal` routes signaling through the
     /// connection's relay; `turn` are the deployment's TURN relays for ICE.
     pub fn new(signal: VoiceSignalHandle, turn: Vec<TurnServer>) -> Result<Self> {
+        // A denied macOS microphone permission yields silence at the full
+        // rate with no error — check before opening capture so the failure
+        // says what to do instead.
+        super::permission::ensure_microphone_usable()?;
+
         let runtime = default_runtime().ok_or_else(|| anyhow!("no webrtc runtime enabled"))?;
 
         let host = cpal::default_host();

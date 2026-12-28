@@ -2785,6 +2785,7 @@ dependencies = [
  "harmony-protocol",
  "harmony-server",
  "js-sys",
+ "objc2",
  "opus",
  "rtc",
  "serde",
