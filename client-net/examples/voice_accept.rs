@@ -122,8 +122,9 @@ async fn main() -> Result<()> {
                 if last_report.elapsed() >= REPORT_EVERY {
                     let total = backend_b.playback_total(a_id);
                     println!(
-                        "voice acceptance: B decoded {total} samples \
+                        "voice acceptance: mic RMS {:.4} | B decoded {total} samples \
                          (+{} in {}s)",
+                        backend_a.mic_level(),
                         total - last_total,
                         last_report.elapsed().as_secs()
                     );

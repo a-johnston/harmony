@@ -98,6 +98,9 @@ struct SharedAudio {
     sinks: Mutex<HashMap<UserId, Arc<TrackSink>>>,
     /// Set when the session shuts down so the capture task stops.
     shutdown: AtomicBool,
+    /// RMS of the most recent capture chunk (f32 bits) — a manual "is the
+    /// mic picking me up?" indicator for the acceptance harness.
+    mic_level: AtomicU32,
 }
 
 /// One peer's playback ring: the decode task pushes decoded PCM, the speaker
@@ -267,6 +270,11 @@ fn spawn_capture_task(audio: Arc<SharedAudio>, device_rate: u32) {
                 std::mem::take(&mut *ring)
             };
             if !captured.is_empty() {
+                // The level of the most recent capture chunk, for the manual
+                // "is my voice reaching the mic?" check in the harness.
+                let rms =
+                    (captured.iter().map(|s| s * s).sum::<f32>() / captured.len() as f32).sqrt();
+                audio.mic_level.store(rms.to_bits(), Ordering::Relaxed);
                 resampler.feed(&captured);
             }
             // Encode and send every settled 20 ms frame; a late tick produces
@@ -466,10 +474,13 @@ impl DesktopVoiceBackend {
         let input = host
             .default_input_device()
             .ok_or_else(|| anyhow!("no microphone available"))?;
-        let input_config = input.default_input_config().context("microphone config")?;
         let output = host
             .default_output_device()
             .ok_or_else(|| anyhow!("no speaker available"))?;
+        // Name the devices actually opened — the first thing to check when
+        // audio flows but nobody hears it (or the mic stays silent).
+        eprintln!("voice: devices — input: {input}, output: {output}");
+        let input_config = input.default_input_config().context("microphone config")?;
         let output_config = output.default_output_config().context("speaker config")?;
 
         let out_rate = output_config.sample_rate();
@@ -601,6 +612,13 @@ impl DesktopVoiceBackend {
             .map_or(0, |ring| {
                 *ring.total.lock().unwrap_or_else(|e| e.into_inner())
             })
+    }
+
+    /// RMS of the most recent microphone chunk — speak and watch it jump.
+    /// Diagnostic seam.
+    #[doc(hidden)]
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.audio.mic_level.load(Ordering::Relaxed))
     }
 
     /// The ICE servers for this session: public STUN plus the deployment's
