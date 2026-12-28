@@ -21,9 +21,10 @@
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::registry::{JoinedServer, ServerEntryId, ServerRegistry};
+    use crate::voice::{DesktopVoiceBackend, VoiceSession};
     use anyhow::{anyhow, Context, Result};
     use harmony_client_lib::{ConnectionEvent, Device};
-    use harmony_protocol::UserId;
+    use harmony_protocol::{ChannelId, SignalPayload, TurnServer, UserId};
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use tokio::sync::mpsc;
@@ -35,6 +36,12 @@ mod desktop {
         conns: HashMap<ServerEntryId, DesktopConnection>,
         event_rx: mpsc::Receiver<(ServerEntryId, ConnectionEvent)>,
         event_tx: mpsc::Sender<(ServerEntryId, ConnectionEvent)>,
+        /// One webrtc-rs voice session per server (see
+        /// [`start_voice`](Self::start_voice)).
+        voice: HashMap<ServerEntryId, VoiceSession>,
+        /// The deployment's TURN relay servers per server, from the on-connect
+        /// `TurnServers` push; used for that server's voice ICE.
+        turn: HashMap<ServerEntryId, Vec<TurnServer>>,
     }
 
     impl ServerPool {
@@ -50,6 +57,8 @@ mod desktop {
                 conns: HashMap::new(),
                 event_rx,
                 event_tx,
+                voice: HashMap::new(),
+                turn: HashMap::new(),
             };
             for srv in registry.list() {
                 pool.connect_one(srv, &device).await?;
@@ -116,45 +125,100 @@ mod desktop {
             self.conns.keys().copied()
         }
 
-        /// Voice media is browser-native WebRTC for now; the desktop twin has
-        /// no webview WebRTC path yet, so starting one reports why.
+        /// Start a voice session on server `sid`: capture the microphone and
+        /// connect to every member of `channel_id`. Signaling routes back
+        /// through the connection's signal relay via a cloneable handle, so
+        /// the session can live beside the connection in the pool.
         pub async fn start_voice(
             &mut self,
-            _sid: ServerEntryId,
-            _channel_id: harmony_protocol::ChannelId,
+            sid: ServerEntryId,
+            channel_id: ChannelId,
         ) -> Result<()> {
-            Err(anyhow!("voice is web-only for now"))
+            let self_id = self
+                .conns
+                .get(&sid)
+                .map(|c| c.user_id())
+                .ok_or_else(|| anyhow!("no connection for server {sid}"))?;
+            let handle = self
+                .conns
+                .get(&sid)
+                .map(|c| c.voice_signal_handle(channel_id))
+                .ok_or_else(|| anyhow!("no connection for server {sid}"))?;
+            // A failed member fetch leaves an empty mesh; later joins still
+            // arrive as broadcasts and connect.
+            let members = self
+                .conns
+                .get(&sid)
+                .ok_or_else(|| anyhow!("no connection for server {sid}"))?
+                .voice_members(channel_id)
+                .await
+                .unwrap_or_default();
+            let turn = self.turn.get(&sid).cloned().unwrap_or_default();
+            let backend = DesktopVoiceBackend::new(handle, turn)?;
+            let mut session = VoiceSession::new(self_id, Box::new(backend));
+            for peer in members {
+                let _ = session.add_peer(peer).await;
+            }
+            // Offers for the initial mesh: the lower user id offers (the
+            // glare rule in `VoiceSession`), and each side's webrtc-rs
+            // negotiation runs on its own connection.
+            session.start_offers().await;
+            self.voice.insert(sid, session);
+            Ok(())
         }
 
-        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
-        pub fn stop_voice(&mut self, _sid: ServerEntryId) {}
+        /// Leave the voice channel on `sid`: the session shuts down (closing
+        /// every peer connection and stopping the audio devices) and is
+        /// removed.
+        pub async fn stop_voice(&mut self, sid: ServerEntryId) {
+            if let Some(mut session) = self.voice.remove(&sid) {
+                session.shutdown().await;
+            }
+        }
 
-        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
-        pub async fn voice_member_joined(&mut self, _sid: ServerEntryId, _peer: UserId) {}
+        /// Record the deployment's TURN relay servers for `sid`, from the
+        /// on-connect `TurnServers` push. Voice started later for this server
+        /// relays through them when STUN alone finds no path.
+        pub fn set_turn_servers(&mut self, sid: ServerEntryId, servers: Vec<TurnServer>) {
+            self.turn.insert(sid, servers);
+        }
 
-        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
-        pub async fn voice_member_left(&mut self, _sid: ServerEntryId, _peer: UserId) {}
+        /// Fold a voice membership change into `sid`'s session (a no-op when
+        /// the server has no session running). A newly joined peer that this
+        /// side owns the offer for gets one immediately.
+        pub async fn voice_member_joined(&mut self, sid: ServerEntryId, peer: UserId) {
+            if let Some(session) = self.voice.get_mut(&sid) {
+                if session.add_peer(peer).await.is_ok() {
+                    session.offer_for(peer).await;
+                }
+            }
+        }
 
-        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
+        /// As [`voice_member_joined`](Self::voice_member_joined), for departures.
+        pub async fn voice_member_left(&mut self, sid: ServerEntryId, peer: UserId) {
+            if let Some(session) = self.voice.get_mut(&sid) {
+                session.remove_peer(peer).await;
+            }
+        }
+
+        /// Route a relayed signal into `sid`'s session.
         pub async fn route_voice_signal(
             &mut self,
-            _sid: ServerEntryId,
-            _from: UserId,
-            _payload: &harmony_protocol::SignalPayload,
+            sid: ServerEntryId,
+            from: UserId,
+            payload: &SignalPayload,
         ) {
+            if let Some(session) = self.voice.get_mut(&sid) {
+                let _ = session.handle_signal(from, payload).await;
+            }
         }
 
-        /// No-op on desktop (see [`start_voice`](Self::start_voice)).
-        pub fn set_video_enabled(&mut self, _sid: ServerEntryId, _on: bool) {}
-
-        /// No-op on desktop: there is no voice session to feed ICE, so the
-        /// deployment's TURN servers are accepted and dropped (see
-        /// [`start_voice`](Self::start_voice)).
-        pub fn set_turn_servers(
-            &mut self,
-            _sid: ServerEntryId,
-            _servers: Vec<harmony_protocol::TurnServer>,
-        ) {
+        /// Toggle the local camera for `sid`'s session (a no-op: desktop voice
+        /// is audio-only for now, so there is no camera to toggle).
+        pub fn set_video_enabled(&mut self, sid: ServerEntryId, on: bool) {
+            if let Some(session) = self.voice.get(&sid) {
+                session.set_video_enabled(on);
+            }
         }
     }
 }
@@ -309,10 +373,12 @@ mod wasm {
             Ok(())
         }
 
-        /// Leave the voice channel on `sid`: dropping the session closes every
-        /// peer connection and playback element.
-        pub fn stop_voice(&mut self, sid: ServerEntryId) {
-            self.voice.remove(&sid);
+        /// Leave the voice channel on `sid`: the session shuts down (closing
+        /// every peer connection and playback element) and is removed.
+        pub async fn stop_voice(&mut self, sid: ServerEntryId) {
+            if let Some(mut session) = self.voice.remove(&sid) {
+                session.shutdown().await;
+            }
         }
 
         /// Record the deployment's TURN relay servers for `sid`, from the

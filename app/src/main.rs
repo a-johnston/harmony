@@ -1000,7 +1000,7 @@ async fn handle_command(
                         v.joining = false;
                     }
                     // Drop the media session (closing peer connections).
-                    pool.stop_voice(sid);
+                    pool.stop_voice(sid).await;
                 }
             }
         }

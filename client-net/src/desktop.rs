@@ -109,13 +109,37 @@ enum Command {
     },
 }
 
+/// A cheap, cloneable handle for firing voice signals from the voice
+/// backend's webrtc callbacks, which run on webrtc's own tasks and outlive
+/// the connection's borrow. The command channel is unbounded and firing is
+/// synchronous, so signals reach the wire in the order they are signalled —
+/// an ICE candidate can never overtake the SDP it belongs to — and none is
+/// dropped to backpressure. The web twin is `wasm::SignalHandle`.
+#[derive(Clone)]
+pub struct VoiceSignalHandle {
+    cmd_tx: mpsc::UnboundedSender<Command>,
+    channel_id: ChannelId,
+}
+
+impl VoiceSignalHandle {
+    /// Fire a signal at `target` on the voice channel. Best-effort: once the
+    /// connection's I/O task is gone the signal is dropped.
+    pub fn signal(&self, target: UserId, payload: SignalPayload) {
+        let _ = self.cmd_tx.send(Command::Signal {
+            channel_id: self.channel_id,
+            target,
+            payload,
+        });
+    }
+}
+
 /// A client connected to a Harmony server over a WebSocket.
 ///
 /// Build one with [`DesktopConnection::connect`], which completes the
 /// device-key auth handshake. Issue RPCs afterwards (each returns the server's
 /// correlated response) and read server-pushed events with [`next_event`].
 pub struct DesktopConnection {
-    cmd_tx: mpsc::Sender<Command>,
+    cmd_tx: mpsc::UnboundedSender<Command>,
     event_rx: Option<mpsc::Receiver<ConnectionEvent>>,
     user_id: UserId,
     identity: IdentityInfo,
@@ -136,7 +160,11 @@ impl DesktopConnection {
             .context("connect websocket")?;
         let (mut sink, mut stream) = ws.split();
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(64);
+        // Unbounded, mirroring the web connection: the I/O task must never
+        // block on backpressure, and the voice backend fires signals from
+        // webrtc callbacks that cannot await — an unbounded channel keeps
+        // firing synchronous, ordered and lossless (see `VoiceSignalHandle`).
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, mut event_rx) = mpsc::channel::<ConnectionEvent>(256);
 
         // Correlated responses awaiting delivery: request id -> reply channel.
@@ -342,7 +370,6 @@ impl DesktopConnection {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::Rpc { rpc, reply })
-            .await
             .map_err(|_| anyhow!("connection closed"))?;
         rx.await.map_err(|_| anyhow!("connection closed"))
     }
@@ -351,7 +378,6 @@ impl DesktopConnection {
     async fn fire(&self, cmd: Command) -> Result<()> {
         self.cmd_tx
             .send(cmd)
-            .await
             .map_err(|_| anyhow!("connection closed"))
     }
 
@@ -580,6 +606,15 @@ impl DesktopConnection {
             payload,
         })
         .await
+    }
+
+    /// A cloneable handle for the voice backend's webrtc callbacks to route
+    /// signals through, bound to the voice channel `channel_id`.
+    pub fn voice_signal_handle(&self, channel_id: ChannelId) -> VoiceSignalHandle {
+        VoiceSignalHandle {
+            cmd_tx: self.cmd_tx.clone(),
+            channel_id,
+        }
     }
 
     /// Publish this device's DM public key so peers can encrypt DMs to it. The

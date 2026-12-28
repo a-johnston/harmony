@@ -279,6 +279,12 @@ impl VoiceBackend for WebVoiceBackend {
         }
     }
 
+    /// Leaving the voice channel: close every peer connection and remove the
+    /// media elements. The browser tears the capture down with the page.
+    async fn shutdown(&mut self) {
+        self.teardown();
+    }
+
     /// Connect to `peer`: carry the local tracks and attach a video tile. The
     /// caller ([`VoiceSession`]) has already de-duplicated and skipped self, so
     /// this only builds the connection.
@@ -495,10 +501,12 @@ impl VoiceBackend for WebVoiceBackend {
     }
 }
 
-impl Drop for WebVoiceBackend {
-    /// Closing the session closes every peer connection and removes the video
-    /// tiles and the grid container from the DOM.
-    fn drop(&mut self) {
+impl WebVoiceBackend {
+    /// Close every peer connection and remove the tiles and the grid from the
+    /// DOM. Idempotent: [`shutdown`](VoiceBackend::shutdown) runs it on leave
+    /// and the [`Drop`] impl runs it again — a closed connection and a detached
+    /// element both shrug it off.
+    fn teardown(&mut self) {
         for p in self.peers.values() {
             p.pc.close();
             if let Some(parent) = p.video.parent_node() {
@@ -511,5 +519,15 @@ impl Drop for WebVoiceBackend {
         if let Some(parent) = self.grid.parent_node() {
             let _ = parent.remove_child(&self.grid);
         }
+    }
+}
+
+impl Drop for WebVoiceBackend {
+    /// Safety net for paths that never call
+    /// [`shutdown`](VoiceBackend::shutdown): closing the session closes every
+    /// peer connection and removes the video tiles and the grid container
+    /// from the DOM.
+    fn drop(&mut self) {
+        self.teardown();
     }
 }

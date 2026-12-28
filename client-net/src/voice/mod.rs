@@ -24,6 +24,11 @@ mod web;
 #[cfg(feature = "wasm")]
 pub use web::WebVoiceBackend;
 
+#[cfg(feature = "desktop")]
+mod desktop;
+#[cfg(feature = "desktop")]
+pub use desktop::DesktopVoiceBackend;
+
 /// The platform-specific half of a voice session: local media capture plus one
 /// connection per peer. The shared [`VoiceSession`] drives this for the mesh,
 /// the glare rule and signal dispatch; the backend itself never decides *who*
@@ -40,6 +45,12 @@ pub trait VoiceBackend {
     /// Toggle the local camera. The track stays negotiated; disabling it stops
     /// frames flowing without renegotiation. No-op without a camera.
     fn set_video_enabled(&self, on: bool);
+
+    /// Tear the session down: close every peer connection and stop local
+    /// capture and playback. Called when the user leaves voice, so the backend
+    /// is inert before the pool drops it; dropping is only a safety net for
+    /// paths that never call this.
+    async fn shutdown(&mut self);
 
     /// Connect to `peer`: create the connection and carry the local media. The
     /// caller has already de-duplicated and skipped self.
@@ -135,5 +146,11 @@ impl VoiceSession {
     /// Toggle the local camera (a no-op when there is none).
     pub fn set_video_enabled(&self, on: bool) {
         self.backend.set_video_enabled(on);
+    }
+
+    /// Shut the session down: the backend closes its connections and stops
+    /// local media. The pool removes the session afterwards.
+    pub async fn shutdown(&mut self) {
+        self.backend.shutdown().await;
     }
 }

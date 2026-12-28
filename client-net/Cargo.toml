@@ -28,6 +28,7 @@ desktop = [
     "dep:rtc",
     "dep:opus",
     "dep:cpal",
+    "dep:bytes",
 ]
 wasm = [
     "dep:gloo-net",
@@ -70,6 +71,9 @@ webrtc = { version = "0.21.5", optional = true }
 rtc = { version = "0.21.5", optional = true }
 opus = { version = "0.4", optional = true }
 cpal = { version = "0.18", optional = true }
+# webrtc's `Sample` carries its payload as `bytes::Bytes`; the voice backend
+# builds samples from encoded Opus frames.
+bytes = { version = "1", optional = true }
 
 # `sha2 -> digest -> crypto-common` pulls `getrandom`, which does not build for
 # wasm32 unless its `wasm_js` feature is on (it then sources randomness from
