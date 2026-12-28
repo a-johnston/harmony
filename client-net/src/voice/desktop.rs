@@ -105,6 +105,9 @@ struct SharedAudio {
 #[derive(Default)]
 struct PlaybackRing {
     buf: Mutex<VecDeque<f32>>,
+    /// Cumulative samples pushed — the ring drains as fast as it fills, so a
+    /// snapshot of `buf` is a weak flow indicator; this is not.
+    total: Mutex<u64>,
 }
 
 impl PlaybackRing {
@@ -117,6 +120,7 @@ impl PlaybackRing {
             let excess = buf.len() - PLAY_RING_CAP;
             buf.drain(..excess);
         }
+        *self.total.lock().unwrap_or_else(|e| e.into_inner()) += samples.len() as u64;
     }
 
     /// Take up to `out.len()` samples, zero-filling the rest: the speaker
@@ -582,6 +586,21 @@ impl DesktopVoiceBackend {
             .unwrap_or_else(|e| e.into_inner())
             .get(&peer)
             .map_or(0, |ring| ring.buffered())
+    }
+
+    /// Cumulative samples decoded into `peer`'s playback ring — a flow
+    /// indicator for the acceptance harness (the ring itself drains as fast
+    /// as it fills). Test seam.
+    #[doc(hidden)]
+    pub fn playback_total(&self, peer: UserId) -> u64 {
+        self.audio
+            .playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .map_or(0, |ring| {
+                *ring.total.lock().unwrap_or_else(|e| e.into_inner())
+            })
     }
 
     /// The ICE servers for this session: public STUN plus the deployment's
