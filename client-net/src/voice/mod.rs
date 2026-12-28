@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use harmony_protocol::{SignalPayload, UserId};
 
 #[cfg(feature = "wasm")]
@@ -27,6 +28,11 @@ pub use web::WebVoiceBackend;
 /// connection per peer. The shared [`VoiceSession`] drives this for the mesh,
 /// the glare rule and signal dispatch; the backend itself never decides *who*
 /// offers or *which* signals to honor.
+///
+/// The mesh methods are async because the desktop backend drives webrtc-rs,
+/// which is async end to end. The web backend's bodies stay synchronous (the
+/// browser's callbacks fire on the JS event loop), so they simply gain `async`.
+#[async_trait(?Send)]
 pub trait VoiceBackend {
     /// Whether the local capture includes a camera.
     fn has_video(&self) -> bool;
@@ -37,18 +43,18 @@ pub trait VoiceBackend {
 
     /// Connect to `peer`: create the connection and carry the local media. The
     /// caller has already de-duplicated and skipped self.
-    fn add_peer(&mut self, peer: UserId) -> Result<()>;
+    async fn add_peer(&mut self, peer: UserId) -> Result<()>;
 
     /// Create and send the offer for `peer`. The caller has already applied the
     /// glare rule, so this side owns the offer.
-    fn offer(&mut self, peer: UserId);
+    async fn offer(&mut self, peer: UserId);
 
     /// Apply a relayed signal (SDP or a trickle-ICE candidate) from `peer`. The
     /// caller has already confirmed `peer` is in the mesh.
-    fn handle_signal(&mut self, peer: UserId, payload: &SignalPayload) -> Result<()>;
+    async fn handle_signal(&mut self, peer: UserId, payload: &SignalPayload) -> Result<()>;
 
     /// Drop the connection to `peer` and its media sinks.
-    fn remove_peer(&mut self, peer: UserId);
+    async fn remove_peer(&mut self, peer: UserId);
 }
 
 /// A voice channel's media session: the mesh policy — who is connected, who
@@ -75,44 +81,44 @@ impl VoiceSession {
     }
 
     /// Connect to `peer` unless it is self or already in the mesh.
-    pub fn add_peer(&mut self, peer: UserId) -> Result<()> {
+    pub async fn add_peer(&mut self, peer: UserId) -> Result<()> {
         if peer == self.self_id || self.mesh.contains(&peer) {
             return Ok(());
         }
-        self.backend.add_peer(peer)?;
+        self.backend.add_peer(peer).await?;
         self.mesh.insert(peer);
         Ok(())
     }
 
     /// Offer for `peer` when this side owns it: the lower user id creates the
     /// offer, which avoids glare when both sides add each other at once.
-    pub fn offer_for(&mut self, peer: UserId) {
+    pub async fn offer_for(&mut self, peer: UserId) {
         if self.self_id < peer && self.mesh.contains(&peer) {
-            self.backend.offer(peer);
+            self.backend.offer(peer).await;
         }
     }
 
     /// Offer for every peer this side owns (the initial mesh after a join).
-    pub fn start_offers(&mut self) {
+    pub async fn start_offers(&mut self) {
         let peers: Vec<UserId> = self.mesh.iter().copied().collect();
         for peer in peers {
-            self.offer_for(peer);
+            self.offer_for(peer).await;
         }
     }
 
     /// Apply a signal from `peer`. Signals from peers not in the mesh (they
     /// left before the signal arrived) are ignored.
-    pub fn handle_signal(&mut self, peer: UserId, payload: &SignalPayload) -> Result<()> {
+    pub async fn handle_signal(&mut self, peer: UserId, payload: &SignalPayload) -> Result<()> {
         if !self.mesh.contains(&peer) {
             return Ok(());
         }
-        self.backend.handle_signal(peer, payload)
+        self.backend.handle_signal(peer, payload).await
     }
 
     /// Drop the connection to `peer`.
-    pub fn remove_peer(&mut self, peer: UserId) {
+    pub async fn remove_peer(&mut self, peer: UserId) {
         if self.mesh.remove(&peer) {
-            self.backend.remove_peer(peer);
+            self.backend.remove_peer(peer).await;
         }
     }
 

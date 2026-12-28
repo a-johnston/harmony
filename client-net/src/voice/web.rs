@@ -261,6 +261,7 @@ impl WebVoiceBackend {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl VoiceBackend for WebVoiceBackend {
     fn has_video(&self) -> bool {
         self.local.get_video_tracks().length() > 0
@@ -281,7 +282,7 @@ impl VoiceBackend for WebVoiceBackend {
     /// Connect to `peer`: carry the local tracks and attach a video tile. The
     /// caller ([`VoiceSession`]) has already de-duplicated and skipped self, so
     /// this only builds the connection.
-    fn add_peer(&mut self, peer: UserId) -> Result<()> {
+    async fn add_peer(&mut self, peer: UserId) -> Result<()> {
         let config = RtcConfiguration::new();
         let servers = js_sys::Array::new();
         let stun = js_sys::Object::new();
@@ -418,7 +419,7 @@ impl VoiceBackend for WebVoiceBackend {
 
     /// Create and send the offer for `peer`. The glare rule already ran in
     /// [`VoiceSession`], so this side owns the offer.
-    fn offer(&mut self, peer: UserId) {
+    async fn offer(&mut self, peer: UserId) {
         let Some(p) = self.peers.get(&peer) else {
             return;
         };
@@ -429,7 +430,7 @@ impl VoiceBackend for WebVoiceBackend {
     /// Handle a signal from `peer`: an answer completes our offer, an offer gets
     /// answered, and candidates are added as they trickle in. The caller has
     /// already confirmed `peer` is in the mesh.
-    fn handle_signal(&mut self, peer: UserId, payload: &SignalPayload) -> Result<()> {
+    async fn handle_signal(&mut self, peer: UserId, payload: &SignalPayload) -> Result<()> {
         let Some(p) = self.peers.get(&peer) else {
             console::log_1(&format!("voice: signal from unknown peer {peer}").into());
             return Ok(());
@@ -484,7 +485,7 @@ impl VoiceBackend for WebVoiceBackend {
     }
 
     /// Drop the connection to `peer` (and its video tile).
-    fn remove_peer(&mut self, peer: UserId) {
+    async fn remove_peer(&mut self, peer: UserId) {
         if let Some(p) = self.peers.remove(&peer) {
             p.pc.close();
             if let Some(parent) = p.video.parent_node() {

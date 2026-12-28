@@ -754,7 +754,7 @@ async fn route_event(
                 }
                 confirmed
             };
-            pool.voice_member_joined(server_id, user_id);
+            pool.voice_member_joined(server_id, user_id).await;
             if confirmed {
                 if let Err(e) = pool.start_voice(server_id, channel_id).await {
                     let mut st = state.write();
@@ -768,7 +768,7 @@ async fn route_event(
             user_id,
             channel_id,
         } => {
-            pool.voice_member_left(server_id, user_id);
+            pool.voice_member_left(server_id, user_id).await;
             let self_id = state.read().user_id_by_server.get(&server_id).copied();
             let mut st = state.write();
             if let Some(v) = st.voice_by_server.get_mut(&server_id) {
@@ -783,9 +783,8 @@ async fn route_event(
             }
         }
         ConnectionEvent::SignalReceived { from, payload, .. } => {
-            // SDP/ICE for the voice mesh; the pool routes it into the session
-            // (its SDP flow runs in JS-land callbacks — see voice.rs).
-            pool.route_voice_signal(server_id, from, &payload);
+            // SDP/ICE for the voice mesh; the pool routes it into the session.
+            pool.route_voice_signal(server_id, from, &payload).await;
         }
         ConnectionEvent::RequestFailed { message, .. } => {
             // A correlated RPC failure normally goes to the call that issued

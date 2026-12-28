@@ -18,7 +18,17 @@ license = "AGPL-3.0-only"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tokio", "dep:tokio-tungstenite"]
+# Desktop = tokio/tokio-tungstenite transport + the native voice stack
+# (webrtc-rs negotiation, opus codec, cpal mic/speaker). Voice is part of the
+# desktop build, so it rides the same feature.
+desktop = [
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:webrtc",
+    "dep:rtc",
+    "dep:opus",
+    "dep:cpal",
+]
 wasm = [
     "dep:gloo-net",
     "dep:wasm-bindgen",
@@ -51,6 +61,15 @@ web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent", "CloseEven
 js-sys = { version = "0.3", optional = true }
 futures-channel = { version = "0.3", optional = true }
 base64 = { version = "0.22", optional = true }
+# Shared voice session policy (async trait for the platform backend).
+async-trait = "0.1"
+
+# Desktop voice stack (webrtc-rs negotiates/moves media; opus encodes/decodes;
+# cpal captures the mic and plays peers). Pinned to the spike-validated line.
+webrtc = { version = "0.21.5", optional = true }
+rtc = { version = "0.21.5", optional = true }
+opus = { version = "0.4", optional = true }
+cpal = { version = "0.18", optional = true }
 
 # `sha2 -> digest -> crypto-common` pulls `getrandom`, which does not build for
 # wasm32 unless its `wasm_js` feature is on (it then sources randomness from

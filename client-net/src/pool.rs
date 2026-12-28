@@ -130,13 +130,13 @@ mod desktop {
         pub fn stop_voice(&mut self, _sid: ServerEntryId) {}
 
         /// No-op on desktop (see [`start_voice`](Self::start_voice)).
-        pub fn voice_member_joined(&mut self, _sid: ServerEntryId, _peer: UserId) {}
+        pub async fn voice_member_joined(&mut self, _sid: ServerEntryId, _peer: UserId) {}
 
         /// No-op on desktop (see [`start_voice`](Self::start_voice)).
-        pub fn voice_member_left(&mut self, _sid: ServerEntryId, _peer: UserId) {}
+        pub async fn voice_member_left(&mut self, _sid: ServerEntryId, _peer: UserId) {}
 
         /// No-op on desktop (see [`start_voice`](Self::start_voice)).
-        pub fn route_voice_signal(
+        pub async fn route_voice_signal(
             &mut self,
             _sid: ServerEntryId,
             _from: UserId,
@@ -299,11 +299,12 @@ mod wasm {
             .await?;
             let mut session = VoiceSession::new(self_id, Box::new(backend));
             for peer in members {
-                let _ = session.add_peer(peer);
+                let _ = session.add_peer(peer).await;
             }
-            // Offers for the initial mesh. The SDP flow runs in JS-land
-            // callbacks (see voice/web.rs), so this needs no awaiting.
-            session.start_offers();
+            // Offers for the initial mesh. The web backend's SDP flow runs in
+            // JS-land callbacks (see voice/web.rs); the desktop backend awaits
+            // webrtc-rs directly.
+            session.start_offers().await;
             self.voice.insert(sid, session);
             Ok(())
         }
@@ -324,31 +325,30 @@ mod wasm {
         /// Fold a voice membership change into `sid`'s session (a no-op when
         /// the server has no session running). A newly joined peer that this
         /// side owns the offer for gets one immediately.
-        pub fn voice_member_joined(&mut self, sid: ServerEntryId, peer: UserId) {
+        pub async fn voice_member_joined(&mut self, sid: ServerEntryId, peer: UserId) {
             if let Some(session) = self.voice.get_mut(&sid) {
-                if session.add_peer(peer).is_ok() {
-                    session.offer_for(peer);
+                if session.add_peer(peer).await.is_ok() {
+                    session.offer_for(peer).await;
                 }
             }
         }
 
         /// As [`voice_member_joined`](Self::voice_member_joined), for departures.
-        pub fn voice_member_left(&mut self, sid: ServerEntryId, peer: UserId) {
+        pub async fn voice_member_left(&mut self, sid: ServerEntryId, peer: UserId) {
             if let Some(session) = self.voice.get_mut(&sid) {
-                session.remove_peer(peer);
+                session.remove_peer(peer).await;
             }
         }
 
-        /// Route a relayed signal into `sid`'s session. The SDP flow runs in
-        /// JS-land callbacks (see voice.rs), so this is synchronous.
-        pub fn route_voice_signal(
+        /// Route a relayed signal into `sid`'s session.
+        pub async fn route_voice_signal(
             &mut self,
             sid: ServerEntryId,
             from: UserId,
             payload: &SignalPayload,
         ) {
             if let Some(session) = self.voice.get_mut(&sid) {
-                let _ = session.handle_signal(from, payload);
+                let _ = session.handle_signal(from, payload).await;
             }
         }
 
