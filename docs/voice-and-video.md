@@ -102,6 +102,14 @@ web backend gets the same ordering from the browser's own gathering.)
 Diagnostics go to **stderr** (connection state changes, negotiation and codec
 failures) — a voice failure is otherwise silent.
 
+**Microphone permission.** macOS gates the microphone per responsible
+process, and a denied permission yields silence at the full rate with no
+error. The session checks `AVCaptureDevice` authorization before opening
+capture: a denied or restricted permission fails with a message pointing at
+System Settings → Privacy & Security → Microphone; when undecided, opening
+capture triggers the system prompt. Only macOS has TCC; other targets
+proceed unchecked.
+
 ## The callback-SDP design (the important part)
 
 The SDP negotiation — `createOffer` → `setLocalDescription` → emit, and its
@@ -204,10 +212,6 @@ two instances on one machine are the same user — acceptance needs two machines
   session keeps the nominal rate read at startup (cpal exposes no actual
   stream rate), so audio plays at the wrong speed. Use separate input/output
   devices.
-- **Mic permission failures are silent** — when macOS denies or never answers
-  the microphone permission, capture delivers silence at the full rate and
-  the session reports no error; the session should check authorization up
-  front (a follow-up).
 - **`playsinline`** is not exposed by web-sys 0.3.107; it matters for
   fullscreen autoplay on mobile Safari. Not needed for the desktop/Firefox
   path verified here.
