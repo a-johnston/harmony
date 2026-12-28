@@ -64,9 +64,8 @@ pub(crate) fn correlated_request_id(event: &ConnectionEvent) -> Option<RequestId
 mod desktop;
 #[cfg(feature = "wasm")]
 mod wasm;
-// Browser-native WebRTC voice (wasm only; the desktop twin has no webview
-// WebRTC yet).
-#[cfg(feature = "wasm")]
+// Voice session policy (target-neutral) plus the platform media backends; the
+// web backend is wasm-only, the desktop backend lands with M10's desktop voice.
 mod voice;
 // The file-based pairing exchange needs a filesystem, so it is native-only.
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,7 +90,6 @@ pub use store::{
     load_device, load_or_create_device, load_registry, load_settings, save_device, save_registry,
     save_settings,
 };
-#[cfg(feature = "wasm")]
-pub use voice::VoiceSession;
+pub use voice::{VoiceBackend, VoiceSession};
 #[cfg(feature = "wasm")]
 pub use wasm::WebConnection;

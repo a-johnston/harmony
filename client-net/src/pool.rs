@@ -162,7 +162,7 @@ mod desktop {
 #[cfg(feature = "wasm")]
 mod wasm {
     use crate::registry::{JoinedServer, ServerEntryId, ServerRegistry};
-    use crate::voice::VoiceSession;
+    use crate::voice::{VoiceSession, WebVoiceBackend};
     use crate::WebConnection;
     use anyhow::{anyhow, Context, Result};
     use futures_channel::mpsc;
@@ -290,19 +290,19 @@ mod wasm {
                 .await
                 .unwrap_or_default();
             let turn = self.turn.get(&sid).cloned().unwrap_or_default();
-            let mut session = VoiceSession::new(
-                self_id,
+            let backend = WebVoiceBackend::new(
                 Rc::new(move |peer, payload| {
                     let _ = handle.signal_now(channel_id, peer, payload);
                 }),
                 turn,
             )
             .await?;
+            let mut session = VoiceSession::new(self_id, Box::new(backend));
             for peer in members {
                 let _ = session.add_peer(peer);
             }
             // Offers for the initial mesh. The SDP flow runs in JS-land
-            // callbacks (see voice.rs), so this needs no awaiting.
+            // callbacks (see voice/web.rs), so this needs no awaiting.
             session.start_offers();
             self.voice.insert(sid, session);
             Ok(())
