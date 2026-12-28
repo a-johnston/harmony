@@ -195,6 +195,19 @@ two instances on one machine are the same user — acceptance needs two machines
   converter would improve quality on non-48 kHz devices.
 - **The f32 stream format is assumed** on desktop — a device that only offers
   integer formats fails to start the session.
+- **No echo cancellation or noise suppression** — desktop captures the raw
+  microphone stream: playback audible to the mic (earbud or speaker leak) is
+  re-sent as delayed copies (reverb/echo), and room noise rides along.
+  Voice isolation / noise suppression is a future extension.
+- **A Bluetooth headset as both mic and speaker corrupts audio** — opening
+  capture flips the BT link to the hands-free profile (8/16 kHz) while the
+  session keeps the nominal rate read at startup (cpal exposes no actual
+  stream rate), so audio plays at the wrong speed. Use separate input/output
+  devices.
+- **Mic permission failures are silent** — when macOS denies or never answers
+  the microphone permission, capture delivers silence at the full rate and
+  the session reports no error; the session should check authorization up
+  front (a follow-up).
 - **`playsinline`** is not exposed by web-sys 0.3.107; it matters for
   fullscreen autoplay on mobile Safari. Not needed for the desktop/Firefox
   path verified here.

@@ -24,6 +24,15 @@ actually taken and is stale.
   voice decision — p2p by default, bridge when it actually helps.
 - **Desktop video.** Desktop voice is audio-only; a desktop camera track and
   the video grid the web target has would follow the bridged-video work.
+- **Desktop voice: permissions and device selection.** Check microphone
+  authorization before capture (request when undecided; point at System
+  Settings when denied — today a denied permission silently delivers
+  silence); let users pick input/output devices instead of always taking the
+  system default; handle Bluetooth hands-free rate renegotiation (cpal
+  exposes no actual stream rate).
+- **Voice isolation / echo cancellation.** An optional open-source voice
+  isolation model and echo cancellation over the raw desktop capture stream
+  (reverb and leak are inherent to the raw stream today).
 - **Encrypted non-DM channels (moderated E2EE).** Evolve channels from
   server-readable to encrypted, with the server admin key as the first entry
   in the channel's ratchet keychain: the server keeps access control but
