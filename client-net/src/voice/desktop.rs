@@ -98,6 +98,9 @@ struct SharedAudio {
     sinks: Mutex<HashMap<UserId, Arc<TrackSink>>>,
     /// Set when the session shuts down so the capture task stops.
     shutdown: AtomicBool,
+    /// When set, the capture task drains the mic ring but sends nothing —
+    /// a muted participant for one-sided acceptance runs.
+    muted: AtomicBool,
     /// RMS of the most recent capture chunk (f32 bits) — a manual "is the
     /// mic picking me up?" indicator for the acceptance harness.
     mic_level: AtomicU32,
@@ -275,6 +278,14 @@ fn spawn_capture_task(audio: Arc<SharedAudio>, device_rate: u32) {
                 let rms =
                     (captured.iter().map(|s| s * s).sum::<f32>() / captured.len() as f32).sqrt();
                 audio.mic_level.store(rms.to_bits(), Ordering::Relaxed);
+            }
+            // A muted participant drains the ring (so its level indicator
+            // stays live) but sends nothing — the one-sided acceptance run
+            // mutes one side this way.
+            if audio.muted.load(Ordering::Relaxed) {
+                continue;
+            }
+            if !captured.is_empty() {
                 resampler.feed(&captured);
             }
             // Encode and send every settled 20 ms frame; a late tick produces
@@ -619,6 +630,15 @@ impl DesktopVoiceBackend {
     #[doc(hidden)]
     pub fn mic_level(&self) -> f32 {
         f32::from_bits(self.audio.mic_level.load(Ordering::Relaxed))
+    }
+
+    /// Mute this backend's outgoing audio: the capture task keeps draining
+    /// the mic ring (so the level indicator stays live) but sends nothing.
+    /// For one-sided acceptance runs — the control for the harness
+    /// double-playback reverb question. Diagnostic seam.
+    #[doc(hidden)]
+    pub fn set_muted(&self, muted: bool) {
+        self.audio.muted.store(muted, Ordering::Relaxed);
     }
 
     /// The ICE servers for this session: public STUN plus the deployment's

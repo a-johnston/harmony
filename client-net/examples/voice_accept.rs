@@ -11,6 +11,12 @@
 //!
 //! Run: `cargo run -p harmony-client-net --example voice_accept`
 //! (macOS asks for microphone permission the first time.)
+//!
+//! `--mute-b` runs one-sided: participant B sends nothing, so the only audio
+//! in the room is A's microphone played back through B's speaker — the
+//! control for the double-playback reverb question (one machine hosts both
+//! participants and shares one microphone, so the default run hears the mic
+//! twice, at slightly different latencies).
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -60,6 +66,11 @@ async fn route(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // `--mute-b` runs one-sided: participant B sends nothing, so the only
+    // audio in the room is A's microphone played back through B's speaker —
+    // the control for the double-playback reverb question.
+    let mute_b = std::env::args().any(|arg| arg == "--mute-b");
+
     let addr = spawn_server().await?;
     println!("voice acceptance: server at {addr}");
 
@@ -92,6 +103,13 @@ async fn main() -> Result<()> {
     // sides. macOS may prompt for microphone permission here.
     let mut backend_a = DesktopVoiceBackend::new(conn_a.voice_signal_handle(channel), vec![])?;
     let mut backend_b = DesktopVoiceBackend::new(conn_b.voice_signal_handle(channel), vec![])?;
+    if mute_b {
+        backend_b.set_muted(true);
+        println!(
+            "voice acceptance: participant B is muted (sends nothing) — \
+             you should hear the microphone exactly once, through B"
+        );
+    }
     println!(
         "voice acceptance: audio devices open — SPEAK into the microphone now; \
          you should hear yourself through the speaker"
