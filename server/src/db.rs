@@ -1,7 +1,8 @@
 //! SQLite data layer. All query logic lives here, behind this module, so the
 //! rest of the server talks to a small set of domain methods rather than SQL.
 //!
-//! The schema (`schema/0001_init.sql`) is applied idempotently on connect.
+//! The schema is brought up to date on connect by a small migration runner
+//! ([`run_migrations`]); each migration runs once, tracked in a version table.
 //! Sequence numbers and ids are `u64` on the wire but SQLite `INTEGER` (i64)
 //! at rest; the casts are isolated to this module.
 
@@ -19,16 +20,110 @@ use harmony_protocol::{
     UserId,
 };
 
-/// The canonical schema, re-applied on every connect (all `IF NOT EXISTS`).
-pub const SCHEMA: &str = include_str!("../../schema/0001_init.sql");
-/// The handle-column migration (phase 4), applied after [`SCHEMA`].
-pub const SCHEMA_2: &str = include_str!("../../schema/0002_user_handles.sql");
+/// One schema migration: a version (its leading file number), a name, and the
+/// SQL to run. Migrations apply once each, in version order.
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// The ordered schema migrations, applied on connect to any database that has
+/// not yet recorded them. The SQL lives in readable `.sql` files under
+/// `schema/`; a new change is a new numbered file plus an entry here.
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_init",
+        sql: include_str!("../../schema/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_user_handles",
+        sql: include_str!("../../schema/0002_user_handles.sql"),
+    },
+];
 
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Bring the schema up to date. Creates the version table, then applies every
+/// migration the database has not recorded, each in its own transaction so a
+/// failure leaves the schema as it was.
+///
+/// A database with no recorded version is either brand-new — every migration
+/// runs — or *legacy*: it predates this system but already carries the schema
+/// (the old code re-applied idempotent files on every connect). A legacy
+/// database is baselined at the latest version without re-running; one that is
+/// genuinely behind the schema should be recreated rather than baselined.
+async fn run_migrations(pool: &SqlitePool) -> Result<()> {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version    INTEGER PRIMARY KEY,
+            name       TEXT    NOT NULL,
+            applied_at INTEGER NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await
+    .context("create schema_migrations table")?;
+
+    let current: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(pool)
+            .await
+            .context("read schema version")?;
+
+    // No recorded version: brand-new (run everything) or legacy (baseline).
+    if current == 0 && table_exists(pool, "users").await? {
+        for m in MIGRATIONS {
+            sqlx::query(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+            )
+            .bind(m.version)
+            .bind(m.name)
+            .bind(now_millis())
+            .execute(pool)
+            .await
+            .context("record baseline migration")?;
+        }
+        return Ok(());
+    }
+
+    for m in MIGRATIONS {
+        if m.version <= current {
+            continue;
+        }
+        let mut tx = pool.begin().await.context("begin migration")?;
+        sqlx::raw_sql(m.sql)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("apply migration {}", m.name))?;
+        sqlx::query("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+            .bind(m.version)
+            .bind(m.name)
+            .bind(now_millis())
+            .execute(&mut *tx)
+            .await
+            .context("record migration")?;
+        tx.commit().await.context("commit migration")?;
+    }
+    Ok(())
+}
+
+/// Whether a table exists — tells a brand-new database from a legacy one.
+async fn table_exists(pool: &SqlitePool, name: &str) -> Result<bool> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .context("check for existing schema")?;
+    Ok(count > 0)
 }
 
 /// A user's waiting-room state (M5). See [`Db::account_status`].
@@ -57,24 +152,14 @@ impl Db {
         Self::from_options(options).await
     }
 
-    /// Connect with explicit options and apply the schema.
+    /// Connect with explicit options and bring the schema up to date.
     pub async fn from_options(options: SqliteConnectOptions) -> Result<Self> {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await
             .context("connect SQLite")?;
-        sqlx::raw_sql(SCHEMA)
-            .execute(&pool)
-            .await
-            .context("apply schema")?;
-        // 0002 adds the handle column. `ALTER TABLE ... ADD COLUMN` fails once
-        // the column exists — the idempotent "already applied" case.
-        if let Err(e) = sqlx::raw_sql(SCHEMA_2).execute(&pool).await {
-            if !e.to_string().contains("duplicate column") {
-                return Err(e).context("apply schema");
-            }
-        }
+        run_migrations(&pool).await?;
         Self::seed_default_roles(&pool).await?;
         Ok(Self { pool })
     }
@@ -1045,5 +1130,64 @@ mod tests {
         db.mute_user(7, 1, Some(60_000)).await.unwrap();
         assert!(db.is_muted(7).await.unwrap(), "muted user is muted");
         assert!(!db.is_muted(8).await.unwrap(), "other user is not");
+    }
+
+    fn all_migration_versions() -> Vec<i64> {
+        MIGRATIONS.iter().map(|m| m.version).collect()
+    }
+
+    async fn recorded_versions(db: &Db) -> Vec<i64> {
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_db_records_every_migration() {
+        let (_tmp, db) = test_db().await;
+        assert_eq!(
+            recorded_versions(&db).await,
+            all_migration_versions(),
+            "a fresh db applies every migration"
+        );
+        // The 0002 effect is real, not merely recorded: the column is usable.
+        sqlx::query("SELECT handle FROM users LIMIT 1")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_legacy_db_is_baselined_not_re_migrated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", tmp.path().join("legacy.db").display());
+        // Create a database, then strip its version table — what a database
+        // predating the migration system looks like: the schema is present, but
+        // nothing is recorded.
+        let first = Db::connect(&url).await.unwrap();
+        sqlx::raw_sql("DROP TABLE schema_migrations")
+            .execute(first.pool())
+            .await
+            .unwrap();
+        // Reconnecting must baseline (record the versions) without re-running —
+        // in particular the 0002 ALTER must not fail on the existing column.
+        let db = Db::connect(&url).await.unwrap();
+        assert_eq!(
+            recorded_versions(&db).await,
+            all_migration_versions(),
+            "a legacy db baselines at the latest"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnecting_applies_nothing_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", tmp.path().join("t.db").display());
+        let _first = Db::connect(&url).await.unwrap();
+        // A second connect must not re-run 0002 (its ALTER would fail on the
+        // now-existing column) and must leave the recorded versions intact.
+        let db = Db::connect(&url).await.unwrap();
+        assert_eq!(recorded_versions(&db).await, all_migration_versions());
     }
 }
