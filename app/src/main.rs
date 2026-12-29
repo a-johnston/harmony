@@ -28,7 +28,7 @@ use harmony_client_net::{
     load_settings, load_vault, save_registry, save_settings, save_vault, JoinedServer,
     ServerEntryId, ServerPool, ServerRegistry, Settings, Theme,
 };
-use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
+use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, IdentityEvent, Message, UserId};
 use std::collections::HashMap;
 
 /// The device secret for this dev client. It only seeds the transfer-key
@@ -79,6 +79,14 @@ enum UiCommand {
     /// The identity stays authorized on the server; this only drops it from
     /// the vault. Rebuilds the connections if it was the presented identity.
     RemoveIdentity(usize),
+    /// First run: create this device's local identity (the setup process).
+    /// There is nothing to sign or share with until it exists.
+    CreateIdentity,
+    /// Join a server whose connection came back identity-unknown: register the
+    /// presented identity there — the user's explicit consent to join.
+    ConfirmJoin(ServerEntryId),
+    /// Abandon a join the server does not recognise: drop the server again.
+    CancelJoin(ServerEntryId),
     /// Start the pairing wizard. `true` runs this device as the joiner (the new
     /// device being added); `false` runs it as the anchor (the device already in
     /// the history). The pool task owns the exchange session.
@@ -91,6 +99,9 @@ enum UiCommand {
     PairingProceed,
     /// Abandon the pairing wizard.
     PairingCancel,
+    /// Present the identity the joiner just paired (the Q3 choice): select it
+    /// and rebuild the connections so the switch is live.
+    PairingPresent(usize),
 }
 
 fn channel_label(ch: &ChannelInfo, handles: &HashMap<UserId, String>) -> String {
@@ -249,6 +260,13 @@ struct AppState {
     /// The pairing wizard's visible state, or `None` when no pairing is in
     /// progress. The pool task (which owns the exchange session) drives it.
     pairing: Option<PairingView>,
+    /// First run: no identity exists yet, so the setup screen stands in for
+    /// the main UI until the user creates one.
+    setup_needed: bool,
+    /// The join prompt for a server whose connection came back
+    /// identity-unknown, or `None` when no join is pending. The pool task
+    /// drives it: discovery fills `known`, the user's choice resolves it.
+    join_prompt: Option<JoinPrompt>,
 }
 
 /// One identity in the picker's snapshot: enough to label it and route the
@@ -264,6 +282,19 @@ struct IdentitySummary {
     root_short: String,
     /// Whether this identity is the one presented.
     selected: bool,
+}
+
+/// The join prompt for a server whose connection came back identity-unknown:
+/// the server does not recognise the presented identity, and the device's
+/// other identities that the server knows and that remain validly paired are
+/// offered as switches alongside registering a new one.
+#[derive(Clone)]
+struct JoinPrompt {
+    server_id: ServerEntryId,
+    server_name: String,
+    /// The vault identities the server knows, as (vault index, short root
+    /// label) — each offered as a switch.
+    known: Vec<(usize, String)>,
 }
 
 /// The pairing wizard's visible state. The pool task owns the exchange session
@@ -285,6 +316,10 @@ struct PairingView {
     /// Whether this device finished the exchange and adopted the merged
     /// identity (the counterparty may still have a blob to copy).
     done: bool,
+    /// For the joiner: the vault index of the identity it just paired, awaiting
+    /// the present-or-stay choice. None for the anchor (its identity grows in
+    /// place) and until the exchange completes.
+    paired_index: Option<usize>,
 }
 
 /// The pool task's half of the pairing wizard: the exchange session (which owns
@@ -360,7 +395,7 @@ async fn bootstrap(
     };
     // Settings are non-critical: a storage hiccup falls back to defaults.
     let settings = load_settings().unwrap_or_default();
-    let pool = match ServerPool::connect_all(&registry, vault.selected().clone()).await {
+    let mut pool = match ServerPool::connect_all(&registry, vault.selected().clone()).await {
         Ok(p) => p,
         Err(e) => {
             state.write().status = format!("connect failed: {e}");
@@ -370,6 +405,9 @@ async fn bootstrap(
     state.write().theme = settings.theme;
     seed_state(&pool, &registry, &vault, state).await;
     state.write().self_device_key = vault.selected().public_key().clone();
+    // An existing server whose identity this server no longer knows raises the
+    // join prompt (rare: a reset or migrated server).
+    prompt_if_unknown(&mut pool, &registry, &vault, state).await;
     Some((pool, registry, vault))
 }
 
@@ -540,6 +578,7 @@ fn pairing_start(
         hint: String::new(),
         error: String::new(),
         done: false,
+        paired_index: None,
     };
     if is_joiner {
         match flow.session.create_offer() {
@@ -564,8 +603,6 @@ async fn pairing_submit(
     blob: &str,
     pairing: &mut Option<PairingFlow>,
     vault: &mut IdentityVault,
-    pool: &mut ServerPool,
-    registry: &ServerRegistry,
     state: &mut Signal<AppState>,
 ) {
     let Some(flow) = pairing.as_mut() else {
@@ -611,7 +648,7 @@ async fn pairing_submit(
     } else {
         // The anchor pastes the joiner's Confirm — the exchange is complete.
         match flow.session.process_confirm(&sealed) {
-            Ok(()) => match finalize(flow, vault, pool, registry, state).await {
+            Ok(()) => match finalize(flow, vault, state).await {
                 Ok(()) => {
                     if let Some(v) = state.write().pairing.as_mut() {
                         v.hint =
@@ -638,8 +675,6 @@ async fn pairing_submit(
 async fn pairing_proceed(
     pairing: &mut Option<PairingFlow>,
     vault: &mut IdentityVault,
-    pool: &mut ServerPool,
-    registry: &ServerRegistry,
     state: &mut Signal<AppState>,
 ) {
     let Some(flow) = pairing.as_mut() else {
@@ -649,13 +684,14 @@ async fn pairing_proceed(
         match flow.session.create_confirm() {
             Ok(confirm) => {
                 let out = general_purpose::STANDARD.encode(&confirm);
-                match finalize(flow, vault, pool, registry, state).await {
+                match finalize(flow, vault, state).await {
                     Ok(()) => {
                         if let Some(v) = state.write().pairing.as_mut() {
                             v.out_blob = out;
                             v.fingerprint = String::new();
-                            v.hint =
-                                "Pairing complete. Copy this confirm to the other device.".into();
+                            v.hint = "Pairing complete. Copy this confirm to the other device, \
+                                      then choose whether to present the joined identity."
+                                .into();
                             v.done = true;
                             v.error = String::new();
                         }
@@ -684,16 +720,15 @@ async fn pairing_proceed(
     }
 }
 
-/// Adopt the merged identity. The joiner's vault grows a paired identity and
-/// switches to it — rebuilding the connections so the switch is live, not
-/// waiting for a reload. The anchor's own identity grows in place (the merged
-/// chain is its presentation, rooted at the anchor's own key), so no new
-/// identity and no reconnect — the next connect presents the extended chain.
+/// Adopt the merged identity. The joiner's vault grows a paired identity; the
+/// wizard then offers to present it now or stay on the current one (that choice
+/// is the `PairingPresent` command, not this function). The anchor's own
+/// identity grows in place (the merged chain is its presentation, rooted at the
+/// anchor's own key), so no new identity and no reconnect — the next connect
+/// presents the extended chain.
 async fn finalize(
     flow: &PairingFlow,
     vault: &mut IdentityVault,
-    pool: &mut ServerPool,
-    registry: &ServerRegistry,
     state: &mut Signal<AppState>,
 ) -> Result<(), String> {
     let merged = flow.session.merged_chain().map_err(|e| e.to_string())?;
@@ -702,13 +737,12 @@ async fn finalize(
         let index = vault
             .add_paired(merged, dm)
             .map_err(|e| format!("could not add the paired identity: {e}"))?;
-        vault.select(index);
         save_vault(vault).map_err(|e| e.to_string())?;
-        let new_pool = rebuild_pool(vault, registry, state)
-            .await
-            .ok_or("could not reconnect after pairing")?;
-        *pool = new_pool;
-        state.write().status = "paired — now presenting the joined identity".into();
+        // Do not auto-switch: record the paired identity so the wizard can
+        // offer to present it (or the user can stay on the current one).
+        if let Some(v) = state.write().pairing.as_mut() {
+            v.paired_index = Some(index);
+        }
     } else {
         vault
             .local_mut()
@@ -717,6 +751,63 @@ async fn finalize(
         save_vault(vault).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// If any server's connection came back identity-unknown, claim the vault's
+/// other identities (every entry except the presented one), ask the server
+/// which of them it knows and that remain validly paired, and raise the join
+/// prompt for the first such server. Returns true if a prompt was raised.
+async fn prompt_if_unknown(
+    pool: &mut ServerPool,
+    registry: &ServerRegistry,
+    vault: &IdentityVault,
+    state: &mut Signal<AppState>,
+) -> bool {
+    let unknown_id = pool
+        .server_ids()
+        .find(|sid| pool.conn(*sid).is_some_and(|c| c.is_identity_unknown()));
+    let Some(sid) = unknown_id else {
+        return false;
+    };
+    let Some(conn) = pool.conn_mut(sid) else {
+        return false;
+    };
+    // Claim the vault's other identities: the presented one is what the server
+    // just rejected, so the claims are the rest.
+    let selected_index = vault.selected_index();
+    let claims: Vec<Vec<IdentityEvent>> = vault
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != selected_index)
+        .map(|(_, entry)| entry.device().identity_chain())
+        .collect();
+    let known = conn.discover_identities(claims).await.unwrap_or_default();
+    // Map each known root back to the vault identity it names, for the switch
+    // options.
+    let mut known_identities = Vec::new();
+    for root in &known {
+        if let Some((index, _)) = vault
+            .entries()
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.root() == root)
+        {
+            let short: String = root.iter().take(4).map(|b| format!("{b:02x}")).collect();
+            known_identities.push((index, short));
+        }
+    }
+    let server_name = registry
+        .get(sid)
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    state.write().status = format!("{server_name} does not recognise this identity");
+    state.write().join_prompt = Some(JoinPrompt {
+        server_id: sid,
+        server_name,
+        known: known_identities,
+    });
+    true
 }
 
 /// Handle one command from the UI. Shared by the desktop and wasm pool loops:
@@ -755,6 +846,9 @@ async fn dispatch_command(
             }
             if let Some(new_pool) = rebuild_pool(vault, registry, state).await {
                 *pool = new_pool;
+                // A switch resolves any pending join prompt: the rebuild
+                // reconnects every server with the newly presented identity.
+                state.write().join_prompt = None;
                 state.write().status = "switched identity".into();
             }
         }
@@ -812,12 +906,27 @@ async fn dispatch_command(
             pairing_start(is_joiner, pairing, vault, state);
         }
         UiCommand::PairingSubmit(blob) => {
-            pairing_submit(&blob, pairing, vault, pool, registry, state).await;
+            pairing_submit(&blob, pairing, vault, state).await;
         }
         UiCommand::PairingProceed => {
-            pairing_proceed(pairing, vault, pool, registry, state).await;
+            pairing_proceed(pairing, vault, state).await;
         }
         UiCommand::PairingCancel => {
+            *pairing = None;
+            state.write().pairing = None;
+        }
+        UiCommand::PairingPresent(index) => {
+            // The joiner chose to present the identity it just paired: select
+            // it, persist, and rebuild so the switch is live. Then close the
+            // wizard — the choice is made either way.
+            if vault.select(index) {
+                if let Err(e) = save_vault(vault) {
+                    state.write().status = format!("could not persist the switch: {e}");
+                } else if let Some(new_pool) = rebuild_pool(vault, registry, state).await {
+                    *pool = new_pool;
+                    state.write().status = "paired — now presenting the joined identity".into();
+                }
+            }
             *pairing = None;
             state.write().pairing = None;
         }
@@ -1026,19 +1135,24 @@ async fn handle_command(
                 .await;
             match joined {
                 Ok(()) => {
-                    {
-                        let mut st = state.write();
-                        st.servers = registry.list().to_vec();
-                        st.selected_server = Some(id);
-                        st.selected_channel = None;
-                        st.status = "connected".into();
-                        if let Some(uid) = pool.user_id(id) {
-                            st.user_id_by_server.insert(id, uid);
+                    state.write().servers = registry.list().to_vec();
+                    // An identity the server does not know raises the join
+                    // prompt instead of seeding the server as connected.
+                    let prompted = prompt_if_unknown(pool, registry, vault, state).await;
+                    if !prompted {
+                        {
+                            let mut st = state.write();
+                            st.selected_server = Some(id);
+                            st.selected_channel = None;
+                            st.status = "connected".into();
+                            if let Some(uid) = pool.user_id(id) {
+                                st.user_id_by_server.insert(id, uid);
+                            }
                         }
-                    }
-                    if let Some(conn) = pool.conn(id) {
-                        if let Ok(chs) = conn.list_channels().await {
-                            state.write().channels_by_server.insert(id, chs);
+                        if let Some(conn) = pool.conn(id) {
+                            if let Ok(chs) = conn.list_channels().await {
+                                state.write().channels_by_server.insert(id, chs);
+                            }
                         }
                     }
                 }
@@ -1046,6 +1160,61 @@ async fn handle_command(
                     state.write().status = format!("join failed: {e}");
                 }
             }
+        }
+        UiCommand::ConfirmJoin(sid) => {
+            // The user consented to join: register the presented identity on
+            // this server, then seed the state as connected.
+            let mut registered = false;
+            if let Some(conn) = pool.conn_mut(sid) {
+                registered = conn.register_identity().await.is_ok();
+            }
+            state.write().join_prompt = None;
+            if registered {
+                {
+                    let mut st = state.write();
+                    st.selected_server = Some(sid);
+                    st.selected_channel = None;
+                    st.status = "connected".into();
+                    if let Some(uid) = pool.user_id(sid) {
+                        st.user_id_by_server.insert(sid, uid);
+                    }
+                }
+                if let Some(conn) = pool.conn(sid) {
+                    if let Some(identity) = conn.identity() {
+                        state
+                            .write()
+                            .identity_by_server
+                            .insert(sid, identity.clone());
+                    }
+                    if let Ok(chs) = conn.list_channels().await {
+                        state.write().channels_by_server.insert(sid, chs);
+                    }
+                    // Publish the DM key now that there is a user to bind it to.
+                    let _ = conn.publish_dm_key().await;
+                }
+            } else {
+                state.write().status = "join failed".into();
+            }
+        }
+        UiCommand::CancelJoin(sid) => {
+            // Abandon the join: drop the server and its unknown connection.
+            registry.remove(sid);
+            let _ = save_registry(registry);
+            pool.remove_server(sid);
+            let mut st = state.write();
+            st.join_prompt = None;
+            st.servers = registry.list().to_vec();
+            st.user_id_by_server.remove(&sid);
+            st.identity_by_server.remove(&sid);
+            st.channels_by_server.remove(&sid);
+            st.handles_by_server.remove(&sid);
+            st.voice_by_server.remove(&sid);
+            st.messages_by_channel.retain(|(s, _), _| *s != sid);
+            if st.selected_server == Some(sid) {
+                st.selected_server = registry.list().first().map(|s| s.id);
+                st.selected_channel = None;
+            }
+            st.status = "join cancelled".into();
         }
         UiCommand::SetHandle(handle) => {
             let selected = state.read().selected_server;
@@ -1192,7 +1361,11 @@ async fn handle_command(
         UiCommand::PairingStart(_)
         | UiCommand::PairingSubmit(_)
         | UiCommand::PairingProceed
-        | UiCommand::PairingCancel => {}
+        | UiCommand::PairingCancel
+        | UiCommand::PairingPresent(_) => {}
+        // Consumed by the setup gate (the pool task waits for it before the main
+        // loop starts). A stray copy reaching here means nothing to do.
+        UiCommand::CreateIdentity => {}
     }
 }
 
@@ -1207,9 +1380,23 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // (RefCell-based), and `spawn` runs the future on the current scope's
     // executor without a `Send` bound.
     spawn(async move {
+        // First run: no identity exists yet. Show the setup screen and wait
+        // for the user to create one — there is nothing to sign or share with
+        // until then, so the pool does not start until the identity does.
+        if load_vault().ok().flatten().is_none() {
+            state.write().setup_needed = true;
+            loop {
+                match cmd_rx.recv().await {
+                    Some(UiCommand::CreateIdentity) => break,
+                    Some(_) => continue,
+                    None => return,
+                }
+            }
+        }
         let Some((mut pool, mut registry, mut vault)) = bootstrap(&mut state).await else {
             return;
         };
+        state.write().setup_needed = false;
         // The pairing wizard's exchange session, held across the UI's commands.
         let mut pairing: Option<PairingFlow> = None;
         loop {
@@ -1236,9 +1423,23 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // dioxus's `spawn`: no `Send` bound; on wasm it runs on the single-thread
     // executor — the cross-target equivalent of `tokio::spawn`.
     spawn(async move {
+        // First run: no identity exists yet. Show the setup screen and wait
+        // for the user to create one — there is nothing to sign or share with
+        // until then, so the pool does not start until the identity does.
+        if load_vault().ok().flatten().is_none() {
+            state.write().setup_needed = true;
+            loop {
+                match cmd_rx.next().await {
+                    Some(UiCommand::CreateIdentity) => break,
+                    Some(_) => continue,
+                    None => return,
+                }
+            }
+        }
         let Some((mut pool, mut registry, mut vault)) = bootstrap(&mut state).await else {
             return;
         };
+        state.write().setup_needed = false;
         // The pairing wizard's exchange session, held across the UI's commands.
         let mut pairing: Option<PairingFlow> = None;
         loop {
@@ -1445,6 +1646,8 @@ fn app() -> Element {
         .map(|v| v.error.clone())
         .unwrap_or_default();
     let pairing_done = pairing.as_ref().is_some_and(|v| v.done);
+    let pairing_is_joiner = pairing.as_ref().is_some_and(|v| v.is_joiner);
+    let pairing_paired_index = pairing.as_ref().and_then(|v| v.paired_index);
     // The app root carries the theme so CSS can force the palette (System
     // leaves it to the prefers-color-scheme media query).
     let theme_attr = match st.theme {
@@ -1461,6 +1664,43 @@ fn app() -> Element {
     // Owned copy for the Send handler: event handlers must be 'static, so they
     // capture values, not references into this render's snapshot.
     let send_channel = st.selected_channel;
+
+    // The join prompt's owned render data: event handlers must be 'static, so
+    // they capture owned values, not references into this render's snapshot.
+    let join_prompt = st.join_prompt.clone();
+    let jp_server_id = join_prompt.as_ref().map(|p| p.server_id);
+    let jp_name: String = join_prompt
+        .as_ref()
+        .map(|p| p.server_name.clone())
+        .unwrap_or_default();
+    let jp_known: Vec<(usize, String)> = join_prompt
+        .as_ref()
+        .map(|p| p.known.clone())
+        .unwrap_or_default();
+
+    // First run: no identity yet — the setup screen stands in for the main UI
+    // until the user creates one (the pool task waits for the same command).
+    if st.setup_needed {
+        return rsx! {
+            div { class: "app", "data-theme": theme_attr,
+                div { class: "setup",
+                    p { class: "setup-title", "Welcome to Harmony" }
+                    p {
+                        class: "setup-text",
+                        "This device needs an identity before it can sign, share, or join a server. Create one to get started."
+                    }
+                    button {
+                        class: "join",
+                        onclick: move |_| {
+                            let tx = cmd_tx.read();
+                            platform::send(&tx, UiCommand::CreateIdentity);
+                        },
+                        "Create my identity"
+                    }
+                }
+            }
+        };
+    }
 
     rsx! {
         div { class: "app", "data-theme": theme_attr,
@@ -1693,6 +1933,56 @@ fn app() -> Element {
                     }
                 }
             }
+            if jp_server_id.is_some() {
+                div { class: "modal-overlay",
+                    div { class: "modal",
+                        p { class: "modal-title", "Join {jp_name}?" }
+                        p {
+                            class: "recovery-label",
+                            "This server does not recognise this device's identity. Join as a new user, or switch to an identity it knows."
+                        }
+                        div { class: "modal-actions",
+                            button {
+                                class: "join",
+                                onclick: {
+                                    let sid = jp_server_id.unwrap_or(0);
+                                    move |_| {
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::ConfirmJoin(sid));
+                                    }
+                                },
+                                "Join as a new user"
+                            }
+                        }
+                        for (index, label) in &jp_known {
+                            button {
+                                class: "join",
+                                onclick: {
+                                    let i = *index;
+                                    move |_| {
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::SelectIdentity(i));
+                                    }
+                                },
+                                "Switch to {label}"
+                            }
+                        }
+                        div { class: "modal-actions",
+                            button {
+                                class: "cancel",
+                                onclick: {
+                                    let sid = jp_server_id.unwrap_or(0);
+                                    move |_| {
+                                        let tx = cmd_tx.read();
+                                        platform::send(&tx, UiCommand::CancelJoin(sid));
+                                    }
+                                },
+                                "Cancel"
+                            }
+                        }
+                    }
+                }
+            }
             if recovery_open() {
                 div { class: "modal-overlay",
                     div { class: "modal wide",
@@ -1868,13 +2158,40 @@ fn app() -> Element {
                             }
                             div { class: "modal-actions",
                                 if pairing_done {
-                                    button {
-                                        class: "join",
-                                        onclick: move |_| {
-                                            pairing_open.set(false);
-                                            pairing_blob_in.set(String::new());
-                                        },
-                                        "Done"
+                                    if pairing_is_joiner && pairing_paired_index.is_some() {
+                                        // Q3: the joiner chooses whether to
+                                        // present the identity it just paired
+                                        // (it is in the vault either way).
+                                        button {
+                                            class: "join",
+                                            onclick: {
+                                                let i = pairing_paired_index.unwrap_or(0);
+                                                move |_| {
+                                                    let tx = cmd_tx.read();
+                                                    platform::send(&tx, UiCommand::PairingPresent(i));
+                                                }
+                                            },
+                                            "Present now"
+                                        }
+                                        button {
+                                            class: "cancel",
+                                            onclick: move |_| {
+                                                let tx = cmd_tx.read();
+                                                platform::send(&tx, UiCommand::PairingCancel);
+                                                pairing_open.set(false);
+                                                pairing_blob_in.set(String::new());
+                                            },
+                                            "Stay with current"
+                                        }
+                                    } else {
+                                        button {
+                                            class: "join",
+                                            onclick: move |_| {
+                                                pairing_open.set(false);
+                                                pairing_blob_in.set(String::new());
+                                            },
+                                            "Done"
+                                        }
                                     }
                                 }
                                 if !pairing_done {

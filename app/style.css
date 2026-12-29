@@ -488,6 +488,41 @@ body {
     color: var(--text-muted);
 }
 
+/* First-run setup screen: stands in for the main UI until the device creates
+   its identity — there is nothing to sign or share with until then. */
+.setup {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 40px 20px;
+    text-align: center;
+}
+
+.setup-title {
+    font-size: 22px;
+    font-weight: 600;
+    color: var(--text-strong);
+}
+
+.setup-text {
+    color: var(--text-muted);
+    max-width: 380px;
+    line-height: 1.5;
+}
+
+.setup .join {
+    padding: 8px 18px;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 14px;
+    background: var(--accent);
+    color: var(--on-accent);
+}
+
 /* Device-recovery modal (opened from the key at the foot of the server rail):
    wider than the join modal so the base64 blob stays readable. */
 .modal.wide {
