@@ -119,6 +119,13 @@ mod desktop {
             self.conns.get_mut(&id)
         }
 
+        /// Drop a server's connection and its TURN state, ending the
+        /// connection's event-forwarding task. Used when a join is abandoned.
+        pub fn remove_server(&mut self, id: ServerEntryId) {
+            self.conns.remove(&id);
+            self.turn.remove(&id);
+        }
+
         /// The user id server `id` assigned this device, if connected.
         pub fn user_id(&self, id: ServerEntryId) -> Option<UserId> {
             self.conns.get(&id).and_then(|c| c.user_id())
@@ -321,6 +328,13 @@ mod wasm {
         /// As [`conn`](Self::conn), mutably.
         pub fn conn_mut(&mut self, id: ServerEntryId) -> Option<&mut WebConnection> {
             self.conns.get_mut(&id)
+        }
+
+        /// Drop a server's connection and its TURN state, ending the
+        /// connection's event-forwarding task. Used when a join is abandoned.
+        pub fn remove_server(&mut self, id: ServerEntryId) {
+            self.conns.remove(&id);
+            self.turn.remove(&id);
         }
 
         /// The user id server `id` assigned this device, if connected.
