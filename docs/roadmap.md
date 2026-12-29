@@ -51,9 +51,17 @@ actually taken and is stale.
   Selection is global — one identity across all servers — since a device being
   different users on different servers at once is odd, and the niche case is
   two devices/profiles. The client identity vault and the settings picker
-  (present, switch, remove) have landed; what remains is the explicit
-  first-run join prompt (the next project) and pairing into an already-paired
-  identity (which needs a fold consent-model decision).
+  (present, switch, remove) have landed, and so has the explicit join flow: a
+  first-run setup screen that mints the local identity only on confirmation,
+  and a join prompt that turns a server's unknown identity into an explicit
+  join-as-new / switch-to-a-known / cancel decision over idempotent
+  registration (the server no longer creates a user implicitly). What remains
+  is pairing into an already-paired identity, which needs a fold consent-model
+  decision.
+- **Pairing fingerprint hint.** Each side of the pairing wizard is shown the
+  *other's* key fingerprint, yet the hint says to continue if the fingerprints
+  match — the two values differ by design, so the out-of-band comparison (and
+  the MITM protection it is meant to provide) is worth a closer look.
 - **Peer-assisted relaying.** Peers poll each other's topology and route
   through the best-connected peer (two machines on one LAN streaming once
   over wire rather than twice over wifi). An open idea, not planned.

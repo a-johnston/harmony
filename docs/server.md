@@ -37,10 +37,12 @@ state outside `AppState` and the connection's own dispatch context.
 1. **Handshake.** The server sends `Challenge { nonce }`, receives `Auth`
    (version + device public key + signature over the nonce), verifies the
    signature, and folds the device's presented identity chain against the
-   history it stores (the key-server silo, below), resolving or creating the
-   user. It then replies `AuthOk` and pushes the initial state:
-   `IdentityState`, `SyncSummary`, `HandlesReceived` — and, when a relay is
-   configured, `TurnServers`
+   history it stores (the key-server silo, below) to resolve the user. A
+   known identity resolves straight through; an unknown one is *not* created
+   implicitly — the server reports it and negotiates (register / discover /
+   re-present) with the client before replying `AuthOk`. It then pushes the
+   initial state: `IdentityState`, `SyncSummary`, `HandlesReceived` — and,
+   when a relay is configured, `TurnServers`
    ([protocol.md](protocol.md) → The handshake).
 2. **Dispatch loop.** A `select` over three sources: inbound WebSocket frames
    (RPCs), the broadcast channel (events to fan out to this client), and the
@@ -113,6 +115,20 @@ raw append-only event log (content-addressed, deduplicated per user by
 histories — immutable blobs with a format version), and
 `users.root_device_key` / `devices.user_id` cache the folded projections so
 validation does not re-fold on every connect ([identity.md](identity.md)).
+
+**Resolution and registration are explicit.** `resolve_identity` folds the
+presented chain and resolves the user from it; it never creates one. An
+unknown presented identity is reported (`IdentityUnknown`), and
+`register_identity` creates the user only on the client's explicit consent —
+idempotently, so two devices presenting the same identity resolve to the same
+user whichever registration arrives first (a `UNIQUE` index on
+`users.root_device_key` plus insert-or-relook-up makes the race harmless).
+`discover` answers the negotiation's claim step: for each of a device's other
+identity chains it folds the claim, checks the connecting device is authorized
+in it, that the claim's root is already a user here, and that no un-pair of
+the device is recorded, and returns the roots of those that pass — never a
+known member's chain or state
+([identity.md](identity.md) → Joining a server that does not know you).
 
 ## Permissions and administration
 

@@ -25,10 +25,17 @@ synchronous, I/O-free state machine. Its contract:
   `create_channel`, `set_handle`, `publish_dm_key`, `fetch_dm_key`, `open_dm`,
   `send_message`, `send_dm`, `fetch_history`, `gap_fill`, `report_read`,
   `voice_join`, `voice_leave`, `voice_members`, `signal`.
+- Negotiation steps, gated on the identity-unknown state: `register_identity`,
+  `discover_identities(claims)`, and `present(chain)` — the client's answers to
+  a server's `IdentityUnknown`
+  ([identity.md](identity.md) → Joining a server that does not know you).
 - `is_connected`, `user_id`, `identity` expose the confirmed state.
 
 `ConnectionEvent` is what the front end reacts to: `Connected` (handshake
-done, identity confirmed), `Failed`, the RPC acknowledgements correlated by
+done, identity confirmed), `IdentityUnknown` (the server does not recognise the
+presented identity and will not create one unasked), `DiscoveryResult` (the
+roots of the device's other identities the server does know), `Failed`, the RPC
+acknowledgements correlated by
 request id (`SendAcknowledged`, `HistoryReceived`, `GapFillReceived`,
 `ReadAcknowledged`, `VoiceMembersReceived`, `ChannelsReceived`,
 `ChannelCreated`, `DmKeyReceived`, `DmChannelOpened`), `RequestFailed`, and
@@ -64,7 +71,11 @@ design drives both targets; only the socket plumbing differs:
 
 Both transports own their socket's read/write tasks, feed inbound frames to
 `Connection::handle`, and write the `outgoing` frames; they surface
-`ConnectionEvent`s to whoever drives them.
+`ConnectionEvent`s to whoever drives them. A connection resolves to either a
+confirmed identity or an unknown one (`is_identity_unknown`), and the
+negotiation is driven over the connection's command channel —
+`register_identity` / `discover_identities` / `present` await the server's
+outcome, so the front end never touches a frame.
 
 ## The pool: `ServerPool`
 
@@ -76,16 +87,21 @@ API):
 
 - `connect_all(registry, device)` — connect to every server in the registry.
 - `connect_one(&JoinedServer, &Device)` — join a server *while the pool is
-  running* (the join-server flow), without disturbing existing connections.
+  running* (the join-server flow), without disturbing existing connections. A
+  server that does not know the device's identity resolves to an unknown state
+  (no user id, no DM-key publish) for the join prompt to decide.
 - `next_event()` — the merged event stream: `(ServerEntryId, ConnectionEvent)`.
 - `conn` / `conn_mut` / `user_id` / `server_ids` — access to individual
   connections and their confirmed identities.
+- `remove_server` — drop a server's connection and its TURN state, ending its
+  event-forwarding task; used when a join is abandoned.
 - Voice session management (`start_voice`, `stop_voice`,
   `voice_member_joined`, `voice_member_left`, `route_voice_signal`) — real
   on wasm, no-op stubs on desktop, where `start_voice` reports that voice is
   web-only for now ([voice-and-video.md](voice-and-video.md)).
 
-The pool also publishes the device's DM key after connecting, so DMs work
+The pool also publishes the device's DM key after connecting — skipped while
+the identity is unknown, since there is no user to bind it to yet — so DMs work
 with zero front-end involvement.
 
 ## Persistence
@@ -95,7 +111,10 @@ with zero front-end involvement.
   holds every identity the device hosts and which one is presented. A reload
   reuses the stored vault, so a user does not mint a new identity on every
   refresh. `load_or_create_vault` bridges setup, reuse, and migration from
-  the legacy single-device store.
+  the legacy single-device store — but the first mint is gated: a brand-new
+  device reaches the setup screen and the pool withholds starting until the
+  user confirms, so the vault is never created silently
+  ([ui.md](ui.md) → Setup screen).
 - **Server registry** (`registry.rs`): the client-side list of joined
   servers — each entry an id (handed out in join order), a name, and an
   address. Persisted alongside the device.

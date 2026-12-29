@@ -42,6 +42,10 @@ so many deployments show side by side:
 - `status` — the connection/setup status line
 - `pairing` — the open pairing wizard's view (role, the blob to copy, the peer
   fingerprint, a hint, and an error), or `None` when it is closed
+- `setup_needed` — true until a brand-new device confirms the setup screen and
+  mints its local identity; the pool task withholds starting until then
+- `join_prompt` — the pending join decision when a server reports an unknown
+  identity: which server, and the vault identities it offered to switch to
 
 The pool task mutates the state; the view reads a snapshot each render.
 
@@ -49,8 +53,11 @@ The pool task mutates the state; the view reads a snapshot each render.
 
 User intents are `UiCommand`s sent over the platform command channel to the
 pool task: `SelectServer`, `SelectChannel`, `Send`, `RefreshChannels`,
-`JoinServer`, `SetHandle`, `OpenDm`, `JoinVoice`, `LeaveVoice`, and the pairing wizard's `PairingStart`,
-`PairingSubmit`, `PairingProceed`, and `PairingCancel`. The pool task
+`JoinServer`, `SetHandle`, `OpenDm`, `JoinVoice`, `LeaveVoice`, the identity
+vault's `SelectIdentity`, `RemoveIdentity`, `ReidentifyDevice`, and
+`CreateIdentity`, the join prompt's `ConfirmJoin` and `CancelJoin`, and the
+pairing wizard's `PairingStart`, `PairingSubmit`, `PairingProceed`,
+`PairingPresent`, and `PairingCancel`. The pool task
 owns the pool, applies commands, and folds the merged event stream back into
 `AppState` via an async `route_event` (it takes `&mut ServerPool` because
 voice membership changes drive pool operations — starting/stopping voice
@@ -64,12 +71,24 @@ success ([protocol.md](protocol.md) → True state).
 
 ## Screens and surfaces
 
+- **Setup screen** — a brand-new device (no vault yet) gets a setup flow instead
+  of the main UI: the pool task withholds starting until the user confirms, and
+  confirming mints the device's local identity. There is nothing to sign or
+  present with before that, so no server can be joined until one exists.
 - **Server rail** — the joined servers as initial-name tiles; the selected
   server is highlighted. A "+" opens the join-server flow (name + address →
-  registry add → connect → select), a key button opens device recovery, and a link button opens the pairing wizard.
+  registry add → connect; a server that does not know the presented identity
+  raises the join prompt before the server is seeded as connected), a key button
+  opens device recovery, and a link button opens the pairing wizard.
   With no server joined yet the rail shows only the action buttons and the
   status line invites adding one with "+" — the client seeds no server of its
   own.
+- **Join prompt** — when a server reports an unknown identity, a modal asks how
+  to proceed: **Join as a new user** (register the presented identity), **Switch
+  to ⟨identity⟩** for each other vault identity the server turned out to know
+  (discovery), or **Cancel** (drop the server). The server is listed but not
+  seeded as connected until the user decides
+  ([identity.md](identity.md) → Joining a server that does not know you).
 - **Channel list** — the selected server's channels, community channels on
   top and a "Direct messages" section below; DM channels are labeled with
   the peer's display handle ("DM with …"). Selecting a channel loads its
@@ -98,9 +117,10 @@ success ([protocol.md](protocol.md) → True state).
   confirm) to the other device by copy/paste. Each side shows the peer's
   fingerprint to compare out-of-band. Confirming completes the exchange: the
   joining device's vault grows the paired identity (adopting the merged chain
-  and the user's DM keypair) and switches to it live, while the anchoring
-  device's own identity grows in place ([identity.md](identity.md) →
-  pairing).
+  and the user's DM keypair) and then offers to **present it now** or **stay on
+  the current identity** — staying keeps the paired identity in the vault for
+  the picker — while the anchoring device's own identity grows in place
+  ([identity.md](identity.md) → pairing).
 
 ## Names and labels
 
@@ -124,8 +144,10 @@ are styled into a grid ([voice-and-video.md](voice-and-video.md)).
 The UI is verified in a real browser (Firefox via playwright) against the
 live server and the trunk-served wasm build: multi-server switching, channel
 messaging, handles, DM round-trips (including the E2EE path at rest), the
-voice panel's join/leave/member flows, the recovery modals, and the pairing
-wizard's offer/accept/confirm exchange. Two operating
+voice panel's join/leave/member flows, the recovery modals, the first-run setup
+screen, the join prompt (join-as-new and switch-to-a-known-identity), and the
+pairing wizard's offer/accept/confirm exchange with its present-or-stay
+choice. Two operating
 notes learned the hard way: trunk must be launched from `app/` (from the
 workspace root it fails to find the target crate), and dioxus buttons need
 playwright's native click — an injected `element.click()` does not reliably

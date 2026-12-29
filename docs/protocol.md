@@ -30,26 +30,50 @@ On connect, in order:
 1. **Server → client:** `Challenge { nonce }`.
 2. **Client → server:** `Auth { version, public_key, signature }` — the
    client signs the nonce with its device key (ML-DSA-44) and declares the
-   protocol version. For a brand-new device key this also registers the user.
-3. **Server → client:** `AuthOk { user_id, public_key }` or `AuthErr`.
-4. **Client → server:** `IdentityChain { events }` — the device presents its
+   protocol version. This proves possession of the device key; it does *not*
+   register the user.
+3. **Client → server:** `IdentityChain { events }` — the device presents its
    full authorization history (genesis plus pairing / un-pair / root-transfer
-   events). Presented on *every* connect, not only by new devices: it is how
-   a device propagates its current revocation state, and it lets the server
-   reconcile divergent histories against the full graph it tracks
-   ([identity.md](identity.md)).
-5. **Server → client:** `IdentityState { root, authorized }` — the folded
+   events), on *every* connect: it is how a device propagates its current
+   revocation state, and it lets the server reconcile divergent histories
+   against the full graph it tracks ([identity.md](identity.md)).
+4. **Resolution.** The server folds the presented chain and resolves the user
+   from it. A **known** identity resolves straight through to `AuthOk`. An
+   **unknown** one is *not* created implicitly: the server sends
+   **`IdentityUnknown`** and the client decides —
+   - **`DiscoverIdentities { claims }`** (client → server): the device's
+     *other* identity chains. The server folds each claim, checks the
+     connecting device is authorized in it, that its root is already a user
+     here, and that no un-pair of the device is recorded, then replies
+     **`DiscoveryResult { known }`** — the roots of the identities the server
+     knows and that remain validly paired. Roots only; a known member's chain
+     or state is never sent to the joiner.
+   - **`RegisterIdentity`** (client → server): explicit consent to register
+     the presented identity as a new user here; the server resolves it and
+     proceeds to `AuthOk`.
+   - **`IdentityChain { events }`** (client → server): re-present a different
+     chain, resolved in place of the unknown one. Closing the connection ends
+     the negotiation.
+5. **Server → client:** `AuthOk { user_id, public_key }` — once the identity
+   is resolved (known, or registered by explicit consent); `AuthErr` only for
+   a failed auth or a rejected chain.
+6. **Server → client:** `IdentityState { root, authorized }` — the folded
    authorization state. The client renders only this server-confirmed
    identity.
-6. **Server → client:** `SyncSummary { channels }` — latest `position_seq`
+7. **Server → client:** `SyncSummary { channels }` — latest `position_seq`
    and this user's last-read seq for every visible channel, so unread
    indicators work without fetching history.
-7. **Server → client:** `HandlesReceived { handles }` — every user's display
+8. **Server → client:** `HandlesReceived { handles }` — every user's display
    handle on this server (users without one are omitted), so clients can
    render names immediately.
 
-Steps 5–7 are pushed unconditionally after auth; a client's strict frame
-ordering expectation is part of the handshake contract.
+Steps 6–8 are pushed unconditionally after `AuthOk`; a client's strict frame
+ordering expectation is part of the handshake contract. The negotiation in
+step 4 makes joining a deliberate act: a device never becomes a user of a
+server without an explicit `RegisterIdentity`, and a device the server does
+not know but whose *other* identities it does get told so, so the user can
+join as one of those instead of minting a fresh identity
+([identity.md](identity.md) → Joining a server that does not know you).
 
 When the deployment configures TURN relays, the server also pushes
 `TurnServers { servers }` right after `HandlesReceived` — each entry a relay

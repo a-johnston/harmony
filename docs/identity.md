@@ -72,8 +72,9 @@ associated user is considered — but only if the chain contains the origin
 genesis of that user's stored history. That keeps an offline device resolving
 to the same user after its identity migrated its root (its stale chain still
 descends from that history), while a chain sharing only a fragment of the
-history — one naming the connecting device's own key as root — roots a
-separate identity instead of dragging the associated user's root along. The
+history — one naming the connecting device's own key as root — resolves to no
+user, which the server reports rather than papering over by creating one (see
+Joining a server that does not know you). The
 chain is folded against the resolved user's stored history (above), and the
 connecting device must be authorized in it. Every event is signature-checked,
 so a device cannot pull another user's devices into the chain — each user's
@@ -87,6 +88,43 @@ and it does **not** adjudicate genuinely conflicting valid events — a
 tampered root device emitting two mutually-exclusive transfers is the
 Byzantine boundary, mitigated operationally (eager sync, sync-failure
 warnings), not cryptographically.
+
+## Joining a server that does not know you
+
+Resolution decides *who* a presented chain is; it never decides to *create* a
+user. When a connecting device presents an identity that is not any user's
+root here (and the origin-gated fallback above does not apply), the server
+reports `IdentityUnknown` and waits — a device does not become a user of a
+server merely by connecting to it. The client, holding the device's vault,
+decides what the unknown identity means, and the user confirms:
+
+- **Join as a new user.** The client sends `RegisterIdentity`; the server
+  registers the presented identity and resolves it. This is the explicit,
+  per-server consent — the second of two layers. The first is first-run: a
+  brand-new device mints its local identity only after the user confirms the
+  setup screen, so there is always something to sign and present before a
+  server is ever joined.
+- **Switch to an identity the server knows.** Before registering, the client
+  may send `DiscoverIdentities` carrying its *other* identity chains. The
+  server folds each claim and replies `DiscoveryResult` with the roots of the
+  identities it already knows, that the connecting device is validly paired
+  into, and that have not unpaired the device. The client offers those; choosing
+  one re-presents that chain instead, and the connection resolves to the user
+  it joins. This is how a device paired into an existing account joins a server
+  that already knows that account, rather than minting a duplicate.
+- **Cancel.** The client drops the server; nothing was created.
+
+Discovery's reply stays minimal — roots only, never a known member's current
+chain or state — so a server reveals nothing about the identities it pairs,
+even one it later unpaired. The checks are presence-based: a stored `Unpair`
+of the device excludes an identity, but the *absence* of a pairing from the
+server's history does not (the anchor may never have synced it), so a freshly
+paired device is still discovered.
+
+Registration is idempotent: two devices presenting the same identity (paired
+devices joining one server) resolve to the same user whichever registration
+arrives first — a `UNIQUE` index on `users.root_device_key` plus
+insert-or-relook-up makes the race harmless.
 
 ## The device secret and transfer key
 
