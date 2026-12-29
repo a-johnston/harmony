@@ -8,10 +8,10 @@ WebSocket connection per device. The wire contract it speaks is in
 
 One process (`server/src/main.rs`) configured by environment variables —
 `HARMONY_ADDR` (listen address), `HARMONY_DB` (SQLite URL), and optionally
-`HARMONY_TURN_URL` with `HARMONY_TURN_USER` / `HARMONY_TURN_PASS` for a
-credentialed relay — that binds a TCP listener and runs the accept loop. Each
-accepted socket is handed to `handle_socket`, which owns that connection for
-its lifetime.
+`HARMONY_TURN_URL` with `HARMONY_TURN_SECRET` (plus `HARMONY_TURN_TTL`) for
+a credentialed relay whose credentials the server mints per session — that
+binds a TCP listener and runs the accept loop. Each accepted socket is handed
+to `handle_socket`, which owns that connection for its lifetime.
 
 The shared state is an `AppState`:
 
@@ -23,9 +23,11 @@ The shared state is an `AppState`:
   signaling (below).
 - **`voice`** — the `VoiceChannels` registry tracking who is in which voice
   channel.
-- **`turn_servers`** — the deployment's TURN relays from `HARMONY_TURN_*`,
-  pushed to each client right after auth so voice/video ICE can relay
-  hard-NAT peers; empty when no relay is configured.
+- **`turn_provider`** — an optional `TurnProvider` that mints a fresh
+  per-session TURN credential for each connection (the coturn implementation
+  uses `use-auth-secret`), pushed to the client right after auth so
+  voice/video ICE can relay hard-NAT peers; absent when no relay is
+  configured.
 
 The accept loop spawns a task per socket; there is no shared per-connection
 state outside `AppState` and the connection's own dispatch context.
@@ -184,6 +186,16 @@ The schema carries sixteen tables:
 Single binary, embedded SQLite, expected to run on externally-limited disk;
 the app reports usage and fails uploads gracefully when the disk is full
 rather than quota-ing.
+
+**Container.** A `Containerfile` at the repo root stands up the server and a
+coturn TURN relay in one container, run by a single entrypoint. The
+entrypoint generates the TURN shared secret once into the data volume and
+reuses it across restarts — so a credential handed to a client before a
+restart still validates — writes coturn's `use-auth-secret` configuration,
+and starts both processes, exiting if either dies. Point `HARMONY_TURN_URL`
+at the relay's public address so clients are handed it; one persistent volume
+holds the database and the secret. The TURN listener port and the relay port
+range must be reachable from clients.
 
 **Upgrades.** The schema is a set of ordered migrations applied at connect,
 so starting a new binary against an existing database brings it up to date
