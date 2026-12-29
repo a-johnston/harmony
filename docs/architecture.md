@@ -89,7 +89,7 @@ variants). Everything below those lines is target-agnostic.
    participants through the `DmRouter` registry ([server.md](server.md)).
 4. Targeted frames travel per-user registries rather than the broadcast: the
    `Signals` registry routes SDP/ICE frames only to the addressed peer's
-   connection (signaling reveals network topology —
+   connections (signaling reveals network topology —
    [voice-and-video.md](voice-and-video.md)), and the `DmRouter` registry
    routes dm events and dm discovery only to a dm channel's participants (a
    dm's metadata should not reach non-participants —

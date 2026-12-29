@@ -87,13 +87,15 @@ its own join request ([protocol.md](protocol.md) → The event stream).
 
 The server relays but never inspects WebRTC signaling: `Signal` frames are
 routed through the `Signals` registry **only to the addressed peer's
-connection**, because SDP/ICE reveal peers' network topology. Each
-authenticated socket registers a one-way channel there; signaling for a user
-is pushed down that channel to their connection task, which forwards it to
-the WebSocket. A reconnect replaces the prior connection's registration. The
-channel is bounded (256); if it is ever hit, signals are dropped rather than
-blocking the sender — the WebRTC layer's own timeouts and retries recover a
-lost signal.
+connections**, because SDP/ICE reveal peers' network topology. Each
+authenticated socket registers a one-way channel there, and a signal is
+pushed down each of a user's channels to the connection task that owns it,
+which forwards it to the WebSocket. A user may have several live connections
+at once (their devices), so registering adds a channel rather than superseding
+the others; a channel is removed when its connection ends or the user is
+kicked. Each channel is bounded (256); if one is ever hit, signals are dropped
+for it rather than blocking the sender — the WebRTC layer's own timeouts and
+retries recover a lost signal.
 
 ## The key-server silo
 
