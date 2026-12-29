@@ -43,14 +43,15 @@ actually taken and is stale.
   from the admin password, so the break-glass path stays simple.
 - **Multiple identities per device (virtual devices).** Let one physical
   device host several virtual devices — independent identities, each with its
-  own chain — and choose which to present to each server. Connection
-  resolution then follows the presented chain's root, so a paired device can
-  connect as its own account by default or as the account it paired with, and
-  a device can present different identities to different servers. The
-  server-side resolution change and the client identity UI (add/switch
-  identity, per-server choice) are one effort — the UI is what makes the
-  server change usable. Until then, the handshake guard documented in
-  identity.md rejects the ambiguous case.
+  own chain — and choose which identity to present. A virtual device presents
+  one identity per connection: the one it owns, or one it paired into. The
+  server resolves the connection from the presented chain's root, so a paired
+  device connects as the account it paired with rather than being pinned to
+  its own (this resolution has landed; the old handshake guard is retired).
+  Selection is global — one identity across all servers — since a device being
+  different users on different servers at once is odd, and the niche case is
+  two devices/profiles. What remains is the client identity store and UI
+  (add/switch identity).
 - **Peer-assisted relaying.** Peers poll each other's topology and route
   through the best-connected peer (two machines on one LAN streaming once
   over wire rather than twice over wifi). An open idea, not planned.

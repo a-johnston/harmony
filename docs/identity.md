@@ -62,12 +62,15 @@ server folds the **union** of what it has stored and what a device presents,
 so a device cannot hide a revocation or slip in a conflicting event by omitting
 what the server already knows.
 
-**A chain cannot claim another user's devices.** A connecting device is
-resolved to a user and its chain folded against that user's stored history; a
-chain naming devices already owned by a *different* user is refused at the
-handshake. Without it, a device that connected as its own user and later paired
-would, on reconnecting with the merged chain, pull the other user's devices
-into its own — keeping each user's history a single identity chain.
+**Identity is resolved from the presented chain.** A connecting device presents
+a chain, and the server resolves the user from that chain's root — never from
+the connecting device's own key association. A virtual device paired into
+several identities therefore presents one of them per connection and resolves
+to that identity, instead of being pinned to whatever user its key connected
+as before. The chain is folded against the resolved user's stored history
+(above), and the connecting device must be authorized in it. Every event is
+signature-checked, so a device cannot pull another user's devices into the
+chain — each user's history stays a single identity chain.
 
 ### Guarantees and their limits
 
