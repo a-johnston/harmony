@@ -278,3 +278,57 @@ async fn root_migration_moves_the_root() {
     assert!(client.identity_authorized.contains(&a.public));
     assert!(client.identity_authorized.contains(&b.public));
 }
+
+/// A virtual device that has been paired into two identities must resolve to
+/// whichever identity it presents — not stay pinned to the first one by its
+/// device association. This is the presented-chain resolution rule: the user
+/// is determined by the presented chain's root, never by a fallback to some
+/// other association the connecting device happens to carry.
+#[tokio::test]
+async fn a_device_paired_into_two_identities_resolves_to_the_presented_one() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let kz = Device::new(); // owns identity Z
+    let kwp = Device::new(); // owns identity W
+    let kw = Device::new(); // a virtual device paired into both
+
+    // KZ registers its identity.
+    let kz_gen = genesis(&kz);
+    let user_z = TestClient::connect_with_identity(addr, kz.key.clone(), vec![kz_gen.clone()])
+        .await
+        .unwrap()
+        .user_id;
+
+    // KW' registers a separate identity.
+    let kwp_gen = genesis(&kwp);
+    let user_w = TestClient::connect_with_identity(addr, kwp.key.clone(), vec![kwp_gen.clone()])
+        .await
+        .unwrap()
+        .user_id;
+    assert_ne!(user_z, user_w, "KZ and KW' are distinct users");
+
+    let kw_gen = genesis(&kw);
+
+    // KZ pairs KW into its identity; KW presents the merged chain and joins Z.
+    let pair_z = pairing(&kz, &kw, &kz, &kz_gen.event_hash(), &kw_gen.event_hash());
+    let chain_z = vec![kz_gen.clone(), kw_gen.clone(), pair_z.clone()];
+    let joined_z = TestClient::connect_with_identity(addr, kw.key.clone(), chain_z)
+        .await
+        .unwrap();
+    assert_eq!(
+        joined_z.user_id, user_z,
+        "KW joins Z when presenting Z's chain"
+    );
+
+    // KW' pairs the same KW into its identity. KW now presents W's chain and
+    // must resolve to W — not stay pinned to Z by its earlier association.
+    let pair_w = pairing(&kwp, &kw, &kwp, &kwp_gen.event_hash(), &kw_gen.event_hash());
+    let chain_w = vec![kwp_gen.clone(), kw_gen.clone(), pair_w.clone()];
+    let joined_w = match TestClient::connect_with_identity(addr, kw.key.clone(), chain_w).await {
+        Ok(client) => client,
+        Err(e) => panic!("KW must be able to present W's chain, got: {e:?}"),
+    };
+    assert_eq!(
+        joined_w.user_id, user_w,
+        "KW resolves to W when presenting W's chain, not its stale Z association"
+    );
+}
