@@ -57,25 +57,9 @@ pub async fn authenticate_device(
     let now = now_millis();
     let mut tx = pool.begin().await?;
 
-    // Find the user (an already-associated authorized device pins it) or create
-    // one rooted at the folded root.
-    let (user_id, user_existed) =
-        find_or_create_user(&mut tx, public_key, &presented_state, now).await?;
-
-    // The presented chain must not claim a device that already belongs to a
-    // different user. A device pinned to its own user (its key was associated)
-    // but presenting another user's merged chain would otherwise have that
-    // chain folded and stored under its own user, dragging the other user's
-    // devices into it — a cross-user identity hijack. Every device the chain
-    // claims must be unassociated or already the resolved user's. For a
-    // brand-new user no authorized device is associated, so this is a no-op.
-    for device in &presented_state.authorized {
-        if let Some(owner) = lookup_user(&mut tx, device).await? {
-            if owner != user_id {
-                bail!("presented identity chain includes a device owned by a different user");
-            }
-        }
-    }
+    // Find the user for the presented identity: the user the chain's root is
+    // already associated with, or a fresh one rooted at the folded root.
+    let (user_id, user_existed) = find_or_create_user(&mut tx, &presented_state, now).await?;
 
     // Load the stored history and fold the union of stored + presented events so
     // the server's fuller knowledge wins over what a device chooses to present.
@@ -168,23 +152,22 @@ pub async fn authenticate_device(
     Ok((user_id, state))
 }
 
-/// The user an authorized device already belongs to, or a freshly created one
-/// rooted at the folded root. Returns `(user_id, existed)`.
+/// The user a presented identity belongs to, or a freshly created one rooted at
+/// the folded root. Returns `(user_id, existed)`.
+///
+/// Resolution is presented-chain-driven: the user is the one the chain's root
+/// device is already associated with. It never falls back to the connecting
+/// device's own association — a virtual device paired into several identities
+/// presents one of them per connection and must resolve to that one, not be
+/// pinned to whatever user its key connected as before.
 async fn find_or_create_user(
     tx: &mut SqliteTransaction<'_>,
-    public_key: &[u8],
     state: &ChainState,
     now: i64,
 ) -> Result<(UserId, bool)> {
-    // The connecting device, if already associated, pins the user.
-    if let Some(user_id) = lookup_user(tx, public_key).await? {
+    // The presented chain's root determines the identity.
+    if let Some(user_id) = lookup_user(tx, state.root.as_slice()).await? {
         return Ok((user_id, true));
-    }
-    // Any other authorized device that is already associated also pins it.
-    for device in &state.authorized {
-        if let Some(user_id) = lookup_user(tx, device).await? {
-            return Ok((user_id, true));
-        }
     }
     // Brand-new chain: make sure the root device row exists, then create the user.
     sqlx::query("INSERT OR IGNORE INTO devices (public_key, registered_at) VALUES (?, ?)")
