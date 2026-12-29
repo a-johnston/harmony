@@ -50,8 +50,10 @@ actually taken and is stale.
   its own (this resolution has landed; the old handshake guard is retired).
   Selection is global — one identity across all servers — since a device being
   different users on different servers at once is odd, and the niche case is
-  two devices/profiles. What remains is the client identity store and UI
-  (add/switch identity).
+  two devices/profiles. The client identity vault and the settings picker
+  (present, switch, remove) have landed; what remains is the explicit
+  first-run join prompt (the next project) and pairing into an already-paired
+  identity (which needs a fold consent-model decision).
 - **Peer-assisted relaying.** Peers poll each other's topology and route
   through the best-connected peer (two machines on one LAN streaming once
   over wire rather than twice over wifi). An open idea, not planned.

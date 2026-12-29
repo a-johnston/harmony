@@ -31,6 +31,10 @@ so many deployments show side by side:
 - `messages_by_channel` — history per (server, channel), extended live by
   server pushes
 - `user_id_by_server` — the user id each server assigned this device
+- `identity_by_server` — the identity (root + authorized device keys) each
+  server confirmed, used to render the "your devices" list
+- `identities` — the picker's snapshot: one entry per identity the vault
+  hosts (index, local-vs-paired, a root-key hint, whether it is presented)
 - `handles_by_server` — display handles, folded from the on-connect
   `HandlesReceived` push and live `HandleChanged` broadcasts
 - `voice_by_server` — per server: the joined voice channel, its member list,
@@ -78,20 +82,25 @@ success ([protocol.md](protocol.md) → True state).
   selected: a join/leave control and the member list. Joining is confirmed by
   the membership broadcast; errors (mic denied, join rejected) show here.
   See [voice-and-video.md](voice-and-video.md).
-- **Settings modal** (⚙) — an "Appearance" section (theme: System / Light /
-  Dark, applied immediately and persisted) above the "Profile" section (set
-  this device's display handle on the selected server).
-- **Device recovery modal** (🔑) — export the device as a recovery blob
-  (optionally passphrase-sealed) or import one; import saves the device and
-  re-identifies live — the pool rebuilds every connection with the new
-  identity and re-seeds the state, so no reload is needed.
+- **Settings modal** (⚙) — an "Identities" section on top (the picker: which
+  identity is presented; **Present** switches — every connection rebuilds and
+  the state re-seeds as the new identity; **Remove** stops hosting a paired
+  identity, which stays authorized on the server), then "Appearance" (theme:
+  System / Light / Dark, applied immediately and persisted) and "Profile"
+  (set this device's display handle on the selected server).
+- **Identity recovery modal** (🔑) — export every identity the vault hosts as
+  a recovery blob (optionally passphrase-sealed) or import one; import saves
+  the vault and re-identifies live — the pool rebuilds every connection with
+  the new identities and re-seeds the state, so no reload is needed.
 - **Pairing modal** (🔗) — the device-pairing wizard. Pick a role — *add a
   new device* (this device becomes the anchor) or *join an existing account*
   (this device pairs in) — then pass the three blobs (offer → accept →
   confirm) to the other device by copy/paste. Each side shows the peer's
-  fingerprint to compare out-of-band; confirming adopts the merged identity
-  chain and the user's DM keypair, so the new device signs as the same user
-  ([identity.md](identity.md) → pairing).
+  fingerprint to compare out-of-band. Confirming completes the exchange: the
+  joining device's vault grows the paired identity (adopting the merged chain
+  and the user's DM keypair) and switches to it live, while the anchoring
+  device's own identity grows in place ([identity.md](identity.md) →
+  pairing).
 
 ## Names and labels
 

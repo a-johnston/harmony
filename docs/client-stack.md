@@ -90,10 +90,12 @@ with zero front-end involvement.
 
 ## Persistence
 
-- **Device** (`store.rs`): a file under `~/.harmony/` on desktop, or
-  `localStorage` on web (base64-encoded — localStorage is string-keyed). A
-  reload reuses the stored device, so a user does not mint a new identity on
-  every refresh. `load_or_create_device` bridges setup and reuse.
+- **Identity vault** (`store.rs`): a file under `~/.harmony/` on desktop, or
+  `localStorage` on web (base64-encoded — localStorage is string-keyed). It
+  holds every identity the device hosts and which one is presented. A reload
+  reuses the stored vault, so a user does not mint a new identity on every
+  refresh. `load_or_create_vault` bridges setup, reuse, and migration from
+  the legacy single-device store.
 - **Server registry** (`registry.rs`): the client-side list of joined
   servers — each entry an id (handed out in join order), a name, and an
   address. Persisted alongside the device.
@@ -102,10 +104,10 @@ with zero front-end involvement.
   corrupt or unreadable blob falls back to defaults rather than bricking the
   launch, since settings are non-critical.
 - **Recovery blobs** (`crypto::secret_box`): the portable, optionally
-  passphrase-sealed export of a device for restoring it elsewhere
-  ([identity.md](identity.md) → Where it lives). Import saves the device;
+  passphrase-sealed export of the whole vault for restoring it elsewhere
+  ([identity.md](identity.md) → Where it lives). Import saves the vault;
   the app then re-identifies live, rebuilding every connection with the new
-  identity.
+  identities.
 - **Pairing blobs** (native only): the file-based pairing exchange needs a
   filesystem, so it is native-only.
 
