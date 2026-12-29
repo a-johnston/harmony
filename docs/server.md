@@ -159,8 +159,11 @@ OTP).
 ## Data layer
 
 SQLite behind a data-op interface, kept portable (no engine-specific types)
-as the natural seam for a future Postgres backend. The schema (in `schema/`,
-applied at connect) carries sixteen tables:
+as the natural seam for a future Postgres backend. The schema lives in
+`schema/` as ordered migrations: each is applied exactly once at connect and
+recorded in a `schema_migrations` version table, and a database that already
+has the schema but no version table is baselined rather than re-migrated.
+The schema carries sixteen tables:
 
 - **Chat state:** `messages` (current folded state, one row per message,
   tombstones for deletes) and `events` (the append-only audit/moderation
@@ -180,5 +183,21 @@ applied at connect) carries sixteen tables:
 
 Single binary, embedded SQLite, expected to run on externally-limited disk;
 the app reports usage and fails uploads gracefully when the disk is full
-rather than quota-ing. Backups and the server-upgrade story are open
-([roadmap.md](roadmap.md)).
+rather than quota-ing.
+
+**Upgrades.** The schema is a set of ordered migrations applied at connect,
+so starting a new binary against an existing database brings it up to date
+without hand-recreating anything. A schema change is a new numbered file in
+`schema/` plus an entry in the migration list.
+
+**Backups.** `harmony-server backup <dest>` writes a consistent snapshot
+with SQLite's `VACUUM INTO` and exits, so it is safe to run while the server
+is serving and can be driven by hand or from cron. It reads committed state
+including anything still in the write-ahead log, which copying the database
+file alone would miss, and it opens the source without applying migrations,
+so a backup never mutates the database it snapshots.
+
+**Restore.** Stop the server, remove the database file and any `-wal` /
+`-shm` files beside it, copy the snapshot into place as the database file,
+then start the server again; migrations bring the schema up to date on
+connect.

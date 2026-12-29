@@ -13,8 +13,6 @@ actually taken and is stale.
 - **DM attachments.** The design calls for DM attachments encrypted before
   storage and channel attachments server-readable, gated by role and max
   filesize; the attachment path is not built yet.
-- **Backups and server upgrade story.** Not designed; needed before real
-  deployments.
 
 ## Longer-term ideas (from TODO.md and the design discussion)
 
