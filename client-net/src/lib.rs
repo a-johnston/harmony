@@ -39,6 +39,7 @@ pub(crate) fn frame_request_id(frame: &Frame) -> RequestId {
         Frame::FetchDmKey { request_id, .. } => *request_id,
         Frame::OpenDm { request_id, .. } => *request_id,
         Frame::SetHandle { request_id, .. } => *request_id,
+        Frame::IdentityEvent { request_id, .. } => *request_id,
         other => panic!("frame is not a correlated request: {other:?}"),
     }
 }
