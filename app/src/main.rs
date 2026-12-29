@@ -12,17 +12,20 @@
 //! because the targets run on different executors (tokio's multi-thread runtime
 //! vs the wasm single-thread executor, which has no `tokio::select!`).
 //!
-//! The client joins many independent servers (DESIGN.md): one device, one
-//! *unrelated* user per server. [`ServerPool`] holds an always-on connection to
-//! each joined server and merges their server pushes into one stream tagged by
-//! server; this shell keeps channels and messages per server and renders the
-//! server list -> channel list -> message pane.
+//! The client joins many independent servers (DESIGN.md): one device hosts
+//! several identities and presents one at a time, so on each joined server it
+//! is a single — possibly different — *unrelated* user. [`ServerPool`] holds an
+//! always-on connection to each joined server and merges their server pushes
+//! into one stream tagged by server; this shell keeps channels and messages per
+//! server and renders the server list -> channel list -> message pane.
 
 use base64::{engine::general_purpose, Engine as _};
 use dioxus::prelude::*;
-use harmony_client_lib::{ConnectionEvent, Device, IdentityInfo, PairingSession, RootChoice};
+use harmony_client_lib::{
+    ConnectionEvent, IdentityInfo, IdentityVault, PairingSession, RootChoice,
+};
 use harmony_client_net::{
-    load_device, load_settings, save_device, save_registry, save_settings, JoinedServer,
+    load_settings, load_vault, save_registry, save_settings, save_vault, JoinedServer,
     ServerEntryId, ServerPool, ServerRegistry, Settings, Theme,
 };
 use harmony_protocol::{ChannelId, ChannelInfo, ChannelKind, Message, UserId};
@@ -66,9 +69,16 @@ enum UiCommand {
     /// Toggle the local camera on the selected server's voice session (the
     /// track stays negotiated; this only stops/starts frames).
     ToggleVideo,
-    /// Apply a newly imported recovery device live: rebuild every connection
-    /// with it instead of waiting for a reload.
+    /// Apply a newly imported recovery vault live: rebuild every connection
+    /// with the stored identities instead of waiting for a reload.
     ReidentifyDevice,
+    /// Present a different identity: select it, persist, and rebuild every
+    /// connection so each server sees the new identity.
+    SelectIdentity(usize),
+    /// Stop hosting a paired identity (the local identity cannot be removed).
+    /// The identity stays authorized on the server; this only drops it from
+    /// the vault. Rebuilds the connections if it was the presented identity.
+    RemoveIdentity(usize),
     /// Start the pairing wizard. `true` runs this device as the joiner (the new
     /// device being added); `false` runs it as the anchor (the device already in
     /// the history). The pool task owns the exchange session.
@@ -143,8 +153,8 @@ fn server_initials(name: &str) -> String {
     initials
 }
 
-/// Export the stored device as a base64 recovery blob. An empty passphrase
-/// exports the device bytes in the clear; any other passphrase seals them
+/// Export the stored identities as a base64 recovery blob. An empty passphrase
+/// exports the vault bytes in the clear; any other passphrase seals them
 /// (Argon2id + AEAD) so the blob carries no key material.
 fn export_recovery_blob(passphrase: &str) -> anyhow::Result<String> {
     let pass = if passphrase.is_empty() {
@@ -152,15 +162,15 @@ fn export_recovery_blob(passphrase: &str) -> anyhow::Result<String> {
     } else {
         Some(passphrase.as_bytes())
     };
-    let device = load_device()?.ok_or_else(|| anyhow::anyhow!("no device stored yet"))?;
-    let blob = device.to_recovery_blob(pass)?;
+    let vault = load_vault()?.ok_or_else(|| anyhow::anyhow!("no vault stored yet"))?;
+    let blob = vault.to_recovery_blob(pass)?;
     Ok(general_purpose::STANDARD.encode(blob))
 }
 
-/// Import a base64 recovery blob into the device store. This only persists the
-/// device; applying it is the caller's job — the UI sends
-/// [`UiCommand::ReidentifyDevice`], which rebuilds every connection with the
-/// new identity live.
+/// Import a base64 recovery blob into the vault store, replacing whatever was
+/// stored. This only persists the vault; applying it is the caller's job — the
+/// UI sends [`UiCommand::ReidentifyDevice`], which rebuilds every connection
+/// with the new identities live.
 fn import_recovery_blob(blob_b64: &str, passphrase: &str) -> anyhow::Result<()> {
     let pass = if passphrase.is_empty() {
         None
@@ -170,8 +180,8 @@ fn import_recovery_blob(blob_b64: &str, passphrase: &str) -> anyhow::Result<()> 
     let blob = general_purpose::STANDARD
         .decode(blob_b64.trim().as_bytes())
         .map_err(|e| anyhow::anyhow!("blob is not valid base64: {e}"))?;
-    let device = Device::from_recovery_blob(&blob, pass)?;
-    save_device(&device)
+    let vault = IdentityVault::from_recovery_blob(&blob, pass)?;
+    save_vault(&vault)
 }
 
 /// One server's voice state: the channel joined (if any), its member list,
@@ -221,6 +231,9 @@ struct AppState {
     /// The identity (root + authorized device keys) each server confirmed for
     /// this device, used to render the "your devices" list.
     identity_by_server: HashMap<ServerEntryId, IdentityInfo>,
+    /// The identities the device hosts, for the picker: one summary per vault
+    /// entry, refreshed whenever the vault or the selection changes.
+    identities: Vec<IdentitySummary>,
     /// This device's public key, so the devices list can mark (and exclude from
     /// un-pairing) the device currently in use.
     self_device_key: Vec<u8>,
@@ -236,6 +249,21 @@ struct AppState {
     /// The pairing wizard's visible state, or `None` when no pairing is in
     /// progress. The pool task (which owns the exchange session) drives it.
     pairing: Option<PairingView>,
+}
+
+/// One identity in the picker's snapshot: enough to label it and route the
+/// select / remove commands back to the pool task.
+#[derive(Clone)]
+struct IdentitySummary {
+    /// The identity's index in the vault.
+    index: usize,
+    /// Local (created on this device) vs paired (picked up via pairing).
+    is_local: bool,
+    /// The first bytes of the identity's root key, as hex — the picker's
+    /// label for a paired identity.
+    root_short: String,
+    /// Whether this identity is the one presented.
+    selected: bool,
 }
 
 /// The pairing wizard's visible state. The pool task owns the exchange session
@@ -312,12 +340,14 @@ mod platform {
 /// Load-or-create the device, load-or-seed the registry, connect the pool to
 /// every server, and seed the UI state. Returns `None` (having set `status`) if
 /// anything upstream failed, so the caller can stop.
-async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRegistry, Device)> {
-    use harmony_client_net::{load_or_create_device, load_registry};
-    let device = match load_or_create_device(DEVICE_SECRET) {
-        Ok(d) => d,
+async fn bootstrap(
+    state: &mut Signal<AppState>,
+) -> Option<(ServerPool, ServerRegistry, IdentityVault)> {
+    use harmony_client_net::{load_or_create_vault, load_registry};
+    let vault = match load_or_create_vault(DEVICE_SECRET) {
+        Ok(v) => v,
         Err(e) => {
-            state.write().status = format!("device load failed: {e}");
+            state.write().status = format!("vault load failed: {e}");
             return None;
         }
     };
@@ -330,7 +360,7 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
     };
     // Settings are non-critical: a storage hiccup falls back to defaults.
     let settings = load_settings().unwrap_or_default();
-    let pool = match ServerPool::connect_all(&registry, device.clone()).await {
+    let pool = match ServerPool::connect_all(&registry, vault.selected().clone()).await {
         Ok(p) => p,
         Err(e) => {
             state.write().status = format!("connect failed: {e}");
@@ -338,9 +368,9 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
         }
     };
     state.write().theme = settings.theme;
-    seed_state(&pool, &registry, state).await;
-    state.write().self_device_key = device.public_key().clone();
-    Some((pool, registry, device))
+    seed_state(&pool, &registry, &vault, state).await;
+    state.write().self_device_key = vault.selected().public_key().clone();
+    Some((pool, registry, vault))
 }
 
 /// Seed the UI state from a freshly connected pool: the server list, status,
@@ -349,7 +379,12 @@ async fn bootstrap(state: &mut Signal<AppState>) -> Option<(ServerPool, ServerRe
 /// ids) is cleared first so a re-identity leaves no trace of the previous
 /// identity; the theme is a user preference, not identity, and is left
 /// untouched. Used at bootstrap and after a live re-identity.
-async fn seed_state(pool: &ServerPool, registry: &ServerRegistry, state: &mut Signal<AppState>) {
+async fn seed_state(
+    pool: &ServerPool,
+    registry: &ServerRegistry,
+    vault: &IdentityVault,
+    state: &mut Signal<AppState>,
+) {
     {
         let mut st = state.write();
         st.servers = registry.list().to_vec();
@@ -368,6 +403,7 @@ async fn seed_state(pool: &ServerPool, registry: &ServerRegistry, state: &mut Si
         st.user_id_by_server.clear();
         st.identity_by_server.clear();
     }
+    refresh_identities(vault, state);
     for srv in registry.list() {
         if let Some(uid) = pool.user_id(srv.id) {
             state.write().user_id_by_server.insert(srv.id, uid);
@@ -390,35 +426,72 @@ async fn seed_state(pool: &ServerPool, registry: &ServerRegistry, state: &mut Si
     }
 }
 
-/// Apply a newly imported device live: reload it from storage, rebuild every
-/// connection with it, and re-seed the UI state. Returns the new pool and
-/// device for the pool task to take ownership of, or `None` (with the status
-/// set) if the reload or reconnect failed.
-async fn reidentify(
+/// Refresh the picker's identity snapshot from the vault: one summary per
+/// entry, marking which is presented.
+fn refresh_identities(vault: &IdentityVault, state: &mut Signal<AppState>) {
+    let selected = vault.selected_index();
+    state.write().identities = vault
+        .entries()
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| IdentitySummary {
+            index,
+            is_local: entry.is_local(),
+            root_short: entry
+                .root()
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            selected: index == selected,
+        })
+        .collect();
+}
+
+/// Rebuild every connection from the vault's presented identity and re-seed
+/// the UI state. Returns the new pool, or `None` (with the status set) if the
+/// reconnect failed.
+async fn rebuild_pool(
+    vault: &IdentityVault,
     registry: &ServerRegistry,
     state: &mut Signal<AppState>,
-) -> Option<(ServerPool, Device)> {
-    let new_device = match load_device() {
-        Ok(Some(d)) => d,
-        Ok(None) => {
-            state.write().status = "re-identify failed: no stored device".into();
-            return None;
-        }
-        Err(e) => {
-            state.write().status = format!("re-identify failed: {e}");
-            return None;
-        }
-    };
-    let new_pool = match ServerPool::connect_all(registry, new_device.clone()).await {
+) -> Option<ServerPool> {
+    let new_pool = match ServerPool::connect_all(registry, vault.selected().clone()).await {
         Ok(p) => p,
         Err(e) => {
+            state.write().status = format!("reconnect failed: {e}");
+            return None;
+        }
+    };
+    seed_state(&new_pool, registry, vault, state).await;
+    Some(new_pool)
+}
+
+/// Apply a newly imported vault live: reload it from storage, rebuild every
+/// connection with the presented identity, and re-seed the UI state. Returns
+/// the new pool and vault for the pool task to take ownership of, or `None`
+/// (with the status set) if the reload or reconnect failed.
+async fn reload_vault(
+    registry: &ServerRegistry,
+    state: &mut Signal<AppState>,
+) -> Option<(ServerPool, IdentityVault)> {
+    let vault = match load_vault() {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            state.write().status = "re-identify failed: no stored vault".into();
+            return None;
+        }
+        Err(e) => {
             state.write().status = format!("re-identify failed: {e}");
             return None;
         }
     };
-    seed_state(&new_pool, registry, state).await;
-    state.write().status = "device imported — re-identified".into();
-    Some((new_pool, new_device))
+    let new_pool = match rebuild_pool(&vault, registry, state).await {
+        Some(p) => p,
+        None => return None,
+    };
+    state.write().status = "identities imported — re-identified".into();
+    Some((new_pool, vault))
 }
 
 /// Lowercase hex, for rendering a fingerprint for out-of-band comparison.
@@ -434,18 +507,22 @@ fn set_pairing_err(state: &mut Signal<AppState>, msg: String) {
 }
 
 /// Start the pairing wizard: open an exchange session over a clone of this
-/// device. The joiner immediately produces its offer; the anchor waits for the
-/// joiner's.
+/// device's local identity. The joiner immediately produces its offer; the
+/// anchor waits for the joiner's.
 fn pairing_start(
     is_joiner: bool,
     pairing: &mut Option<PairingFlow>,
-    device: &Device,
+    vault: &IdentityVault,
     state: &mut Signal<AppState>,
 ) {
+    // The exchange always runs over the device's own identity: a pairing
+    // extends the identity rooted at the device's key, whatever else the
+    // vault hosts.
+    let device = vault.local().device().clone();
     let session = if is_joiner {
-        PairingSession::joiner(device.clone())
+        PairingSession::joiner(device)
     } else {
-        PairingSession::anchor(device.clone(), RootChoice::Anchor)
+        PairingSession::anchor(device, RootChoice::Anchor)
     };
     let mut flow = PairingFlow {
         is_joiner,
@@ -477,11 +554,14 @@ fn pairing_start(
 
 /// Process a blob the user pasted from the counterparty, advancing the wizard
 /// or recording a failure. The anchor's final paste (its confirm) completes the
-/// exchange and adopts the merged identity.
-fn pairing_submit(
+/// exchange: the joiner's vault grows the paired identity and switches to it,
+/// the anchor's own identity adopts the merged chain.
+async fn pairing_submit(
     blob: &str,
     pairing: &mut Option<PairingFlow>,
-    device: &mut Device,
+    vault: &mut IdentityVault,
+    pool: &mut ServerPool,
+    registry: &ServerRegistry,
     state: &mut Signal<AppState>,
 ) {
     let Some(flow) = pairing.as_mut() else {
@@ -527,11 +607,11 @@ fn pairing_submit(
     } else {
         // The anchor pastes the joiner's Confirm — the exchange is complete.
         match flow.session.process_confirm(&sealed) {
-            Ok(()) => match finalize(flow, device) {
+            Ok(()) => match finalize(flow, vault, pool, registry, state).await {
                 Ok(()) => {
                     if let Some(v) = state.write().pairing.as_mut() {
                         v.hint =
-                            "Pairing complete — this device now signs as the paired user.".into();
+                            "Pairing complete — this identity now includes the new device.".into();
                         // The anchor has nothing left to hand back once it has
                         // processed the confirm — clear the accept it showed.
                         v.out_blob = String::new();
@@ -551,9 +631,11 @@ fn pairing_submit(
 /// Advance the wizard after the user confirms the fingerprint: the joiner
 /// produces its confirm (and finishes, adopting the merged identity); the anchor
 /// produces its accept.
-fn pairing_proceed(
+async fn pairing_proceed(
     pairing: &mut Option<PairingFlow>,
-    device: &mut Device,
+    vault: &mut IdentityVault,
+    pool: &mut ServerPool,
+    registry: &ServerRegistry,
     state: &mut Signal<AppState>,
 ) {
     let Some(flow) = pairing.as_mut() else {
@@ -563,7 +645,7 @@ fn pairing_proceed(
         match flow.session.create_confirm() {
             Ok(confirm) => {
                 let out = general_purpose::STANDARD.encode(&confirm);
-                match finalize(flow, device) {
+                match finalize(flow, vault, pool, registry, state).await {
                     Ok(()) => {
                         if let Some(v) = state.write().pairing.as_mut() {
                             v.out_blob = out;
@@ -598,49 +680,107 @@ fn pairing_proceed(
     }
 }
 
-/// Adopt the merged identity: present the merged chain, take the user's DM
-/// keypair (the joiner enrolled it during the exchange), and persist. The device
-/// now connects as the user it paired with.
-fn finalize(flow: &PairingFlow, device: &mut Device) -> Result<(), String> {
+/// Adopt the merged identity. The joiner's vault grows a paired identity and
+/// switches to it — rebuilding the connections so the switch is live, not
+/// waiting for a reload. The anchor's own identity grows in place (the merged
+/// chain is its presentation, rooted at the anchor's own key), so no new
+/// identity and no reconnect — the next connect presents the extended chain.
+async fn finalize(
+    flow: &PairingFlow,
+    vault: &mut IdentityVault,
+    pool: &mut ServerPool,
+    registry: &ServerRegistry,
+    state: &mut Signal<AppState>,
+) -> Result<(), String> {
     let merged = flow.session.merged_chain().map_err(|e| e.to_string())?;
-    device.set_presentation_chain(merged);
     if flow.is_joiner {
-        if let Some(dm) = flow.session.enrolled_dm_keypair() {
-            device.set_dm_keypair(dm.clone());
-        }
+        let dm = flow.session.enrolled_dm_keypair().cloned();
+        let index = vault
+            .add_paired(merged, dm)
+            .map_err(|e| format!("could not add the paired identity: {e}"))?;
+        vault.select(index);
+        save_vault(vault).map_err(|e| e.to_string())?;
+        let new_pool = rebuild_pool(vault, registry, state)
+            .await
+            .ok_or("could not reconnect after pairing")?;
+        *pool = new_pool;
+        state.write().status = "paired — now presenting the joined identity".into();
+    } else {
+        vault
+            .local_mut()
+            .device_mut()
+            .set_presentation_chain(merged);
+        save_vault(vault).map_err(|e| e.to_string())?;
     }
-    save_device(device).map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Handle one command from the UI. Shared by the desktop and wasm pool loops:
-/// the exchange session, the pool, the registry, the device, and the state all
-/// live here, so pairing and re-identify can rebind what they replace.
+/// the exchange session, the pool, the registry, the vault, and the state all
+/// live here, so pairing, re-identify, and identity switches can rebind what
+/// they replace.
 async fn dispatch_command(
     cmd: UiCommand,
     pairing: &mut Option<PairingFlow>,
     pool: &mut ServerPool,
     registry: &mut ServerRegistry,
-    device: &mut Device,
+    vault: &mut IdentityVault,
     state: &mut Signal<AppState>,
 ) {
     match cmd {
         UiCommand::ReidentifyDevice => {
-            // A new device was imported: drop any pairing in flight (its session
-            // belongs to the old device) and rebuild every connection.
+            // A new vault was imported: drop any pairing in flight (its session
+            // belongs to the old identities) and rebuild every connection.
             *pairing = None;
             state.write().pairing = None;
-            if let Some((new_pool, new_device)) = reidentify(registry, state).await {
-                state.write().self_device_key = new_device.public_key().clone();
+            if let Some((new_pool, new_vault)) = reload_vault(registry, state).await {
+                state.write().self_device_key = new_vault.selected().public_key().clone();
                 *pool = new_pool;
-                *device = new_device;
+                *vault = new_vault;
             }
         }
+        UiCommand::SelectIdentity(index) => {
+            // Present a different identity: select, persist, and rebuild every
+            // connection so each server sees the new identity.
+            if !vault.select(index) {
+                return;
+            }
+            if let Err(e) = save_vault(vault) {
+                state.write().status = format!("identity switch failed to persist: {e}");
+                return;
+            }
+            if let Some(new_pool) = rebuild_pool(vault, registry, state).await {
+                *pool = new_pool;
+                state.write().status = "switched identity".into();
+            }
+        }
+        UiCommand::RemoveIdentity(index) => {
+            // Stop hosting a paired identity. The selection may shift; rebuild
+            // only when the presented identity changed.
+            let was_selected = vault.selected_index() == index;
+            if !vault.remove_paired(index) {
+                return;
+            }
+            if let Err(e) = save_vault(vault) {
+                state.write().status = format!("identity removal failed to persist: {e}");
+                return;
+            }
+            if was_selected {
+                if let Some(new_pool) = rebuild_pool(vault, registry, state).await {
+                    *pool = new_pool;
+                }
+            } else {
+                refresh_identities(vault, state);
+            }
+            state.write().status = "identity removed".into();
+        }
         UiCommand::UnpairDevice(target) => {
-            // Sign + record the un-pair on this device (advancing the head so a
-            // reconnect presents it — the on-reconnect fallback), persist it,
-            // then push it to the selected server for the live revocation.
-            let event = device.unpair(target.clone());
-            if let Err(e) = save_device(device) {
+            // Sign + record the un-pair on the presented identity (advancing
+            // the head so a reconnect presents it — the on-reconnect fallback),
+            // persist it, then push it to the selected server for the live
+            // revocation.
+            let event = vault.selected_mut().unpair(target.clone());
+            if let Err(e) = save_vault(vault) {
                 state.write().status = format!("un-pair failed to persist: {e}");
                 return;
             }
@@ -664,14 +804,20 @@ async fn dispatch_command(
                 "un-pair failed".into()
             };
         }
-        UiCommand::PairingStart(is_joiner) => pairing_start(is_joiner, pairing, device, state),
-        UiCommand::PairingSubmit(blob) => pairing_submit(&blob, pairing, device, state),
-        UiCommand::PairingProceed => pairing_proceed(pairing, device, state),
+        UiCommand::PairingStart(is_joiner) => {
+            pairing_start(is_joiner, pairing, vault, state);
+        }
+        UiCommand::PairingSubmit(blob) => {
+            pairing_submit(&blob, pairing, vault, pool, registry, state).await;
+        }
+        UiCommand::PairingProceed => {
+            pairing_proceed(pairing, vault, pool, registry, state).await;
+        }
         UiCommand::PairingCancel => {
             *pairing = None;
             state.write().pairing = None;
         }
-        cmd => handle_command(cmd, pool, registry, device, state).await,
+        cmd => handle_command(cmd, pool, registry, vault, state).await,
     }
 }
 
@@ -809,7 +955,7 @@ async fn handle_command(
     cmd: UiCommand,
     pool: &mut ServerPool,
     registry: &mut ServerRegistry,
-    device: &Device,
+    vault: &IdentityVault,
     state: &mut Signal<AppState>,
 ) {
     match cmd {
@@ -869,7 +1015,10 @@ async fn handle_command(
             let id = registry.add(name, address);
             let _ = save_registry(registry);
             let joined = pool
-                .connect_one(registry.get(id).expect("just-added entry"), device)
+                .connect_one(
+                    registry.get(id).expect("just-added entry"),
+                    vault.selected(),
+                )
                 .await;
             match joined {
                 Ok(()) => {
@@ -1023,9 +1172,11 @@ async fn handle_command(
             }
         }
         // Intercepted by the pool task's command loop, which must rebind the
-        // owned pool and device (this function only holds references). Reaching
+        // owned pool and vault (this function only holds references). Reaching
         // here means that dispatch was bypassed, so there is nothing to do.
-        UiCommand::ReidentifyDevice => {}
+        UiCommand::ReidentifyDevice
+        | UiCommand::SelectIdentity(_)
+        | UiCommand::RemoveIdentity(_) => {}
         // Intercepted by `dispatch_command`, which signs + records the un-pair
         // on the owned device (this function only holds a shared reference).
         // Reaching here means that dispatch was bypassed, so there is nothing
@@ -1052,7 +1203,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // (RefCell-based), and `spawn` runs the future on the current scope's
     // executor without a `Send` bound.
     spawn(async move {
-        let Some((mut pool, mut registry, mut device)) = bootstrap(&mut state).await else {
+        let Some((mut pool, mut registry, mut vault)) = bootstrap(&mut state).await else {
             return;
         };
         // The pairing wizard's exchange session, held across the UI's commands.
@@ -1062,7 +1213,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
                 ev = pool.next_event() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
-                    dispatch_command(cmd, &mut pairing, &mut pool, &mut registry, &mut device, &mut state).await;
+                    dispatch_command(cmd, &mut pairing, &mut pool, &mut registry, &mut vault, &mut state).await;
                 }
             }
         }
@@ -1081,7 +1232,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
     // dioxus's `spawn`: no `Send` bound; on wasm it runs on the single-thread
     // executor — the cross-target equivalent of `tokio::spawn`.
     spawn(async move {
-        let Some((mut pool, mut registry, mut device)) = bootstrap(&mut state).await else {
+        let Some((mut pool, mut registry, mut vault)) = bootstrap(&mut state).await else {
             return;
         };
         // The pairing wizard's exchange session, held across the UI's commands.
@@ -1093,7 +1244,7 @@ fn start_pool(cmd_rx: platform::CmdReceiver, state: Signal<AppState>) {
                 ev = pool.next_event().fuse() => route_event(ev, &mut state, &mut pool).await,
                 cmd = cmd_rx.next().fuse() => {
                     let Some(cmd) = cmd else { break };
-                    dispatch_command(cmd, &mut pairing, &mut pool, &mut registry, &mut device, &mut state).await;
+                    dispatch_command(cmd, &mut pairing, &mut pool, &mut registry, &mut vault, &mut state).await;
                 }
             }
         }
@@ -1170,6 +1321,20 @@ fn app() -> Element {
                 .collect()
         })
         .unwrap_or_default();
+    // Owned (index, label, selected, is_local) tuples for the identity picker,
+    // so the onclick handlers capture owned values (handlers must be 'static).
+    let identities: Vec<(usize, String, bool, bool)> = st
+        .identities
+        .iter()
+        .map(|s| {
+            let label = if s.is_local {
+                "This device".to_string()
+            } else {
+                format!("Paired \u{b7} {}", s.root_short)
+            };
+            (s.index, label, s.selected, s.is_local)
+        })
+        .collect();
     // The channel list splits into community channels and direct messages
     // (dms render below them), each labelled for rendering.
     let mut community: Vec<(ChannelId, String)> = Vec::new();
@@ -1527,8 +1692,8 @@ fn app() -> Element {
             if recovery_open() {
                 div { class: "modal-overlay",
                     div { class: "modal wide",
-                        p { class: "modal-title", "Device recovery" }
-                        p { class: "recovery-label", "Export this device as a recovery blob:" }
+                        p { class: "modal-title", "Identity recovery" }
+                        p { class: "recovery-label", "Export your identities as a recovery blob:" }
                         input {
                             class: "join-input",
                             "type": "password",
@@ -1562,7 +1727,7 @@ fn app() -> Element {
                                 value: "{recovery_out}",
                             }
                         }
-                        p { class: "recovery-label", "Import a device from a recovery blob:" }
+                        p { class: "recovery-label", "Import identities from a recovery blob:" }
                         textarea {
                             class: "recovery-blob",
                             rows: 4,
@@ -1586,7 +1751,7 @@ fn app() -> Element {
                                 onclick: move |_| {
                                     match import_recovery_blob(&recovery_in(), &recovery_pass_in()) {
                                         Ok(()) => {
-                                            // The device is saved; have the pool task
+                                            // The vault is saved; have the pool task
                                             // re-identify live (rebuild the connections)
                                             // instead of waiting for a reload.
                                             let tx = cmd_tx.read();
@@ -1729,6 +1894,47 @@ fn app() -> Element {
                 div { class: "modal-overlay",
                     div { class: "modal",
                         p { class: "modal-title", "Settings" }
+                        p { class: "recovery-label", "Identities" }
+                        p { class: "recovery-label",
+                            "One identity is presented at a time; switching reconnects every server as it."
+                        }
+                        for (index, label, selected, is_local) in &identities {
+                            div { class: "device-row",
+                                span { class: "device-key", "{label}" }
+                                if *selected {
+                                    span { class: "recovery-label", "presenting" }
+                                }
+                                if !*selected {
+                                    button {
+                                        class: "join",
+                                        onclick: {
+                                            let i = *index;
+                                            move |_| {
+                                                let tx = cmd_tx.read();
+                                                platform::send(&tx, UiCommand::SelectIdentity(i));
+                                            }
+                                        },
+                                        "Present"
+                                    }
+                                }
+                                if !*is_local {
+                                    button {
+                                        class: "cancel",
+                                        onclick: {
+                                            let i = *index;
+                                            move |_| {
+                                                let tx = cmd_tx.read();
+                                                platform::send(&tx, UiCommand::RemoveIdentity(i));
+                                            }
+                                        },
+                                        "Remove"
+                                    }
+                                }
+                            }
+                        }
+                        p { class: "recovery-label",
+                            "Removing stops hosting the identity here; it stays authorized on the server."
+                        }
                         p { class: "recovery-label", "Appearance" }
                         div { class: "theme-options",
                             for (value, label) in theme_options {
