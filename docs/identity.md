@@ -63,14 +63,21 @@ so a device cannot hide a revocation or slip in a conflicting event by omitting
 what the server already knows.
 
 **Identity is resolved from the presented chain.** A connecting device presents
-a chain, and the server resolves the user from that chain's root — never from
-the connecting device's own key association. A virtual device paired into
-several identities therefore presents one of them per connection and resolves
-to that identity, instead of being pinned to whatever user its key connected
-as before. The chain is folded against the resolved user's stored history
-(above), and the connecting device must be authorized in it. Every event is
-signature-checked, so a device cannot pull another user's devices into the
-chain — each user's history stays a single identity chain.
+a chain, and the server resolves the user from that chain's root: the user
+whose current root is the presented root. A virtual device paired into several
+identities therefore presents one of them per connection and resolves to that
+identity, instead of being pinned to whatever user its key connected as before.
+When the presented root is not yet any user's root, the connecting device's
+associated user is considered — but only if the chain contains the origin
+genesis of that user's stored history. That keeps an offline device resolving
+to the same user after its identity migrated its root (its stale chain still
+descends from that history), while a chain sharing only a fragment of the
+history — one naming the connecting device's own key as root — roots a
+separate identity instead of dragging the associated user's root along. The
+chain is folded against the resolved user's stored history (above), and the
+connecting device must be authorized in it. Every event is signature-checked,
+so a device cannot pull another user's devices into the chain — each user's
+history stays a single identity chain.
 
 ### Guarantees and their limits
 
@@ -139,12 +146,13 @@ revocation propagates, and a thief who learns the secret has everything.
   fold's storage.
 - **`server/src/keyserver.rs`:** the key-server silo — storage and projection
   around the fold. It keeps `pairing_chain` (the raw, append-only event log:
-  one row per event, content-addressed, deduplicated by `event_hash`, stored
-  as immutable blobs with a format version, never re-encoded), and the cached
-  projections: `users.root_device_key` (the folded root) and
-  `devices.user_id` (the authorized set), so validation and the admin
-  "pick a prior device" query do not re-fold on every connect. **The chain is
-  the source of truth; the projections are caches.** The silo is kept
+  one row per event, content-addressed, deduplicated per user by
+  (`user_id`, `event_hash`) so a genesis shared between identities lives in
+  each of their histories, stored as immutable blobs with a format version,
+  never re-encoded), and the cached projections: `users.root_device_key` (the
+  folded root) and `devices.user_id` (the authorized set), so validation and
+  the admin "pick a prior device" query do not re-fold on every connect. **The
+  chain is the source of truth; the projections are caches.** The silo is kept
   deliberately apart from the messaging data layer — it is the seam to cut
   when the key server is broken out into its own service.
 - **`client-lib`:** device setup and the pairing exchange. `setup_device`

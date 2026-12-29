@@ -108,10 +108,11 @@ server is broken out into its own service.
 
 The fold/validation itself lives in the pure `identity` crate; this module is
 the storage + projection layer wrapped around it: `pairing_chain` stores the
-raw append-only event log (content-addressed, deduplicated by `event_hash`,
-immutable blobs with a format version), and `users.root_device_key` /
-`devices.user_id` cache the folded projections so validation does not re-fold
-on every connect ([identity.md](identity.md)).
+raw append-only event log (content-addressed, deduplicated per user by
+`event_hash` — a genesis shared between identities lives in each of their
+histories — immutable blobs with a format version), and
+`users.root_device_key` / `devices.user_id` cache the folded projections so
+validation does not re-fold on every connect ([identity.md](identity.md)).
 
 ## Permissions and administration
 
