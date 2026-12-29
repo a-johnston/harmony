@@ -62,6 +62,13 @@ server folds the **union** of what it has stored and what a device presents,
 so a device cannot hide a revocation or slip in a conflicting event by omitting
 what the server already knows.
 
+**A chain cannot claim another user's devices.** A connecting device is
+resolved to a user and its chain folded against that user's stored history; a
+chain naming devices already owned by a *different* user is refused at the
+handshake. Without it, a device that connected as its own user and later paired
+would, on reconnecting with the merged chain, pull the other user's devices
+into its own — keeping each user's history a single identity chain.
+
 ### Guarantees and their limits
 
 Hash-chaining gives tamper *detection* with localization: a broken link
