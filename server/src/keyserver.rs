@@ -11,11 +11,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use sqlx::sqlite::{SqlitePool, SqliteTransaction};
 use sqlx::Row;
 
-use harmony_identity::{fold, ChainState, IdentityEvent};
+use harmony_identity::{fold, ChainState, DevicePublicKey, IdentityEvent};
 use harmony_protocol::UserId;
 
 /// Event format version recorded in `pairing_chain.version`.
@@ -28,25 +28,25 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Resolve a connecting device to its user by folding its presented identity
-/// chain, and reconcile the server's stored chain and projections with it.
-///
-/// The presented chain is folded by the `harmony-identity` kernel; the
-/// connecting device must be among the authorized (root-reachable) devices. The
-/// user is the one the presented chain's root already is — see
-/// `find_or_create_user` — or a newly created one rooted at the folded root.
-///
-/// Crucially, the authoritative state is the fold of the **union** of the
-/// server's stored history and the presented events, not the presented chain
-/// alone: a device cannot hide a revocation (or smuggle in a conflicting event)
-/// by omitting what the server already knows. New events are stored
-/// (deduplicated by hash) and the `devices.user_id` / `users.root_device_key`
-/// projections are refreshed.
-pub async fn authenticate_device(
+/// The outcome of resolving a presented identity: a known user with the
+/// reconciled state, or unknown. The server never creates a user implicitly —
+/// registration is explicit ([`register_identity`]) — so an unknown identity is
+/// reported to the client, not minted.
+pub enum Resolution {
+    Known(UserId, ChainState),
+    Unknown,
+}
+
+/// Fold the presented chain and resolve it to a known user, or report it
+/// unknown. The connecting device must be authorized in the presented chain;
+/// the user is the one the chain's root already is (see `resolve_user`). A
+/// known identity is reconciled against the stored history — the union fold is
+/// authoritative — and its genuinely-new events persisted.
+pub async fn resolve_identity(
     pool: &SqlitePool,
     public_key: &[u8],
     presented_chain: &[IdentityEvent],
-) -> Result<(UserId, ChainState)> {
+) -> Result<Resolution> {
     // Preliminary fold of just the presented chain: validates it and tells us
     // the root and the authorized set the connecting device is claiming.
     let presented_state = fold(presented_chain).context("fold presented identity chain")?;
@@ -54,21 +54,111 @@ pub async fn authenticate_device(
         bail!("connecting device is not authorized for this user");
     }
 
+    let mut tx = pool.begin().await?;
+    match resolve_user(&mut tx, &presented_state, public_key, presented_chain).await? {
+        Some(user_id) => {
+            let state =
+                reconcile(&mut tx, user_id, public_key, presented_chain, now_millis()).await?;
+            tx.commit().await?;
+            Ok(Resolution::Known(user_id, state))
+        }
+        None => Ok(Resolution::Unknown),
+    }
+}
+
+/// Explicitly register the presented identity: create the user rooted at the
+/// folded root — or, when the identity is already known (a concurrent
+/// registration won the race, or the chain resolves through the origin-gated
+/// fallback), resolve to the existing user. Idempotent with respect to the
+/// identity: the same identity never yields two users, whichever device's
+/// request is processed.
+pub async fn register_identity(
+    pool: &SqlitePool,
+    public_key: &[u8],
+    presented_chain: &[IdentityEvent],
+) -> Result<(UserId, ChainState)> {
+    let presented_state = fold(presented_chain).context("fold presented identity chain")?;
+    if !presented_state.authorized.contains(public_key) {
+        bail!("connecting device is not authorized for this user");
+    }
+
     let now = now_millis();
     let mut tx = pool.begin().await?;
+    // The identity may have been registered while the client was prompting.
+    if let Some(user_id) =
+        resolve_user(&mut tx, &presented_state, public_key, presented_chain).await?
+    {
+        let state = reconcile(&mut tx, user_id, public_key, presented_chain, now).await?;
+        tx.commit().await?;
+        return Ok((user_id, state));
+    }
+    let user_id = create_user(&mut tx, &presented_state, now).await?;
+    let state = reconcile(&mut tx, user_id, public_key, presented_chain, now).await?;
+    tx.commit().await?;
+    Ok((user_id, state))
+}
 
-    // Find the user for the presented identity: the user the chain's root
-    // already is, or a fresh one rooted at the folded root.
-    let (user_id, user_existed) =
-        find_or_create_user(&mut tx, &presented_state, public_key, presented_chain, now).await?;
+/// Discovery for an unknown presented identity: the device claims the other
+/// identities it hosts (their full chains). Each claim is folded — verifying
+/// the pairing signatures that anchor it — and kept when the connecting device
+/// is authorized in it, its root is a known user, and the server's stored
+/// history records no un-pair of the connecting device. Returns the surviving
+/// roots: minimally, no chains, no state, no user ids. A known member's
+/// current history is never sent to the joiner.
+pub async fn discover(
+    pool: &SqlitePool,
+    public_key: &[u8],
+    claims: &[Vec<IdentityEvent>],
+) -> Result<Vec<DevicePublicKey>> {
+    let mut known = Vec::new();
+    for claim in claims {
+        // An invalid claim — a broken structure, a signature that does not
+        // verify — is simply not confirmed.
+        let state = match fold(claim) {
+            Ok(state) => state,
+            Err(_) => continue,
+        };
+        if !state.authorized.contains(public_key) {
+            continue;
+        }
+        let mut tx = pool.begin().await?;
+        let user_id = match lookup_root_user(&mut tx, state.root.as_slice()).await? {
+            Some(user_id) => user_id,
+            None => continue, // the server does not know this identity
+        };
+        // The stored history is authoritative for revocations: a recorded
+        // un-pair of the connecting device excludes the identity even when the
+        // claim is stale. The absence of the pairing from the stored history is
+        // *not* an exclusion — the claim's own signatures prove it, and the
+        // anchor may never have synced the pairing to this server.
+        let stored = load_stored_events(&mut tx, user_id).await?;
+        let unpaired = stored.iter().any(|e| {
+            matches!(e, IdentityEvent::Unpair { target, .. } if target.as_slice() == public_key)
+        });
+        if unpaired {
+            continue;
+        }
+        known.push(state.root.clone());
+    }
+    Ok(known)
+}
 
-    // Load the stored history and fold the union of stored + presented events so
-    // the server's fuller knowledge wins over what a device chooses to present.
-    let stored = if user_existed {
-        load_stored_events(&mut tx, user_id).await?
-    } else {
-        Vec::new()
-    };
+/// Reconcile the presented chain against a user's stored history: fold the
+/// **union** of the two so the server's fuller knowledge wins over what a
+/// device chooses to present — a device cannot hide a revocation (or smuggle
+/// in a conflicting event) by omitting what the server already knows. Require
+/// the connecting device still authorized, persist the genuinely-new events
+/// (deduplicated by hash), and refresh the `devices.user_id` /
+/// `users.root_device_key` projections. Returns the folded state; the caller
+/// commits.
+async fn reconcile(
+    tx: &mut SqliteTransaction<'_>,
+    user_id: UserId,
+    public_key: &[u8],
+    presented_chain: &[IdentityEvent],
+    now: i64,
+) -> Result<ChainState> {
+    let stored = load_stored_events(tx, user_id).await?;
     let stored_hashes: HashSet<Vec<u8>> = stored.iter().map(|e| e.event_hash()).collect();
     let new_events: Vec<IdentityEvent> = presented_chain
         .iter()
@@ -88,7 +178,7 @@ pub async fn authenticate_device(
 
     // Persist the genuinely-new events.
     for event in &new_events {
-        store_event(&mut tx, user_id, event, now).await?;
+        store_event(tx, user_id, event, now).await?;
     }
 
     // Transfer commitments come from the presented chain's genesis events; a
@@ -118,7 +208,7 @@ pub async fn authenticate_device(
         .bind(user_id as i64)
         .bind(transfer_key)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
@@ -128,7 +218,7 @@ pub async fn authenticate_device(
     // projection matches the fold instead of drifting from it.
     let associated: Vec<Vec<u8>> = sqlx::query("SELECT public_key FROM devices WHERE user_id = ?")
         .bind(user_id as i64)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?
         .iter()
         .map(|row| row.get::<Vec<u8>, _>("public_key"))
@@ -137,7 +227,7 @@ pub async fn authenticate_device(
         if !state.authorized.contains(&key) {
             sqlx::query("UPDATE devices SET user_id = NULL WHERE public_key = ?")
                 .bind(&key)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
     }
@@ -146,15 +236,13 @@ pub async fn authenticate_device(
     sqlx::query("UPDATE users SET root_device_key = ? WHERE id = ?")
         .bind(state.root.as_slice())
         .bind(user_id as i64)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-    tx.commit().await?;
-    Ok((user_id, state))
+    Ok(state)
 }
 
-/// The user a presented identity belongs to, or a freshly created one rooted at
-/// the folded root. Returns `(user_id, existed)`.
+/// The user a presented identity resolves to, if any.
 ///
 /// Resolution is presented-chain-driven, in order:
 ///
@@ -172,25 +260,38 @@ pub async fn authenticate_device(
 ///    The origin requirement is what keeps a fragment of a foreign history — a
 ///    chain sharing only some devices — from resolving into the associated
 ///    user and dragging its root along.
-/// 3. Otherwise the chain roots a brand-new identity.
-async fn find_or_create_user(
+///
+/// Returns `None` when the identity is unknown — the caller decides whether to
+/// register it ([`register_identity`]) or report it ([`Resolution::Unknown`]).
+async fn resolve_user(
     tx: &mut SqliteTransaction<'_>,
     state: &ChainState,
     connecting: &[u8],
     presented: &[IdentityEvent],
-    now: i64,
-) -> Result<(UserId, bool)> {
+) -> Result<Option<UserId>> {
     // 1. The presented chain's root is some user's current root.
     if let Some(user_id) = lookup_root_user(tx, state.root.as_slice()).await? {
-        return Ok((user_id, true));
+        return Ok(Some(user_id));
     }
     // 2. The connecting device's user, for a chain that descends from them.
     if let Some(user_id) = lookup_device_user(tx, connecting).await? {
         if chain_descends_from_stored(tx, user_id, presented).await? {
-            return Ok((user_id, true));
+            return Ok(Some(user_id));
         }
     }
-    // 3. Brand-new chain: make sure the root device row exists, then create the user.
+    Ok(None)
+}
+
+/// Create the user rooted at the folded root. Idempotent with respect to the
+/// identity: a concurrent registration that won the race is resolved to rather
+/// than duplicated — the UNIQUE index on `root_device_key` makes the insert
+/// lose-able, and a lost insert re-resolves to the winner's user.
+async fn create_user(
+    tx: &mut SqliteTransaction<'_>,
+    state: &ChainState,
+    now: i64,
+) -> Result<UserId> {
+    // Make sure the root device row exists.
     sqlx::query("INSERT OR IGNORE INTO devices (public_key, registered_at) VALUES (?, ?)")
         .bind(state.root.as_slice())
         .bind(now)
@@ -205,12 +306,19 @@ async fn find_or_create_user(
         .await?
         .get("n");
 
-    let user_id = sqlx::query("INSERT INTO users (root_device_key, created_at) VALUES (?, ?)")
-        .bind(state.root.as_slice())
-        .bind(now)
-        .execute(&mut **tx)
-        .await?
-        .last_insert_rowid();
+    let inserted =
+        sqlx::query("INSERT OR IGNORE INTO users (root_device_key, created_at) VALUES (?, ?)")
+            .bind(state.root.as_slice())
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+    if inserted.rows_affected() == 0 {
+        // A concurrent registration created this user first; resolve to it.
+        return lookup_root_user(tx, state.root.as_slice())
+            .await?
+            .ok_or_else(|| anyhow!("the root user vanished after a registration conflict"));
+    }
+    let user_id = inserted.last_insert_rowid() as u64;
 
     let role = if existing_users == 0 {
         "admin"
@@ -242,7 +350,7 @@ async fn find_or_create_user(
         }
     }
 
-    Ok((user_id as u64, false))
+    Ok(user_id)
 }
 
 /// The user whose current root is this device — the canonical record of which
@@ -369,7 +477,7 @@ pub async fn apply_event(
     // Drop the user link of any device the fold no longer authorizes (the
     // un-paired device); keep its row — its committed transfer key is a
     // historical fact — but clear `user_id` so the projection matches the fold.
-    // This mirrors the reconciliation in `authenticate_device`.
+    // This mirrors the reconciliation in `reconcile`.
     let associated: Vec<Vec<u8>> = sqlx::query("SELECT public_key FROM devices WHERE user_id = ?")
         .bind(user_id as i64)
         .fetch_all(&mut *tx)
@@ -480,12 +588,28 @@ mod tests {
         (tmp, db.pool().clone())
     }
 
+    /// The full handshake semantics for the key-server tests: resolve the
+    /// presented identity, registering it when unknown. Mirrors what the
+    /// handshake and the client's explicit consent now do together; the
+    /// production path splits this into `resolve_identity` and
+    /// `register_identity`.
+    async fn authenticate(
+        pool: &SqlitePool,
+        public_key: &[u8],
+        chain: &[IdentityEvent],
+    ) -> Result<(UserId, ChainState)> {
+        match resolve_identity(pool, public_key, chain).await? {
+            Resolution::Known(user_id, state) => Ok((user_id, state)),
+            Resolution::Unknown => register_identity(pool, public_key, chain).await,
+        }
+    }
+
     #[tokio::test]
     async fn a_new_device_registers_and_creates_a_user() {
         let (_tmp, pool) = test_pool().await;
         let d1 = Device::new();
 
-        let (user_id, state) = authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+        let (user_id, state) = authenticate(&pool, &d1.public, &[genesis(&d1)])
             .await
             .unwrap();
 
@@ -508,7 +632,7 @@ mod tests {
         let d1 = Device::new();
         let d2 = Device::new();
 
-        let (user1, _) = authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+        let (user1, _) = authenticate(&pool, &d1.public, &[genesis(&d1)])
             .await
             .unwrap();
 
@@ -516,9 +640,7 @@ mod tests {
         let g2 = genesis(&d2);
         let pair = pairing(&d1, &d2, &d1, &g1.event_hash(), &g2.event_hash());
         let chain = vec![g1, g2, pair];
-        let (user2, state) = authenticate_device(&pool, &d2.public, &chain)
-            .await
-            .unwrap();
+        let (user2, state) = authenticate(&pool, &d2.public, &chain).await.unwrap();
 
         assert_eq!(user1, user2, "d2 joins d1's user");
         assert_eq!(state.root, d1.public);
@@ -533,20 +655,18 @@ mod tests {
         let d2 = Device::new();
 
         // d1 registers, pairs d2, then un-pairs d2 — all accepted and stored.
-        authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+        authenticate(&pool, &d1.public, &[genesis(&d1)])
             .await
             .unwrap();
         let g1 = genesis(&d1);
         let g2 = genesis(&d2);
         let pair = pairing(&d1, &d2, &d1, &g1.event_hash(), &g2.event_hash());
         let chain_ab = vec![g1.clone(), g2.clone(), pair.clone()];
-        authenticate_device(&pool, &d2.public, &chain_ab)
-            .await
-            .unwrap();
+        authenticate(&pool, &d2.public, &chain_ab).await.unwrap();
 
         let unpair_evt = unpair(&d1, &d2, &pair.event_hash());
         let chain_unpaired = vec![g1.clone(), g2.clone(), pair.clone(), unpair_evt.clone()];
-        let (_, state) = authenticate_device(&pool, &d1.public, &chain_unpaired)
+        let (_, state) = authenticate(&pool, &d1.public, &chain_unpaired)
             .await
             .unwrap();
         assert!(!state.authorized.contains(&d2.public), "d2 is un-paired");
@@ -554,7 +674,7 @@ mod tests {
         // d2 reconnects with the chain WITHOUT the un-pair, hoping the server
         // only sees what it is shown. The server's stored history is
         // authoritative, so d2 is rejected.
-        let err = authenticate_device(&pool, &d2.public, &chain_ab)
+        let err = authenticate(&pool, &d2.public, &chain_ab)
             .await
             .unwrap_err();
         assert!(
@@ -570,12 +690,12 @@ mod tests {
         let stranger = Device::new();
 
         // d1 registers alone.
-        authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+        authenticate(&pool, &d1.public, &[genesis(&d1)])
             .await
             .unwrap();
 
         // The stranger presents d1's genesis but is not in it: not authorized.
-        let err = authenticate_device(&pool, &stranger.public, &[genesis(&d1)])
+        let err = authenticate(&pool, &stranger.public, &[genesis(&d1)])
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not authorized"));
@@ -592,7 +712,7 @@ mod tests {
 
         // The bootstrap admin is never pending.
         let d1 = Device::new();
-        let (admin_id, _) = authenticate_device(&pool, &d1.public, &[genesis(&d1)])
+        let (admin_id, _) = authenticate(&pool, &d1.public, &[genesis(&d1)])
             .await
             .unwrap();
         let pending: i64 = sqlx::query("SELECT COUNT(*) AS n FROM pending_users")
@@ -604,7 +724,7 @@ mod tests {
 
         // A second, unrelated user arrives while the waiting room is on: held.
         let d2 = Device::new();
-        let (user2, _) = authenticate_device(&pool, &d2.public, &[genesis(&d2)])
+        let (user2, _) = authenticate(&pool, &d2.public, &[genesis(&d2)])
             .await
             .unwrap();
         assert_ne!(user2, admin_id);

@@ -461,7 +461,7 @@ async fn handshake(
     };
 
     // ---- IdentityChain: the device presents its authorization history ----
-    let chain = loop {
+    let mut presented = loop {
         match stream.next().await {
             Some(Ok(Message::Binary(bytes))) => {
                 match decode(&bytes).context("decode identity chain frame")? {
@@ -478,15 +478,105 @@ async fn handshake(
         }
     };
 
-    // ---- fold the chain and resolve the user (key-server silo) ----
-    // A validation failure is reported like the other handshake failures (a
-    // correlated Error frame), not just a closed socket.
-    let (user_id, identity) =
-        match crate::keyserver::authenticate_device(state.db.pool(), &public_key, &chain).await {
+    // ---- resolve the presented identity, negotiating an unknown one ----
+    // A known identity resolves straight through. An unknown one is *not*
+    // created implicitly: the server reports it, and the client either
+    // registers the presented identity, discovers which of its other identities
+    // the server already knows, or re-presents a different chain. A validation
+    // failure is reported like the other handshake failures (a correlated Error
+    // frame), not just a closed socket.
+    loop {
+        let resolution = match crate::keyserver::resolve_identity(
+            state.db.pool(),
+            &public_key,
+            &presented,
+        )
+        .await
+        {
             Ok(resolved) => resolved,
             Err(e) => return Err(fail_handshake(sink, format!("identity rejected: {e}")).await),
         };
-    Ok((user_id, public_key, identity))
+        match resolution {
+            crate::keyserver::Resolution::Known(user_id, identity) => {
+                return Ok((user_id, public_key, identity));
+            }
+            crate::keyserver::Resolution::Unknown => {
+                sink.send(bin(&Frame::IdentityUnknown)).await?;
+                // The client decides: discover, register, re-present, or leave.
+                loop {
+                    let frame = next_negotiation_frame(stream).await?;
+                    match frame {
+                        Frame::DiscoverIdentities { claims } => {
+                            let known = match crate::keyserver::discover(
+                                state.db.pool(),
+                                &public_key,
+                                &claims,
+                            )
+                            .await
+                            {
+                                Ok(known) => known,
+                                Err(e) => {
+                                    return Err(fail_handshake(
+                                        sink,
+                                        format!("identity rejected: {e}"),
+                                    )
+                                    .await)
+                                }
+                            };
+                            sink.send(bin(&Frame::DiscoveryResult { known })).await?;
+                        }
+                        Frame::RegisterIdentity => {
+                            let (user_id, identity) = match crate::keyserver::register_identity(
+                                state.db.pool(),
+                                &public_key,
+                                &presented,
+                            )
+                            .await
+                            {
+                                Ok(resolved) => resolved,
+                                Err(e) => {
+                                    return Err(fail_handshake(
+                                        sink,
+                                        format!("identity rejected: {e}"),
+                                    )
+                                    .await)
+                                }
+                            };
+                            return Ok((user_id, public_key, identity));
+                        }
+                        Frame::IdentityChain { events } => {
+                            presented = events;
+                            break; // re-resolve the new chain in the outer loop
+                        }
+                        other => {
+                            return Err(fail_handshake(
+                                sink,
+                                format!("unexpected frame during identity negotiation: {other:?}"),
+                            )
+                            .await)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Read the next frame during the identity negotiation, skipping ping/pong/text.
+/// A closed stream ends the negotiation — the client may have walked away from
+/// the prompt.
+async fn next_negotiation_frame(stream: &mut Stream) -> Result<Frame> {
+    loop {
+        match stream.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                return decode(&bytes).context("decode negotiation frame");
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => {
+                return Err(anyhow!("connection closed during identity negotiation"))
+            }
+        }
+    }
 }
 
 /// Send a connection-level handshake error and build the matching `Err`. The

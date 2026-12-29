@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS users (
     created_at       INTEGER NOT NULL
 );
 
+-- One user per identity root: two devices registering the same identity
+-- concurrently resolve to one user (idempotent registration). Local databases
+-- that predate this index must be recreated.
+CREATE UNIQUE INDEX IF NOT EXISTS users_root_device_key_unique
+    ON users (root_device_key);
+
 -- pairing_chain: the raw, append-only event log of a user's device
 -- authorization — the source of truth. One row per content-addressed event
 -- (genesis, pairing merge-commit, un-pair, root-transfer), stored as its
