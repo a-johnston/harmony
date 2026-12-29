@@ -15,6 +15,7 @@ use harmony_client_net::{
 };
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::Row;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
@@ -132,6 +133,82 @@ async fn a_paired_joiner_connects_as_the_anchor_s_user() -> Result<()> {
         joiner_client.user_id(),
         anchor_user,
         "the paired joiner must resolve to the anchor's user"
+    );
+    Ok(())
+}
+
+/// A device that already connected as its own user and then pairs must not, on
+/// reconnecting with the merged chain, drag the anchor's device into its own
+/// user.
+///
+/// Regression test for the identity hijack: the server pinned the reconnecting
+/// device to its own user (its key was already associated), then folded and
+/// stored the anchor's chain under it and re-associated the anchor's device to
+/// the joiner's user. The anchor's device must stay the anchor's.
+#[tokio::test]
+async fn pairing_a_device_that_already_connected_does_not_hijack_the_anchor() -> Result<()> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Db::from_options(
+        SqliteConnectOptions::new()
+            .filename(tmp.path().join("test.db"))
+            .create_if_missing(true),
+    )
+    .await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let state = AppState::new(db.clone(), 256);
+    tokio::spawn(harmony_server::serve(listener, state));
+
+    let anchor = setup_device(b"anchor secret");
+    let mut joiner = setup_device(b"joiner secret");
+
+    // Both connect before pairing, so each becomes its own user.
+    let anchor_user = timeout(STEP, DesktopConnection::connect(addr, anchor.clone()))
+        .await
+        .expect("anchor connect timed out")?
+        .user_id();
+    let joiner_user = timeout(STEP, DesktopConnection::connect(addr, joiner.clone()))
+        .await
+        .expect("joiner connect timed out")?
+        .user_id();
+    assert_ne!(
+        anchor_user, joiner_user,
+        "each device is its own user before pairing"
+    );
+
+    // Pair, then the joiner adopts the merged chain — what it presents on
+    // reconnect.
+    let merged_joiner = {
+        let mut a = PairingSession::anchor(anchor.clone(), RootChoice::Anchor);
+        let mut j = PairingSession::joiner(joiner.clone());
+        let offer = j.create_offer().expect("offer");
+        a.process_offer(&offer).expect("process offer");
+        let accept = a.create_accept().expect("accept");
+        j.process_accept(&accept).expect("process accept");
+        let confirm = j.create_confirm().expect("confirm");
+        a.process_confirm(&confirm).expect("process confirm");
+        j.merged_chain().expect("joiner merged chain")
+    };
+    joiner.set_presentation_chain(merged_joiner);
+
+    // The joiner reconnects presenting the merged chain. Whether that is
+    // rejected or accepted, the anchor's device must not move.
+    let _ = timeout(STEP, DesktopConnection::connect(addr, joiner))
+        .await
+        .expect("joiner reconnect timed out");
+
+    // The invariant: the anchor's device is still associated with the anchor's
+    // user — pairing an already-connected device must not drag it into the
+    // joiner's user.
+    let anchor_owner: Option<i64> = sqlx::query("SELECT user_id FROM devices WHERE public_key = ?")
+        .bind(anchor.public_key().as_slice())
+        .fetch_one(db.pool())
+        .await?
+        .get("user_id");
+    assert_eq!(
+        anchor_owner,
+        Some(anchor_user as i64),
+        "the anchor's device must stay the anchor's user"
     );
     Ok(())
 }
