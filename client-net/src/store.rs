@@ -1,10 +1,15 @@
-//! Client-side persistence: the device identity and the joined-server registry.
+//! Client-side persistence: the identities a device hosts, and the
+//! joined-server registry.
 //!
-//! Both are state the client must keep across restarts, and both are stored the
+//! The identity vault ([`load_vault`]) is the primary store: every identity
+//! the device hosts, and which one it presents. The single-device store
+//! ([`load_device`]) is its predecessor — a store with only a device
+//! migrates into a one-identity vault on first vault load. All are stored the
 //! same way: the desktop transport keeps them as files under the user's home
-//! (`~/.harmony/device.bin`, `~/.harmony/servers.bin`); the web transport keeps
-//! them in `localStorage` (base64-encoded — localStorage is string-keyed), under
-//! `harmony-device` and `harmony-servers`.
+//! (`~/.harmony/vault.bin`, `~/.harmony/device.bin`, `~/.harmony/servers.bin`);
+//! the web transport keeps them in `localStorage` (base64-encoded —
+//! localStorage is string-keyed), under `harmony-vault`, `harmony-device`,
+//! and `harmony-servers`.
 //!
 //! The device store holds raw key material (signing and transfer seeds, the DM
 //! secret), so it is the client's most sensitive stored data. Neither store is
@@ -17,7 +22,7 @@
 //! no secrets — only server names and addresses.
 
 use anyhow::Result;
-use harmony_client_lib::{setup_device, Device};
+use harmony_client_lib::{setup_device, Device, IdentityVault};
 
 use crate::registry::ServerRegistry;
 use crate::settings::Settings;
@@ -25,6 +30,7 @@ use crate::settings::Settings;
 /// Storage item names. On desktop an item `name` is the file
 /// `~/.harmony/{name}.bin`; on web it is the `localStorage` key `harmony-{name}`.
 const DEVICE_ITEM: &str = "device";
+const VAULT_ITEM: &str = "vault";
 const REGISTRY_ITEM: &str = "servers";
 const SETTINGS_ITEM: &str = "settings";
 
@@ -51,6 +57,40 @@ pub fn load_or_create_device(secret: &[u8]) -> Result<Device> {
     let device = setup_device(secret);
     save_device(&device)?;
     Ok(device)
+}
+
+/// Load the persisted identity vault, if one exists.
+pub fn load_vault() -> Result<Option<IdentityVault>> {
+    platform::load_bytes(VAULT_ITEM)?
+        .map(|bytes| IdentityVault::from_bytes(&bytes))
+        .transpose()
+}
+
+/// Persist the identity vault so the next launch reuses the same identities
+/// and selection.
+pub fn save_vault(vault: &IdentityVault) -> Result<()> {
+    platform::save_bytes(VAULT_ITEM, &vault.to_bytes())
+}
+
+/// Load the persisted identity vault, or create a fresh one from `secret` and
+/// persist it.
+///
+/// A store that predates the vault — a single device, no vault — migrates:
+/// the device becomes the vault's one local identity, presented. The old
+/// device item is left in place (inert once the vault is the store the app
+/// reads); nothing is deleted from under the user.
+pub fn load_or_create_vault(secret: &[u8]) -> Result<IdentityVault> {
+    if let Some(vault) = load_vault()? {
+        return Ok(vault);
+    }
+    if let Some(device) = load_device()? {
+        let vault = IdentityVault::new_local(device);
+        save_vault(&vault)?;
+        return Ok(vault);
+    }
+    let vault = IdentityVault::new_local(setup_device(secret));
+    save_vault(&vault)?;
+    Ok(vault)
 }
 
 /// Load the persisted joined-server registry, or an empty one if nothing has

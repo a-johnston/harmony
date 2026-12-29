@@ -88,8 +88,8 @@ pub use pool::ServerPool;
 pub use registry::{JoinedServer, ServerEntryId, ServerRegistry};
 pub use settings::{Settings, Theme};
 pub use store::{
-    load_device, load_or_create_device, load_registry, load_settings, save_device, save_registry,
-    save_settings,
+    load_device, load_or_create_device, load_or_create_vault, load_registry, load_settings,
+    load_vault, save_device, save_registry, save_settings, save_vault,
 };
 #[cfg(feature = "desktop")]
 pub use voice::DesktopVoiceBackend;
