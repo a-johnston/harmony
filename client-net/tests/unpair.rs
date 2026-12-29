@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use harmony_client_lib::{setup_device, PairingSession, RootChoice};
-use harmony_client_net::DesktopConnection;
+mod common;
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::Row;
@@ -48,10 +48,10 @@ async fn unpair_push_revokes_and_kicks_the_joiner() -> Result<()> {
     let joiner_key = joiner.public_key().clone();
 
     // The anchor connects first (its own chain) and becomes user 1.
-    let anchor_conn = timeout(STEP, DesktopConnection::connect(addr, anchor.clone()))
+    let anchor_conn = timeout(STEP, common::connect(addr, anchor.clone()))
         .await
         .expect("anchor connect timed out")?;
-    let anchor_user = anchor_conn.user_id();
+    let anchor_user = anchor_conn.user_id().unwrap();
 
     // Pair the two devices by moving the blobs between sessions.
     let (merged_anchor, merged_joiner) = {
@@ -74,11 +74,11 @@ async fn unpair_push_revokes_and_kicks_the_joiner() -> Result<()> {
     // connection: the server tracks each device as its own signal slot.
     let mut joiner = joiner;
     joiner.set_presentation_chain(merged_joiner);
-    let joiner_conn = timeout(STEP, DesktopConnection::connect(addr, joiner))
+    let joiner_conn = timeout(STEP, common::connect(addr, joiner))
         .await
         .expect("joiner connect timed out")?;
     assert_eq!(
-        joiner_conn.user_id(),
+        joiner_conn.user_id().unwrap(),
         anchor_user,
         "the paired joiner resolves to the anchor's user"
     );

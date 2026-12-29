@@ -77,8 +77,12 @@ mod desktop {
                 .await
                 .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
             // Publish the device's DM key so peers can encrypt DMs to this
-            // user; best-effort — a DM send surfaces it if it stuck.
-            let _ = conn.publish_dm_key().await;
+            // user; best-effort — a DM send surfaces it if it stuck. Skipped
+            // while the identity is unknown (there is no user to bind the key
+            // to yet); the join prompt's registration is what publishes it.
+            if !conn.is_identity_unknown() {
+                let _ = conn.publish_dm_key().await;
+            }
             let id = srv.id;
             if let Some(mut events) = conn.take_event_stream() {
                 let tx = self.event_tx.clone();
@@ -117,7 +121,7 @@ mod desktop {
 
         /// The user id server `id` assigned this device, if connected.
         pub fn user_id(&self, id: ServerEntryId) -> Option<UserId> {
-            self.conns.get(&id).map(|c| c.user_id())
+            self.conns.get(&id).and_then(|c| c.user_id())
         }
 
         /// The ids of the connected servers.
@@ -137,7 +141,7 @@ mod desktop {
             let self_id = self
                 .conns
                 .get(&sid)
-                .map(|c| c.user_id())
+                .and_then(|c| c.user_id())
                 .ok_or_else(|| anyhow!("no connection for server {sid}"))?;
             let handle = self
                 .conns
@@ -279,8 +283,12 @@ mod wasm {
                 .await
                 .with_context(|| format!("connect to server {} at {}", srv.id, srv.address))?;
             // Publish the device's DM key so peers can encrypt DMs to this
-            // user; best-effort — a DM send surfaces it if it stuck.
-            let _ = conn.publish_dm_key().await;
+            // user; best-effort — a DM send surfaces it if it stuck. Skipped
+            // while the identity is unknown (there is no user to bind the key
+            // to yet); the join prompt's registration is what publishes it.
+            if !conn.is_identity_unknown() {
+                let _ = conn.publish_dm_key().await;
+            }
             let id = srv.id;
             if let Some(mut events) = conn.take_event_stream() {
                 let tx = self.event_tx.clone();
@@ -317,7 +325,7 @@ mod wasm {
 
         /// The user id server `id` assigned this device, if connected.
         pub fn user_id(&self, id: ServerEntryId) -> Option<UserId> {
-            self.conns.get(&id).map(|c| c.user_id())
+            self.conns.get(&id).and_then(|c| c.user_id())
         }
 
         /// The ids of the connected servers.
@@ -337,7 +345,7 @@ mod wasm {
             let self_id = self
                 .conns
                 .get(&sid)
-                .map(|c| c.user_id())
+                .and_then(|c| c.user_id())
                 .ok_or_else(|| anyhow!("no connection for server {sid}"))?;
             let handle = self
                 .conns

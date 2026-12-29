@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use harmony_client_lib::{setup_device, ConnectionEvent};
-use harmony_client_net::DesktopConnection;
+mod common;
 use harmony_protocol::ChannelKind;
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -36,10 +36,14 @@ async fn a_client_connects_lists_creates_and_sends_over_a_live_server() -> Resul
 
     // Connect a client with a fresh device; connect completes the handshake.
     let device = setup_device(b"a client-net e2e secret");
-    let mut client = timeout(STEP, DesktopConnection::connect(addr, device))
+    let mut client = timeout(STEP, common::connect(addr, device))
         .await
         .expect("connect timed out")?;
-    assert_ne!(client.user_id(), 0, "the server assigned a user id");
+    assert_ne!(
+        client.user_id().unwrap(),
+        0,
+        "the server assigned a user id"
+    );
 
     // The reconnect summary arrives right after the handshake; a fresh server
     // has no channels yet.
@@ -83,7 +87,7 @@ async fn a_client_connects_lists_creates_and_sends_over_a_live_server() -> Resul
         .expect("fetch_history timed out")?;
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].content, "hello from the client");
-    assert_eq!(history[0].author, client.user_id());
+    assert_eq!(history[0].author, client.user_id().unwrap());
 
     Ok(())
 }
@@ -113,7 +117,7 @@ async fn turn_servers_configured_on_the_server_are_pushed_to_clients() -> Result
     tokio::spawn(harmony_server::serve(listener, state));
 
     let device = setup_device(b"a turn config e2e secret");
-    let mut client = timeout(STEP, DesktopConnection::connect(addr, device))
+    let mut client = timeout(STEP, common::connect(addr, device))
         .await
         .expect("connect timed out")?;
 

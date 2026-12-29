@@ -15,8 +15,8 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use harmony_client_lib::{Connection, ConnectionEvent, Device, IdentityInfo};
 use harmony_protocol::{
-    decode, encode, Change, ChannelId, ChannelInfo, IdentityEvent, Message, PositionSeq, RequestId,
-    RevisionSeq, SignalPayload, UserId,
+    decode, encode, Change, ChannelId, ChannelInfo, DevicePublicKey, IdentityEvent, Message,
+    PositionSeq, RequestId, RevisionSeq, SignalPayload, UserId,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
@@ -107,6 +107,22 @@ enum Command {
     VoiceLeave {
         channel_id: ChannelId,
     },
+    /// An identity-negotiation step (register / discover / present); the
+    /// handshake outcome event goes back through `reply`.
+    Negotiate {
+        action: NegotiateAction,
+        reply: oneshot::Sender<ConnectionEvent>,
+    },
+}
+
+/// An identity-negotiation step, in answer to the server's `IdentityUnknown`.
+enum NegotiateAction {
+    /// Register the presented identity (the user's consent to join).
+    Register,
+    /// Claim the device's other identities for discovery.
+    Discover(Vec<Vec<IdentityEvent>>),
+    /// Re-present a different identity chain (switch).
+    Present(Vec<IdentityEvent>),
 }
 
 /// A cheap, cloneable handle for firing voice signals from the voice
@@ -138,11 +154,26 @@ impl VoiceSignalHandle {
 /// Build one with [`DesktopConnection::connect`], which completes the
 /// device-key auth handshake. Issue RPCs afterwards (each returns the server's
 /// correlated response) and read server-pushed events with [`next_event`].
+/// The identity state of a connection: confirmed by the server, or reported
+/// unknown and still negotiating.
+#[derive(Debug, Clone)]
+pub enum IdentityState {
+    /// The server confirmed the identity during the handshake.
+    Connected {
+        user_id: UserId,
+        identity: IdentityInfo,
+    },
+    /// The server reported the presented identity unknown; the connection is
+    /// negotiating (register / discover / present). The user's confirmation
+    /// drives the resolution.
+    Unknown,
+}
+
 pub struct DesktopConnection {
     cmd_tx: mpsc::UnboundedSender<Command>,
     event_rx: Option<mpsc::Receiver<ConnectionEvent>>,
-    user_id: UserId,
-    identity: IdentityInfo,
+    /// The identity state: confirmed, or unknown and negotiating.
+    identity: IdentityState,
     /// Peer DM public keys fetched for `send_dm`, by user id. Caching keeps the
     /// key out of the front end's hands and avoids a refetch on every message.
     dm_keys: Mutex<HashMap<UserId, Vec<u8>>>,
@@ -151,9 +182,11 @@ pub struct DesktopConnection {
 impl DesktopConnection {
     /// Connect to the server at `addr` and run the handshake for `device`.
     ///
-    /// Returns once the server confirms the identity (`AuthOk` +
-    /// `IdentityState`); the client is then ready for RPCs. `device` is moved
-    /// into the connection's I/O task.
+    /// Returns once the handshake resolves: the identity is either confirmed
+    /// (`AuthOk` + `IdentityState`, the client ready for RPCs) or reported
+    /// unknown (`is_identity_unknown` — the caller drives the negotiation via
+    /// [`register_identity`](Self::register_identity) and friends). `device` is
+    /// moved into the connection's I/O task.
     pub async fn connect(addr: SocketAddr, device: Device) -> Result<Self> {
         let (ws, _) = connect_async(format!("ws://{addr}"))
             .await
@@ -169,6 +202,8 @@ impl DesktopConnection {
 
         // Correlated responses awaiting delivery: request id -> reply channel.
         let mut pending: HashMap<RequestId, oneshot::Sender<ConnectionEvent>> = HashMap::new();
+        // A negotiation outcome awaiting delivery (armed by Command::Negotiate).
+        let mut pending_negotiation: Option<oneshot::Sender<ConnectionEvent>> = None;
 
         tokio::spawn(async move {
             // The Connection borrows the device, so both live in this task.
@@ -199,6 +234,22 @@ impl DesktopConnection {
                             }
                         }
                         for event in update.events {
+                            // A negotiation outcome goes back to the pending
+                            // negotiation, if one is armed.
+                            if pending_negotiation.is_some()
+                                && matches!(
+                                    event,
+                                    ConnectionEvent::Connected { .. }
+                                        | ConnectionEvent::IdentityUnknown
+                                        | ConnectionEvent::DiscoveryResult { .. }
+                                        | ConnectionEvent::Failed { .. }
+                                )
+                            {
+                                if let Some(reply) = pending_negotiation.take() {
+                                    let _ = reply.send(event);
+                                    continue;
+                                }
+                            }
                             // A correlated response goes back to the RPC that
                             // issued it; anything else is a server push.
                             if let Some(request_id) = correlated_request_id(&event) {
@@ -294,6 +345,17 @@ impl DesktopConnection {
                             Command::VoiceLeave { channel_id } => {
                                 (vec![connection.voice_leave(channel_id)], None)
                             }
+                            Command::Negotiate { action, reply } => {
+                                let update = match action {
+                                    NegotiateAction::Register => connection.register_identity(),
+                                    NegotiateAction::Discover(claims) => {
+                                        connection.discover_identities(claims)
+                                    }
+                                    NegotiateAction::Present(chain) => connection.present(chain),
+                                };
+                                pending_negotiation = Some(reply);
+                                (update.outgoing, None)
+                            }
                         };
                         for frame in &frames {
                             if sink
@@ -314,12 +376,15 @@ impl DesktopConnection {
             }
         });
 
-        // Wait for the handshake to complete before handing the client back.
-        let (user_id, identity) = loop {
+        // Wait for the handshake to resolve before handing the client back: the
+        // identity is either confirmed, or reported unknown (the caller drives
+        // the negotiation — see `register_identity` and friends).
+        let identity_state = loop {
             match event_rx.recv().await {
                 Some(ConnectionEvent::Connected { user_id, identity }) => {
-                    break (user_id, identity)
+                    break IdentityState::Connected { user_id, identity }
                 }
+                Some(ConnectionEvent::IdentityUnknown) => break IdentityState::Unknown,
                 Some(ConnectionEvent::Failed { message }) => {
                     return Err(anyhow!("handshake failed: {message}"))
                 }
@@ -331,20 +396,31 @@ impl DesktopConnection {
         Ok(Self {
             cmd_tx,
             event_rx: Some(event_rx),
-            user_id,
-            identity,
+            identity: identity_state,
             dm_keys: Mutex::new(HashMap::new()),
         })
     }
 
-    /// The user id the server assigned during the handshake.
-    pub fn user_id(&self) -> UserId {
-        self.user_id
+    /// The user id the server assigned, once the identity is confirmed.
+    pub fn user_id(&self) -> Option<UserId> {
+        match &self.identity {
+            IdentityState::Connected { user_id, .. } => Some(*user_id),
+            IdentityState::Unknown => None,
+        }
     }
 
-    /// The identity the server confirmed during the handshake.
-    pub fn identity(&self) -> &IdentityInfo {
-        &self.identity
+    /// The identity the server confirmed, once the identity is confirmed.
+    pub fn identity(&self) -> Option<&IdentityInfo> {
+        match &self.identity {
+            IdentityState::Connected { identity, .. } => Some(identity),
+            IdentityState::Unknown => None,
+        }
+    }
+
+    /// Whether the server reported the presented identity unknown and the
+    /// connection is still negotiating.
+    pub fn is_identity_unknown(&self) -> bool {
+        matches!(self.identity, IdentityState::Unknown)
     }
 
     /// Read the next server-pushed event: new/edited/deleted messages, voice
@@ -363,6 +439,72 @@ impl DesktopConnection {
     /// this, [`next_event`](Self::next_event) reports the stream as taken.
     pub fn take_event_stream(&mut self) -> Option<mpsc::Receiver<ConnectionEvent>> {
         self.event_rx.take()
+    }
+
+    /// Register the presented identity explicitly — the user's consent to join
+    /// this server — and wait for the server to confirm. Resolves once the
+    /// handshake completes; the identity becomes connected.
+    pub async fn register_identity(&mut self) -> Result<(UserId, IdentityInfo)> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::Negotiate {
+                action: NegotiateAction::Register,
+                reply,
+            })
+            .map_err(|_| anyhow!("connection closed"))?;
+        match rx.await.map_err(|_| anyhow!("connection closed"))? {
+            ConnectionEvent::Connected { user_id, identity } => {
+                self.identity = IdentityState::Connected {
+                    user_id,
+                    identity: identity.clone(),
+                };
+                Ok((user_id, identity))
+            }
+            other => Err(anyhow!("unexpected negotiation response: {other:?}")),
+        }
+    }
+
+    /// Claim the device's other identities for discovery and wait for the
+    /// server's answer: the roots it knows and that remain validly paired.
+    pub async fn discover_identities(
+        &mut self,
+        claims: Vec<Vec<IdentityEvent>>,
+    ) -> Result<Vec<DevicePublicKey>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::Negotiate {
+                action: NegotiateAction::Discover(claims),
+                reply,
+            })
+            .map_err(|_| anyhow!("connection closed"))?;
+        match rx.await.map_err(|_| anyhow!("connection closed"))? {
+            ConnectionEvent::DiscoveryResult { known } => Ok(known),
+            other => Err(anyhow!("unexpected negotiation response: {other:?}")),
+        }
+    }
+
+    /// Re-present a different identity chain (switch to an identity the server
+    /// knows) and wait for the outcome: `true` if connected, `false` if the
+    /// server still reports it unknown.
+    pub async fn present(&mut self, chain: Vec<IdentityEvent>) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::Negotiate {
+                action: NegotiateAction::Present(chain),
+                reply,
+            })
+            .map_err(|_| anyhow!("connection closed"))?;
+        match rx.await.map_err(|_| anyhow!("connection closed"))? {
+            ConnectionEvent::Connected { user_id, identity } => {
+                self.identity = IdentityState::Connected {
+                    user_id,
+                    identity: identity.clone(),
+                };
+                Ok(true)
+            }
+            ConnectionEvent::IdentityUnknown => Ok(false),
+            other => Err(anyhow!("unexpected negotiation response: {other:?}")),
+        }
     }
 
     /// Issue a correlated RPC and wait for the server's response event.

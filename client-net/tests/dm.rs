@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use harmony_client_lib::{dm_aad, setup_device, ConnectionEvent, DmKeyAgreement, DM_NONCE_LEN};
-use harmony_client_net::DesktopConnection;
+mod common;
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
 use tokio::net::TcpListener;
@@ -35,20 +35,14 @@ async fn a_dm_is_encrypted_at_rest_and_read_by_the_recipient() -> Result<()> {
     tokio::spawn(harmony_server::serve(listener, state));
 
     // Two users connect.
-    let alice = timeout(
-        STEP,
-        DesktopConnection::connect(addr, setup_device(b"alice secret")),
-    )
-    .await
-    .expect("alice connect timed out")?;
-    let mut bob = timeout(
-        STEP,
-        DesktopConnection::connect(addr, setup_device(b"bob secret")),
-    )
-    .await
-    .expect("bob connect timed out")?;
-    let alice_id = alice.user_id();
-    let bob_id = bob.user_id();
+    let alice = timeout(STEP, common::connect(addr, setup_device(b"alice secret")))
+        .await
+        .expect("alice connect timed out")?;
+    let mut bob = timeout(STEP, common::connect(addr, setup_device(b"bob secret")))
+        .await
+        .expect("bob connect timed out")?;
+    let alice_id = alice.user_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
     assert_ne!(alice_id, bob_id, "the server assigned distinct users");
 
     // Both publish their DM keys so peers can encrypt DMs to them.
@@ -132,20 +126,14 @@ async fn send_dm_by_user_id_is_frontend_agnostic() -> Result<()> {
     let state = AppState::new(db.clone(), 256);
     tokio::spawn(harmony_server::serve(listener, state));
 
-    let alice = timeout(
-        STEP,
-        DesktopConnection::connect(addr, setup_device(b"alice secret")),
-    )
-    .await
-    .expect("alice connect timed out")?;
-    let mut bob = timeout(
-        STEP,
-        DesktopConnection::connect(addr, setup_device(b"bob secret")),
-    )
-    .await
-    .expect("bob connect timed out")?;
-    let alice_id = alice.user_id();
-    let bob_id = bob.user_id();
+    let alice = timeout(STEP, common::connect(addr, setup_device(b"alice secret")))
+        .await
+        .expect("alice connect timed out")?;
+    let mut bob = timeout(STEP, common::connect(addr, setup_device(b"bob secret")))
+        .await
+        .expect("bob connect timed out")?;
+    let alice_id = alice.user_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
 
     // Both publish DM keys; both open the channel so each side tracks it.
     timeout(STEP, alice.publish_dm_key())

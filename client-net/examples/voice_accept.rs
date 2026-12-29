@@ -78,8 +78,16 @@ async fn main() -> Result<()> {
         DesktopConnection::connect(addr, setup_device(b"voice acceptance client a")).await?;
     let mut conn_b =
         DesktopConnection::connect(addr, setup_device(b"voice acceptance client b")).await?;
-    let a_id = conn_a.user_id();
-    let b_id = conn_b.user_id();
+    // Fresh clients on a fresh server: give the explicit consent a new identity
+    // needs (the join prompt's confirmation, stood in for here).
+    if conn_a.is_identity_unknown() {
+        conn_a.register_identity().await?;
+    }
+    if conn_b.is_identity_unknown() {
+        conn_b.register_identity().await?;
+    }
+    let a_id = conn_a.user_id().unwrap();
+    let b_id = conn_b.user_id().unwrap();
 
     // A voice channel both clients join; the join is confirmed by the
     // broadcast, so wait for the member rosters to converge.

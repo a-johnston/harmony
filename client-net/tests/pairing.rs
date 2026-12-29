@@ -10,9 +10,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use harmony_client_lib::{setup_device, PairingSession, RootChoice};
-use harmony_client_net::{
-    read_blob, write_blob, DesktopConnection, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB,
-};
+use harmony_client_net::{read_blob, write_blob, ACCEPT_BLOB, CONFIRM_BLOB, OFFER_BLOB};
+mod common;
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::Row;
@@ -119,18 +118,18 @@ async fn a_paired_joiner_connects_as_the_anchor_s_user() -> Result<()> {
     joiner.set_presentation_chain(merged_joiner);
 
     // The anchor connects first, establishing the user.
-    let anchor_client = timeout(STEP, DesktopConnection::connect(addr, anchor))
+    let anchor_client = timeout(STEP, common::connect(addr, anchor))
         .await
         .expect("anchor connect timed out")?;
-    let anchor_user = anchor_client.user_id();
+    let anchor_user = anchor_client.user_id().unwrap();
     assert_ne!(anchor_user, 0, "the server assigned the anchor a user id");
 
     // The joiner connects with the merged chain and must land on the same user.
-    let joiner_client = timeout(STEP, DesktopConnection::connect(addr, joiner))
+    let joiner_client = timeout(STEP, common::connect(addr, joiner))
         .await
         .expect("joiner connect timed out")?;
     assert_eq!(
-        joiner_client.user_id(),
+        joiner_client.user_id().unwrap(),
         anchor_user,
         "the paired joiner must resolve to the anchor's user"
     );
@@ -163,14 +162,16 @@ async fn pairing_a_device_that_already_connected_does_not_hijack_the_anchor() ->
     let mut joiner = setup_device(b"joiner secret");
 
     // Both connect before pairing, so each becomes its own user.
-    let anchor_user = timeout(STEP, DesktopConnection::connect(addr, anchor.clone()))
+    let anchor_user = timeout(STEP, common::connect(addr, anchor.clone()))
         .await
         .expect("anchor connect timed out")?
-        .user_id();
-    let joiner_user = timeout(STEP, DesktopConnection::connect(addr, joiner.clone()))
+        .user_id()
+        .unwrap();
+    let joiner_user = timeout(STEP, common::connect(addr, joiner.clone()))
         .await
         .expect("joiner connect timed out")?
-        .user_id();
+        .user_id()
+        .unwrap();
     assert_ne!(
         anchor_user, joiner_user,
         "each device is its own user before pairing"
@@ -193,7 +194,7 @@ async fn pairing_a_device_that_already_connected_does_not_hijack_the_anchor() ->
 
     // The joiner reconnects presenting the merged chain. Whether that is
     // rejected or accepted, the anchor's device must not move.
-    let _ = timeout(STEP, DesktopConnection::connect(addr, joiner))
+    let _ = timeout(STEP, common::connect(addr, joiner))
         .await
         .expect("joiner reconnect timed out");
 
@@ -237,14 +238,14 @@ async fn a_joiner_switching_between_identities_resolves_each_hop() -> Result<()>
     let joiner = setup_device(b"joiner secret");
 
     // Both devices connect as their own users first.
-    let anchor_client = timeout(STEP, DesktopConnection::connect(addr, anchor.clone()))
+    let anchor_client = timeout(STEP, common::connect(addr, anchor.clone()))
         .await
         .expect("anchor connect timed out")?;
-    let anchor_user = anchor_client.user_id();
-    let joiner_client = timeout(STEP, DesktopConnection::connect(addr, joiner.clone()))
+    let anchor_user = anchor_client.user_id().unwrap();
+    let joiner_client = timeout(STEP, common::connect(addr, joiner.clone()))
         .await
         .expect("joiner local connect timed out")?;
-    let joiner_user = joiner_client.user_id();
+    let joiner_user = joiner_client.user_id().unwrap();
     assert_ne!(anchor_user, joiner_user, "each device is its own user");
 
     // Pair offline; the joiner adopts the merged chain and the enrolled DM
@@ -270,21 +271,21 @@ async fn a_joiner_switching_between_identities_resolves_each_hop() -> Result<()>
     }
 
     // The joiner reconnects presenting the merged chain: the anchor's user.
-    let joined = timeout(STEP, DesktopConnection::connect(addr, joiner_paired))
+    let joined = timeout(STEP, common::connect(addr, joiner_paired))
         .await
         .expect("joiner paired connect timed out")?;
     assert_eq!(
-        joined.user_id(),
+        joined.user_id().unwrap(),
         anchor_user,
         "the merged chain resolves to the anchor's user"
     );
 
     // The joiner switches back: the local chain, the joiner's own user.
-    let back = timeout(STEP, DesktopConnection::connect(addr, joiner))
+    let back = timeout(STEP, common::connect(addr, joiner))
         .await
         .expect("joiner local reconnect timed out")?;
     assert_eq!(
-        back.user_id(),
+        back.user_id().unwrap(),
         joiner_user,
         "the local chain resolves back to the joiner's own user"
     );

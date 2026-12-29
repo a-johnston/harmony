@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use harmony_client_lib::{setup_device, ConnectionEvent};
-use harmony_client_net::{DesktopConnection, DesktopVoiceBackend, VoiceBackend};
+use harmony_client_net::{DesktopVoiceBackend, VoiceBackend};
+mod common;
 use harmony_protocol::UserId;
 use harmony_server::{db::Db, AppState};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -74,10 +75,10 @@ async fn two_desktop_clients_exchange_voice_audio() -> Result<()> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let addr = spawn_server(&tmp).await?;
 
-    let mut conn_a = DesktopConnection::connect(addr, setup_device(b"voice e2e client a")).await?;
-    let mut conn_b = DesktopConnection::connect(addr, setup_device(b"voice e2e client b")).await?;
-    let a_id = conn_a.user_id();
-    let b_id = conn_b.user_id();
+    let mut conn_a = common::connect(addr, setup_device(b"voice e2e client a")).await?;
+    let mut conn_b = common::connect(addr, setup_device(b"voice e2e client b")).await?;
+    let a_id = conn_a.user_id().unwrap();
+    let b_id = conn_b.user_id().unwrap();
 
     // A voice channel both clients join. The join is confirmed by the
     // broadcast, so wait for the member rosters to converge.

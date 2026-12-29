@@ -17,6 +17,22 @@ use tokio::time::timeout;
 /// How long to wait for any single step, so a hang fails loudly.
 const STEP: Duration = Duration::from_secs(5);
 
+/// Confirm every pending join: the app would prompt the user before joining a
+/// server; the test consents directly so each connection reaches a confirmed
+/// identity and the server's first pushes flow.
+async fn confirm_joins(pool: &mut ServerPool) -> Result<()> {
+    for id in pool.server_ids().collect::<Vec<_>>() {
+        if let Some(conn) = pool.conn_mut(id) {
+            if conn.is_identity_unknown() {
+                timeout(STEP, conn.register_identity())
+                    .await
+                    .expect("register timed out")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Spawn a fresh harmony server on an ephemeral port; return its address.
 async fn spawn_server(tmp: &tempfile::TempDir, name: &str) -> Result<SocketAddr> {
     let db_path = tmp.path().join(format!("{name}.db"));
@@ -47,6 +63,7 @@ async fn a_pool_connects_to_every_server_and_tags_events_by_server() -> Result<(
     let mut pool = timeout(STEP, ServerPool::connect_all(&registry, device))
         .await
         .expect("connect_all timed out")?;
+    confirm_joins(&mut pool).await?;
 
     // Both servers are connected, each an unrelated user for this device.
     assert!(pool.conn(id_a).is_some(), "connected to server A");
@@ -108,6 +125,7 @@ async fn a_pool_can_join_servers_after_starting_empty() -> Result<()> {
     )
     .await
     .expect("connect_one B timed out")?;
+    confirm_joins(&mut pool).await?;
 
     assert!(pool.conn(id_a).is_some(), "joined server A");
     assert!(pool.conn(id_b).is_some(), "joined server B");
