@@ -332,3 +332,180 @@ async fn a_device_paired_into_two_identities_resolves_to_the_presented_one() {
         "KW resolves to W when presenting W's chain, not its stale Z association"
     );
 }
+
+/// The common multi-identity case: a device that owns a local identity and is
+/// also paired into a friend's. Presenting the paired chain re-associates the
+/// device's key with the friend's user; when the device then presents its own
+/// local chain it must resolve back to the local identity, not stay pinned to
+/// the friend's user by the previous connection's association.
+#[tokio::test]
+async fn a_device_with_a_local_and_a_paired_identity_resolves_to_each() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let owner = Device::new(); // owns the local identity
+    let friend = Device::new(); // owns a separate identity
+
+    // The owner registers their local identity.
+    let owner_gen = genesis(&owner);
+    let local_user =
+        TestClient::connect_with_identity(addr, owner.key.clone(), vec![owner_gen.clone()])
+            .await
+            .unwrap()
+            .user_id;
+
+    // The friend registers their identity.
+    let friend_gen = genesis(&friend);
+    let friend_user =
+        TestClient::connect_with_identity(addr, friend.key.clone(), vec![friend_gen.clone()])
+            .await
+            .unwrap()
+            .user_id;
+    assert_ne!(
+        local_user, friend_user,
+        "owner and friend are distinct users"
+    );
+
+    // The friend pairs the owner into their identity; the owner adopts the
+    // merged chain and connects, joining the friend's user.
+    let pair = pairing(
+        &friend,
+        &owner,
+        &friend,
+        &friend_gen.event_hash(),
+        &owner_gen.event_hash(),
+    );
+    let merged = vec![friend_gen.clone(), owner_gen.clone(), pair.clone()];
+    let as_friend = TestClient::connect_with_identity(addr, owner.key.clone(), merged)
+        .await
+        .unwrap();
+    assert_eq!(
+        as_friend.user_id, friend_user,
+        "the owner joins the friend's user when presenting the merged chain"
+    );
+
+    // The owner reconnects presenting their OWN local chain. They must resolve
+    // back to the local identity — not stay pinned to the friend's user.
+    let as_local = TestClient::connect_with_identity(addr, owner.key.clone(), vec![owner_gen])
+        .await
+        .unwrap();
+    assert_eq!(
+        as_local.user_id, local_user,
+        "the owner resolves to the local identity, not the paired one"
+    );
+
+    // The friend's history must be complete on its own: it stored the owner's
+    // genesis when the owner joined, so the friend can still reconnect.
+    let friend_again =
+        TestClient::connect_with_identity(addr, friend.key.clone(), vec![friend_gen])
+            .await
+            .unwrap();
+    assert_eq!(
+        friend_again.user_id, friend_user,
+        "the friend's history stayed complete"
+    );
+}
+
+/// An identity that migrated its root while a device was offline: the device's
+/// stale pre-migration chain must still resolve to the same user — not
+/// resurrect a parallel identity — and the server's fuller history (the root
+/// transfer) wins in the folded state.
+#[tokio::test]
+async fn a_stale_chain_after_root_migration_resolves_to_the_same_user() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let a = Device::new();
+    let b = Device::new();
+
+    let ga = genesis(&a);
+    let gb = genesis(&b);
+    let pair = pairing(&a, &b, &a, &ga.event_hash(), &gb.event_hash());
+    let h_pair = pair.event_hash();
+
+    // A registers, B pairs in, then A (the root) migrates the root to B.
+    let user_a = TestClient::connect_with_identity(addr, a.key.clone(), vec![ga.clone()])
+        .await
+        .unwrap()
+        .user_id;
+    TestClient::connect_with_identity(
+        addr,
+        b.key.clone(),
+        vec![ga.clone(), gb.clone(), pair.clone()],
+    )
+    .await
+    .unwrap();
+    let transfer = root_transfer(&a, &b, &h_pair);
+    TestClient::connect_with_identity(
+        addr,
+        a.key.clone(),
+        vec![ga.clone(), gb.clone(), pair.clone(), transfer],
+    )
+    .await
+    .unwrap();
+
+    // A reconnects with its stale pre-migration chain. The user's root
+    // projection moved to B, so the canonical root lookup misses; the chain
+    // must still resolve to A's user because it descends from that user's
+    // stored history.
+    let stale = TestClient::connect_with_identity(addr, a.key.clone(), vec![ga, gb, pair])
+        .await
+        .unwrap();
+    assert_eq!(
+        stale.user_id, user_a,
+        "the stale chain resolves to the same user, not a parallel identity"
+    );
+    assert_eq!(
+        stale.identity_root, b.public,
+        "the server's stored history (the transfer) wins"
+    );
+}
+
+/// A chain that shares only a fragment of a user's history — the connecting
+/// device's own genesis plus new events — must not resolve into the user the
+/// connecting device is associated with. It roots a separate identity instead,
+/// leaving the associated user's root and history untouched.
+#[tokio::test]
+async fn a_fragment_chain_does_not_resolve_into_the_associated_user() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let w = Device::new(); // W's root device
+    let k = Device::new(); // a device of W's identity
+    let x = Device::new(); // the attacker's fresh device
+
+    // W registers; K pairs into W.
+    let wg = genesis(&w);
+    let kg = genesis(&k);
+    let user_w = TestClient::connect_with_identity(addr, w.key.clone(), vec![wg.clone()])
+        .await
+        .unwrap()
+        .user_id;
+    let pair_w = pairing(&w, &k, &w, &wg.event_hash(), &kg.event_hash());
+    TestClient::connect_with_identity(
+        addr,
+        k.key.clone(),
+        vec![wg.clone(), kg.clone(), pair_w.clone()],
+    )
+    .await
+    .unwrap();
+
+    // The attacker (holding K's secret) builds a fragment chain: K's genesis
+    // plus a fresh device, naming K as root. It shares only K's genesis with
+    // W's history.
+    let xg = genesis(&x);
+    let pair_x = pairing(&k, &x, &k, &kg.event_hash(), &xg.event_hash());
+    let fragment = TestClient::connect_with_identity(
+        addr,
+        k.key.clone(),
+        vec![kg.clone(), xg.clone(), pair_x],
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        fragment.user_id, user_w,
+        "the fragment chain roots a separate identity, not W's"
+    );
+
+    // W's identity is untouched: W's root device still resolves to W's user
+    // with W as root.
+    let w_again = TestClient::connect_with_identity(addr, w.key.clone(), vec![wg])
+        .await
+        .unwrap();
+    assert_eq!(w_again.user_id, user_w);
+    assert_eq!(w_again.identity_root, w.public);
+}
