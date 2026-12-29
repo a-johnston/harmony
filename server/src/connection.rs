@@ -395,9 +395,8 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
                     Some(frame) => {
                         sink.send(bin(&frame)).await?;
                     }
-                    // The registry dropped this connection's slot: a newer
-                    // connection for the same user replaced it, or the user was
-                    // kicked (see `Signals::disconnect`). Yield the socket
+                    // The registry dropped this connection's slot: the user
+                    // was kicked (see `Signals::disconnect`). Yield the socket
                     // rather than spinning on a closed channel.
                     None => break,
                 }

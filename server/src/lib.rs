@@ -50,55 +50,71 @@ struct Slot {
 /// to the WebSocket. This is deliberately targeted rather than the global event
 /// broadcast: SDP/ICE reveal peers' network topology, so they travel only to the
 /// peer they are addressed to.
+///
+/// A user may have several live connections at once — their devices — so each
+/// user maps to a *list* of slots (mirroring [`DmRouter`]) and a signal goes to
+/// all of them, so every connected device can take part in a call. Registering
+/// adds a slot rather than superseding the others; slots are removed when their
+/// connection ends or the user is kicked.
 #[derive(Clone, Default)]
 pub struct Signals {
-    inner: Arc<Mutex<HashMap<UserId, Slot>>>,
+    inner: Arc<Mutex<HashMap<UserId, Vec<Slot>>>>,
     next_id: Arc<AtomicU64>,
 }
 
 impl Signals {
     /// Register a connection for `user_id`, returning its slot id and the
-    /// receiver that will deliver frames addressed to this user. Replaces any
-    /// prior connection for the same user (a reconnect).
+    /// receiver that will deliver frames addressed to this user. Adds a slot
+    /// alongside any the user already has live (a second device, or a reconnect),
+    /// so existing connections are not superseded.
     pub fn register(&self, user_id: UserId) -> (u64, mpsc::Receiver<Frame>) {
         let (tx, rx) = mpsc::channel(SIGNAL_CHANNEL_CAPACITY);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.lock();
-        inner.insert(user_id, Slot { id, tx });
+        inner.entry(user_id).or_default().push(Slot { id, tx });
         (id, rx)
     }
 
-    /// Drop `user_id`'s connection, but only if it is still the slot with this
-    /// id — a newer connection for the same user must not be removed by an older
-    /// one shutting down.
+    /// Drop this connection's slot — but only the one with this id, so a newer
+    /// connection for the same user is not removed by an older one shutting down.
     pub fn unregister(&self, user_id: UserId, id: u64) {
         let mut inner = self.lock();
-        if inner.get(&user_id).is_some_and(|slot| slot.id == id) {
-            inner.remove(&user_id);
+        if let Some(slots) = inner.get_mut(&user_id) {
+            slots.retain(|slot| slot.id != id);
+            if slots.is_empty() {
+                inner.remove(&user_id);
+            }
         }
     }
 
-    /// Deliver `frame` to `user_id`'s current connection. Returns false if the
-    /// user has no live connection or the channel is full (the signal is then
-    /// dropped; see [`SIGNAL_CHANNEL_CAPACITY`]).
+    /// Deliver `frame` to every live connection of `user_id`. Returns true if at
+    /// least one connection took it. A full per-connection channel drops the
+    /// frame for that connection rather than blocking the sender (the signal is
+    /// then lost for it; see [`SIGNAL_CHANNEL_CAPACITY`]).
     pub fn send(&self, user_id: UserId, frame: Frame) -> bool {
-        // Clone the sender out and drop the lock before sending, so a slow
+        // Clone the senders out and drop the lock before sending, so a slow
         // receiver can't hold the registry.
-        let tx = {
+        let txs = {
             let inner = self.lock();
             match inner.get(&user_id) {
-                Some(slot) => slot.tx.clone(),
+                Some(slots) => slots.iter().map(|slot| slot.tx.clone()).collect::<Vec<_>>(),
                 None => return false,
             }
         };
-        tx.try_send(frame).is_ok()
+        let mut delivered = false;
+        for tx in txs {
+            if tx.try_send(frame.clone()).is_ok() {
+                delivered = true;
+            }
+        }
+        delivered
     }
 
-    /// Drop `user_id`'s connection slot whatever its id — used to kick a user:
-    /// the connection loop treats a dropped slot as "exit" (the `signal_rx`
-    /// branch in `connection::handle_socket`), so the socket closes and voice
-    /// membership cleans up via its registration's `Drop`. A no-op if the user
-    /// is not connected.
+    /// Drop every live connection slot for `user_id` whatever its id — used to
+    /// kick a user: the connection loop treats a dropped slot as "exit" (the
+    /// `signal_rx` branch in `connection::handle_socket`), so the socket closes
+    /// and voice membership cleans up via its registration's `Drop`. A no-op if
+    /// the user is not connected.
     pub fn disconnect(&self, user_id: UserId) {
         let mut inner = self.lock();
         inner.remove(&user_id);
@@ -106,7 +122,7 @@ impl Signals {
 
     /// Lock the registry, recovering from a poisoned lock: a panic elsewhere
     /// must not take signaling down for everyone.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, Slot>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, Vec<Slot>>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -128,11 +144,11 @@ struct DmSlot {
 /// Dm message events and dm discovery must reach only the two participants of
 /// a dm channel: the global event broadcast fans out to every subscriber,
 /// which would leak dm metadata to everyone. Each authenticated connection
-/// registers a one-way channel here. Unlike [`Signals`] (one slot per user,
-/// replaced on reconnect — a reconnect supersedes the old socket), a user may
-/// have several live connections (their devices), so each user maps to a
-/// *list* of slots and dm frames go to all of them: every device should see
-/// the dm.
+/// registers a one-way channel here. As with [`Signals`], a user may have
+/// several live connections (their devices), so each user maps to a *list* of
+/// slots and dm frames go to all of them: every device should see the dm. A dm
+/// slot is additionally tagged with its device, so an un-pair can revoke
+/// exactly that device's connections without touching the user's others.
 #[derive(Clone, Default)]
 pub struct DmRouter {
     inner: Arc<Mutex<HashMap<UserId, Vec<DmSlot>>>>,
@@ -377,7 +393,7 @@ mod tests {
     #[test]
     fn a_stale_unregister_does_not_drop_a_newer_connection() {
         let signals = Signals::default();
-        // A connection for user 7, then a reconnect that replaces it.
+        // Two connections for user 7 (a second device, or a reconnect).
         let (old_id, _old_rx) = signals.register(7);
         let (new_id, mut new_rx) = signals.register(7);
         assert_ne!(old_id, new_id, "each registration gets a unique id");
