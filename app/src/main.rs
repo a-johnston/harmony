@@ -409,10 +409,14 @@ async fn seed_state(
             state.write().user_id_by_server.insert(srv.id, uid);
         }
         if let Some(conn) = pool.conn(srv.id) {
-            state
-                .write()
-                .identity_by_server
-                .insert(srv.id, conn.identity().clone());
+            // Only a confirmed identity seeds the per-server state; an unknown
+            // one is still negotiating (the join prompt resolves it).
+            if let Some(identity) = conn.identity() {
+                state
+                    .write()
+                    .identity_by_server
+                    .insert(srv.id, identity.clone());
+            }
         }
     }
     // Load the selected server's channels up front.
