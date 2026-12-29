@@ -42,6 +42,37 @@ pub enum Frame {
         root: DevicePublicKey,
         authorized: Vec<DevicePublicKey>,
     },
+    /// Server -> client: the presented identity is unknown to this server —
+    /// no user is rooted at the chain's root and the connecting device is not
+    /// associated with any known user. The server does not create a user
+    /// implicitly: the client decides whether to register the presented
+    /// identity ([`Frame::RegisterIdentity`]) or to present a different one
+    /// (re-send [`Frame::IdentityChain`]), optionally discovering which of its
+    /// other identities the server already knows
+    /// ([`Frame::DiscoverIdentities`] / [`Frame::DiscoveryResult`]).
+    IdentityUnknown,
+    /// Client -> server: in answer to [`Frame::IdentityUnknown`], the device
+    /// claims the other identities it hosts — the full chains of the identities
+    /// in its vault. The server folds each claim (verifying its signatures),
+    /// keeps those whose root is a known user with no recorded un-pair of the
+    /// connecting device, and replies with [`Frame::DiscoveryResult`]. Claims
+    /// are sent only after an `IdentityUnknown`, so the normal connect path
+    /// carries none.
+    DiscoverIdentities {
+        claims: Vec<Vec<IdentityEvent>>,
+    },
+    /// Server -> client: the roots of the claimed identities the server knows —
+    /// known users with a valid, un-revoked pairing of the connecting device.
+    /// Minimal by design: no chains, no state, no user ids. A known member's
+    /// current history is never sent to the joiner.
+    DiscoveryResult {
+        known: Vec<DevicePublicKey>,
+    },
+    /// Client -> server: explicit consent to register the presented identity on
+    /// this server (in answer to [`Frame::IdentityUnknown`]). Idempotent: if a
+    /// concurrent registration of the same identity won the race, the server
+    /// resolves to the user it created rather than making a second one.
+    RegisterIdentity,
     /// Client -> server: push a new identity event — an un-pair, say — for
     /// immediate processing instead of waiting for the device's next connect to
     /// present it. The server folds it into its stored history and reconciles

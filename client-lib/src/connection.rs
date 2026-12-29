@@ -35,6 +35,9 @@ enum State {
     AwaitingChallenge,
     /// `Auth` + `IdentityChain` sent; waiting for `AuthOk` + `IdentityState`.
     Handshaking,
+    /// The server reported the presented identity unknown (`IdentityUnknown`);
+    /// the client is negotiating — register, discover, or re-present a chain.
+    IdentityUnknown,
     /// Handshake complete; the connection is usable.
     Connected,
     /// The handshake failed; the connection is done.
@@ -68,6 +71,15 @@ pub enum ConnectionEvent {
         user_id: UserId,
         identity: IdentityInfo,
     },
+    /// The server does not recognise the presented identity. The connection is
+    /// negotiating: the front end should ask the user whether to register this
+    /// identity, discover which of the device's other identities the server
+    /// knows, or re-present a different chain.
+    IdentityUnknown,
+    /// The roots of the claimed identities the server knows — known users with
+    /// a valid, un-revoked pairing of the device. Minimal by design: no chains,
+    /// no state, no user ids.
+    DiscoveryResult { known: Vec<DevicePublicKey> },
     /// The connection failed — the server rejected the handshake, or the peer
     /// spoke out of protocol.
     Failed { message: String },
@@ -230,6 +242,46 @@ impl<'d> Connection<'d> {
         self.identity.as_ref()
     }
 
+    /// Register the presented identity explicitly — the user's consent — in
+    /// answer to the server's `IdentityUnknown`. Sends `RegisterIdentity`; the
+    /// server then completes the handshake (`AuthOk` + `IdentityState`).
+    pub fn register_identity(&mut self) -> ConnectionUpdate {
+        if self.state != State::IdentityUnknown {
+            return ConnectionUpdate::default();
+        }
+        self.state = State::Handshaking;
+        ConnectionUpdate {
+            outgoing: vec![Frame::RegisterIdentity],
+            events: vec![],
+        }
+    }
+
+    /// Claim the device's other identities for discovery, in answer to the
+    /// server's `IdentityUnknown`. The server replies with `DiscoveryResult`.
+    pub fn discover_identities(&mut self, claims: Vec<Vec<IdentityEvent>>) -> ConnectionUpdate {
+        if self.state != State::IdentityUnknown {
+            return ConnectionUpdate::default();
+        }
+        ConnectionUpdate {
+            outgoing: vec![Frame::DiscoverIdentities { claims }],
+            events: vec![],
+        }
+    }
+
+    /// Re-present a different identity chain (switch), in answer to the server's
+    /// `IdentityUnknown`. The server resolves it: `AuthOk` (known) or
+    /// `IdentityUnknown` (still unknown).
+    pub fn present(&mut self, chain: Vec<IdentityEvent>) -> ConnectionUpdate {
+        if self.state != State::IdentityUnknown {
+            return ConnectionUpdate::default();
+        }
+        self.state = State::Handshaking;
+        ConnectionUpdate {
+            outgoing: vec![Frame::IdentityChain { events: chain }],
+            events: vec![],
+        }
+    }
+
     /// Feed a frame from the server; returns the frames to send back and any
     /// state changes.
     pub fn handle(&mut self, frame: Frame) -> ConnectionUpdate {
@@ -288,6 +340,25 @@ impl<'d> Connection<'d> {
             // connection-level `Error`; `AuthErr` is the protocol's dedicated
             // counterpart to `AuthOk`, so accept it too rather than treating it
             // as a protocol violation.
+            Frame::IdentityUnknown => {
+                if self.state != State::Handshaking {
+                    return self.fail("identity unknown out of order");
+                }
+                self.state = State::IdentityUnknown;
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::IdentityUnknown],
+                }
+            }
+            Frame::DiscoveryResult { known } => {
+                if self.state != State::IdentityUnknown {
+                    return self.fail("discovery result out of order");
+                }
+                ConnectionUpdate {
+                    outgoing: vec![],
+                    events: vec![ConnectionEvent::DiscoveryResult { known }],
+                }
+            }
             Frame::AuthErr { message } => self.fail(message),
             other => self.fail(format!("unexpected frame during handshake: {other:?}")),
         }
