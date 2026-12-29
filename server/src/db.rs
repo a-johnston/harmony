@@ -7,10 +7,10 @@
 //! at rest; the casts are isolated to this module.
 
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqliteRow};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteRow};
 use sqlx::Row;
 
 use harmony_permissions::{perms, Permissions};
@@ -19,6 +19,17 @@ use harmony_protocol::{
     Message, MessageId, PendingUser, PositionSeq, RevisionSeq, RoleId, RoleInfo, UserHandle,
     UserId,
 };
+
+/// SQLite serialises writes no matter how many connections open, but in WAL
+/// mode readers run alongside the writer. A pool of a single connection would
+/// serialise everything, so handshakes and message handling would queue behind
+/// one another; a modest pool lets reads proceed in parallel.
+const MAX_DB_CONNECTIONS: u32 = 8;
+
+/// How long a connection waits for the write lock before failing. SQLite
+/// serialises writes regardless; this only decides how politely a writer waits
+/// its turn instead of returning SQLITE_BUSY immediately.
+const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One schema migration: a version (its leading file number), a name, and the
 /// SQL to run. Migrations apply once each, in version order.
@@ -152,10 +163,15 @@ impl Db {
         Self::from_options(options).await
     }
 
-    /// Connect with explicit options and bring the schema up to date.
+    /// Connect with explicit options and bring the schema up to date. WAL mode
+    /// and a busy timeout are applied to every connection here, so callers do
+    /// not need to set them.
     pub async fn from_options(options: SqliteConnectOptions) -> Result<Self> {
+        let options = options
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(DB_BUSY_TIMEOUT);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
+            .max_connections(MAX_DB_CONNECTIONS)
             .connect_with(options)
             .await
             .context("connect SQLite")?;
@@ -1189,5 +1205,15 @@ mod tests {
         // now-existing column) and must leave the recorded versions intact.
         let db = Db::connect(&url).await.unwrap();
         assert_eq!(recorded_versions(&db).await, all_migration_versions());
+    }
+
+    #[tokio::test]
+    async fn the_pool_runs_in_wal_mode() {
+        let (_tmp, db) = test_db().await;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal", "the database runs in WAL mode");
     }
 }
