@@ -16,3 +16,10 @@ chacha20poly1305 = "0.11"
 # Per-message dm nonces come from the OS RNG. `wasm_js` keeps getrandom building
 # for the wasm front end (as in client-net); desktop uses the native backend.
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# TURN REST API ephemeral credentials (coturn `use-auth-secret`): the password
+# is base64(HMAC-SHA1(secret, "expiry:username")). HMAC-SHA1 is mandated by the
+# spec coturn implements; unlike raw SHA1 (broken for collisions), HMAC-SHA1
+# remains sound for this purpose.
+hmac = "0.12"
+sha1 = "0.10"
+base64 = "0.22"
