@@ -63,6 +63,12 @@ impl VaultEntry {
         &self.device
     }
 
+    /// The identity's device, mutably — for recording events or adopting a
+    /// presentation chain.
+    pub fn device_mut(&mut self) -> &mut Device {
+        &mut self.device
+    }
+
     /// The root device key of the identity this entry presents.
     pub fn root(&self) -> &DevicePublicKey {
         &self.root
@@ -133,6 +139,30 @@ impl IdentityVault {
         self.entries.get(index)
     }
 
+    /// The local identity — the one created on this device at setup. Always
+    /// present, and the pairing exchange always uses it: a pairing extends the
+    /// device's own identity, rooted at the device's own key.
+    pub fn local(&self) -> &VaultEntry {
+        &self.entries[self.local_index()]
+    }
+
+    /// The local identity, mutably.
+    pub fn local_mut(&mut self) -> &mut VaultEntry {
+        let index = self.local_index();
+        &mut self.entries[index]
+    }
+
+    /// The local identity's index — the vault invariant puts it first.
+    fn local_index(&self) -> usize {
+        debug_assert!(
+            self.entries
+                .first()
+                .is_some_and(|e| e.role == IdentityRole::Local),
+            "the local identity is always first"
+        );
+        0
+    }
+
     /// The index of the presented identity.
     pub fn selected_index(&self) -> usize {
         self.selected
@@ -181,12 +211,7 @@ impl IdentityVault {
         dm_keypair: Option<harmony_crypto::dm::DmKeyPair>,
     ) -> Result<usize> {
         let state = fold(&chain).context("fold the merged identity chain")?;
-        let local = self
-            .entries
-            .iter()
-            .position(|e| e.role == IdentityRole::Local)
-            .context("the vault hosts no local identity")?;
-        let mut device = self.entries[local].device.clone();
+        let mut device = self.entries[self.local_index()].device.clone();
         device.set_presentation_chain(chain);
         if let Some(dm) = dm_keypair {
             device.set_dm_keypair(dm);
@@ -263,8 +288,8 @@ impl IdentityVault {
                 role: entry.role,
             });
         }
-        if !entries.iter().any(|e| e.role == IdentityRole::Local) {
-            anyhow::bail!("a vault hosts at least one local identity");
+        if !matches!(entries.first(), Some(e) if e.role == IdentityRole::Local) {
+            anyhow::bail!("a vault hosts its local identity first");
         }
         let selected = persisted.selected.min(entries.len() - 1);
         Ok(Self { entries, selected })
@@ -562,11 +587,31 @@ mod tests {
     }
 
     #[test]
-    fn from_bytes_rejects_a_vault_with_no_local_identity() {
-        // A hand-built blob whose only entry is marked paired: the invariants
-        // demand a local identity (the source of the key material).
+    fn from_bytes_rejects_a_vault_whose_local_identity_is_not_first() {
+        // The vault invariant puts the local identity first (it is the key
+        // material source). A hand-built blob violating it — a paired entry
+        // first, or no local entry at all — is rejected at the boundary.
         let device = setup_device(b"a device secret");
-        let persisted = PersistedVault {
+        let paired_first = PersistedVault {
+            version: VAULT_VERSION,
+            selected: 0,
+            entries: vec![
+                PersistedEntry {
+                    device: device.to_bytes(),
+                    root: device.public_key().clone(),
+                    role: IdentityRole::Paired,
+                },
+                PersistedEntry {
+                    device: device.to_bytes(),
+                    root: device.public_key().clone(),
+                    role: IdentityRole::Local,
+                },
+            ],
+        };
+        let bytes = bincode::serialize(&paired_first).expect("serialize");
+        assert!(IdentityVault::from_bytes(&bytes).is_err());
+
+        let none_local = PersistedVault {
             version: VAULT_VERSION,
             selected: 0,
             entries: vec![PersistedEntry {
@@ -575,8 +620,32 @@ mod tests {
                 role: IdentityRole::Paired,
             }],
         };
-        let bytes = bincode::serialize(&persisted).expect("serialize");
+        let bytes = bincode::serialize(&none_local).expect("serialize");
         assert!(IdentityVault::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn local_accessors_reach_the_local_identity() {
+        let (_joiner, _anchor, merged, _dm) = paired_exchange();
+        let mut vault = IdentityVault::new_local(setup_device(b"a device secret"));
+        let local_key = vault.local().device().public_key().clone();
+        vault.add_paired(merged, None).expect("a valid chain");
+        assert!(vault.select(1));
+
+        // local() reaches the local identity even when another is selected.
+        assert!(vault.local().is_local());
+        assert_eq!(vault.local().device().public_key(), &local_key);
+
+        // Recording against the local identity advances its head, not the
+        // selected (paired) identity's.
+        let paired_head = vault.selected().head().clone();
+        let event = vault
+            .local_mut()
+            .device_mut()
+            .sign_unpair(vec![9u8; harmony_crypto::PUBLIC_KEY_LEN]);
+        vault.local_mut().device_mut().record_event(&event);
+        assert_eq!(vault.local().device().head(), &event.event_hash());
+        assert_eq!(vault.selected().head(), &paired_head);
     }
 
     #[test]
