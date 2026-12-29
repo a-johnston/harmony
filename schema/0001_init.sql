@@ -32,17 +32,21 @@ CREATE TABLE IF NOT EXISTS users (
 -- pairing_chain: the raw, append-only event log of a user's device
 -- authorization — the source of truth. One row per content-addressed event
 -- (genesis, pairing merge-commit, un-pair, root-transfer), stored as its
--- canonical blob plus its hash. `event_hash` is unique so the same event
--- presented by multiple devices is stored once. The fold replays a user's
+-- canonical blob plus its hash. Uniqueness is per user: within one user's
+-- history an event is stored once, but the same event can live under several
+-- users — a device's genesis belongs both to the identity it roots and to
+-- every identity it is paired into, and each history must be complete on its
+-- own for the fold to replay it. The fold replays a user's
 -- events in acceptance (`id`) order; the current root and authorized set are
 -- cached in `users.root_device_key` / `devices.user_id`.
 CREATE TABLE IF NOT EXISTS pairing_chain (
     id          INTEGER PRIMARY KEY,
     user_id     INTEGER NOT NULL REFERENCES users(id),
-    event_hash  BLOB NOT NULL UNIQUE,      -- content-addressed identity
+    event_hash  BLOB NOT NULL,             -- content-addressed identity
     event       BLOB NOT NULL,             -- canonical IdentityEvent blob
     version     INTEGER NOT NULL,          -- event format version
-    accepted_at INTEGER NOT NULL           -- unix millis
+    accepted_at INTEGER NOT NULL,          -- unix millis
+    UNIQUE (user_id, event_hash)
 );
 
 -- Channels: text channels in M1 (voice/dm kinds arrive later). next_position_seq

@@ -33,8 +33,8 @@ fn now_millis() -> i64 {
 ///
 /// The presented chain is folded by the `harmony-identity` kernel; the
 /// connecting device must be among the authorized (root-reachable) devices. The
-/// user is the one already associated with any authorized device in the chain,
-/// or a newly created one rooted at the folded root.
+/// user is the one the presented chain's root already is — see
+/// `find_or_create_user` — or a newly created one rooted at the folded root.
 ///
 /// Crucially, the authoritative state is the fold of the **union** of the
 /// server's stored history and the presented events, not the presented chain
@@ -57,9 +57,10 @@ pub async fn authenticate_device(
     let now = now_millis();
     let mut tx = pool.begin().await?;
 
-    // Find the user for the presented identity: the user the chain's root is
-    // already associated with, or a fresh one rooted at the folded root.
-    let (user_id, user_existed) = find_or_create_user(&mut tx, &presented_state, now).await?;
+    // Find the user for the presented identity: the user the chain's root
+    // already is, or a fresh one rooted at the folded root.
+    let (user_id, user_existed) =
+        find_or_create_user(&mut tx, &presented_state, public_key, presented_chain, now).await?;
 
     // Load the stored history and fold the union of stored + presented events so
     // the server's fuller knowledge wins over what a device chooses to present.
@@ -155,21 +156,41 @@ pub async fn authenticate_device(
 /// The user a presented identity belongs to, or a freshly created one rooted at
 /// the folded root. Returns `(user_id, existed)`.
 ///
-/// Resolution is presented-chain-driven: the user is the one the chain's root
-/// device is already associated with. It never falls back to the connecting
-/// device's own association — a virtual device paired into several identities
-/// presents one of them per connection and must resolve to that one, not be
-/// pinned to whatever user its key connected as before.
+/// Resolution is presented-chain-driven, in order:
+///
+/// 1. The canonical record: the user whose current root (`users.root_device_key`)
+///    is the presented chain's root. A virtual device paired into several
+///    identities presents one of them per connection and resolves to that one;
+///    a device that owns its identity resolves to it even when the `devices`
+///    projection points elsewhere (the projection is a last-fold-wins cache,
+///    moved by whichever identity the device presented last).
+/// 2. The connecting device's associated user, but only when the presented
+///    chain descends from that user's identity: it contains the origin genesis
+///    of the user's stored history. This is the stale-client path — an identity
+///    that migrated its root while a device was offline, and that device's
+///    pre-migration chain or a continuation of it, still belongs to that user.
+///    The origin requirement is what keeps a fragment of a foreign history — a
+///    chain sharing only some devices — from resolving into the associated
+///    user and dragging its root along.
+/// 3. Otherwise the chain roots a brand-new identity.
 async fn find_or_create_user(
     tx: &mut SqliteTransaction<'_>,
     state: &ChainState,
+    connecting: &[u8],
+    presented: &[IdentityEvent],
     now: i64,
 ) -> Result<(UserId, bool)> {
-    // The presented chain's root determines the identity.
-    if let Some(user_id) = lookup_user(tx, state.root.as_slice()).await? {
+    // 1. The presented chain's root is some user's current root.
+    if let Some(user_id) = lookup_root_user(tx, state.root.as_slice()).await? {
         return Ok((user_id, true));
     }
-    // Brand-new chain: make sure the root device row exists, then create the user.
+    // 2. The connecting device's user, for a chain that descends from them.
+    if let Some(user_id) = lookup_device_user(tx, connecting).await? {
+        if chain_descends_from_stored(tx, user_id, presented).await? {
+            return Ok((user_id, true));
+        }
+    }
+    // 3. Brand-new chain: make sure the root device row exists, then create the user.
     sqlx::query("INSERT OR IGNORE INTO devices (public_key, registered_at) VALUES (?, ?)")
         .bind(state.root.as_slice())
         .bind(now)
@@ -224,13 +245,49 @@ async fn find_or_create_user(
     Ok((user_id as u64, false))
 }
 
-async fn lookup_user(tx: &mut SqliteTransaction<'_>, device: &[u8]) -> Result<Option<UserId>> {
+/// The user whose current root is this device — the canonical record of which
+/// identity a root device owns.
+async fn lookup_root_user(tx: &mut SqliteTransaction<'_>, root: &[u8]) -> Result<Option<UserId>> {
+    let row = sqlx::query("SELECT id FROM users WHERE root_device_key = ? ORDER BY id LIMIT 1")
+        .bind(root)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.map(|r| r.get::<i64, _>("id") as u64))
+}
+
+/// The user the connecting device is currently associated with — the cached
+/// `devices.user_id` projection, last fold wins.
+async fn lookup_device_user(
+    tx: &mut SqliteTransaction<'_>,
+    device: &[u8],
+) -> Result<Option<UserId>> {
     let row =
         sqlx::query("SELECT user_id FROM devices WHERE public_key = ? AND user_id IS NOT NULL")
             .bind(device)
             .fetch_optional(&mut **tx)
             .await?;
     Ok(row.map(|r| r.get::<i64, _>("user_id") as u64))
+}
+
+/// Does the presented chain descend from `user_id`'s stored history? It does
+/// when it contains the origin genesis of that history — the genesis the fold
+/// bootstrapped the user's root with. A chain without it shares only a
+/// fragment of the user's history (some device the user happens to know) and
+/// must not resolve into it.
+async fn chain_descends_from_stored(
+    tx: &mut SqliteTransaction<'_>,
+    user_id: UserId,
+    presented: &[IdentityEvent],
+) -> Result<bool> {
+    let stored = load_stored_events(tx, user_id).await?;
+    let origin = stored.iter().find_map(|e| match e {
+        IdentityEvent::Genesis { .. } => Some(e.event_hash()),
+        _ => None,
+    });
+    Ok(match origin {
+        Some(origin) => presented.iter().any(|e| e.event_hash() == origin),
+        None => false,
+    })
 }
 
 /// The user's stored chain in acceptance (`id`) order — the order the fold
