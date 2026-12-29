@@ -11,9 +11,9 @@
 use std::net::SocketAddr;
 
 use harmony_crypto::{generate_signing_key, public_key_bytes, sign, DeviceSigningKey};
-use harmony_protocol::{ChannelId, Frame, IdentityEvent};
+use harmony_protocol::{ChannelId, Frame, IdentityEvent, PROTOCOL_VERSION};
 use harmony_server::{db::Db, AppState};
-use harmony_testing::ws::TestClient;
+use harmony_testing::ws::{RawHandshake, TestClient};
 use tokio::net::TcpListener;
 
 /// A test device: its device signing key, its transfer signing key, and the
@@ -508,4 +508,194 @@ async fn a_fragment_chain_does_not_resolve_into_the_associated_user() {
         .unwrap();
     assert_eq!(w_again.user_id, user_w);
     assert_eq!(w_again.identity_root, w.public);
+}
+
+/// A brand-new identity is not silently created: presenting an unknown chain
+/// stops at `IdentityUnknown`, and the user exists only after the explicit
+/// `RegisterIdentity` consent.
+#[tokio::test]
+async fn an_unknown_identity_is_not_silently_created() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let d = Device::new();
+    let gd = genesis(&d);
+
+    let (mut raw, first) = RawHandshake::start(addr, PROTOCOL_VERSION, d.key.clone(), vec![gd])
+        .await
+        .unwrap();
+    assert!(
+        matches!(first, Frame::IdentityUnknown),
+        "an unknown identity must be reported, not created — got {first:?}"
+    );
+
+    raw.send(&Frame::RegisterIdentity).await.unwrap();
+    let user_id = match raw.recv().await.unwrap() {
+        Frame::AuthOk { user_id, .. } => user_id,
+        other => panic!("expected AuthOk after registration, got {other:?}"),
+    };
+    let (root, authorized) = raw.finish_pushes().await.unwrap();
+    assert_eq!(root, d.public);
+    assert_eq!(authorized, vec![d.public.clone()]);
+    assert!(user_id > 0);
+}
+
+/// Registering the same identity from two devices resolves to one user — the
+/// handling is idempotent with respect to the identity, regardless of which
+/// device's request is processed.
+#[tokio::test]
+async fn registering_one_identity_from_two_devices_resolves_to_one_user() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let a = Device::new();
+    let b = Device::new();
+    let ga = genesis(&a);
+    let gb = genesis(&b);
+    let pair = pairing(&a, &b, &a, &ga.event_hash(), &gb.event_hash());
+
+    // A registers the identity rooted at A.
+    let (mut raw_a, first) =
+        RawHandshake::start(addr, PROTOCOL_VERSION, a.key.clone(), vec![ga.clone()])
+            .await
+            .unwrap();
+    assert!(matches!(first, Frame::IdentityUnknown));
+    raw_a.send(&Frame::RegisterIdentity).await.unwrap();
+    let user_a = match raw_a.recv().await.unwrap() {
+        Frame::AuthOk { user_id, .. } => user_id,
+        other => panic!("expected AuthOk, got {other:?}"),
+    };
+
+    // B presents the same identity (the merged chain, rooted at A). It resolves
+    // to A's user directly — no IdentityUnknown, no second user.
+    let (mut raw_b, first_b) = RawHandshake::start(
+        addr,
+        PROTOCOL_VERSION,
+        b.key.clone(),
+        vec![ga.clone(), gb.clone(), pair],
+    )
+    .await
+    .unwrap();
+    let Frame::AuthOk {
+        user_id: user_b, ..
+    } = first_b
+    else {
+        panic!("B must resolve to the existing user, got {first_b:?}");
+    };
+    assert_eq!(
+        user_a, user_b,
+        "one identity, one user, whichever device asks"
+    );
+    raw_b.finish_pushes().await.unwrap();
+}
+
+/// Discovery: a device whose presented identity is unknown claims the other
+/// identities it hosts. The server replies with the roots it knows and that
+/// remain validly paired — and nothing else. A claimed identity that was never
+/// registered is not confirmed; switching to a discovered identity joins it.
+#[tokio::test]
+async fn discovery_replies_known_valid_identities_and_switching_joins_them() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let a = Device::new(); // becomes a user on S
+    let c = Device::new(); // never registers on S
+    let d = Device::new(); // the connecting device, paired into A and C
+
+    let ga = genesis(&a);
+    let gc = genesis(&c);
+    let gd = genesis(&d);
+
+    // A registers its identity on S.
+    let user_a = TestClient::connect_with_identity(addr, a.key.clone(), vec![ga.clone()])
+        .await
+        .unwrap()
+        .user_id;
+
+    // D pairs into A and into C out-of-band — two identities, each rooted at
+    // the anchor. D's claim for each is that identity's merged chain.
+    let pair_a = pairing(&a, &d, &a, &ga.event_hash(), &gd.event_hash());
+    let pair_c = pairing(&c, &d, &c, &gc.event_hash(), &gd.event_hash());
+    let chain_ad = vec![ga.clone(), gd.clone(), pair_a.clone()];
+    let chain_cd = vec![gc.clone(), gd.clone(), pair_c];
+
+    // D presents its OWN identity (rooted at D) — unknown to S.
+    let (mut raw, first) =
+        RawHandshake::start(addr, PROTOCOL_VERSION, d.key.clone(), vec![gd.clone()])
+            .await
+            .unwrap();
+    assert!(matches!(first, Frame::IdentityUnknown));
+
+    // D claims the two identities it hosts.
+    raw.send(&Frame::DiscoverIdentities {
+        claims: vec![chain_ad.clone(), chain_cd],
+    })
+    .await
+    .unwrap();
+    let known = match raw.recv().await.unwrap() {
+        Frame::DiscoveryResult { known } => known,
+        other => panic!("expected DiscoveryResult, got {other:?}"),
+    };
+    assert_eq!(
+        known,
+        vec![a.public.clone()],
+        "only the known identity is confirmed; C never registered"
+    );
+
+    // D switches to A's identity: re-presenting A's merged chain on the same
+    // connection resolves to A's user.
+    raw.send(&Frame::IdentityChain { events: chain_ad })
+        .await
+        .unwrap();
+    let Frame::AuthOk { user_id, .. } = raw.recv().await.unwrap() else {
+        panic!("expected AuthOk after switching");
+    };
+    assert_eq!(
+        user_id, user_a,
+        "switching to the discovered identity joins it"
+    );
+}
+
+/// A claimed identity the server has seen un-pair the connecting device is
+/// excluded from the discovery reply, even when the device's claim is stale.
+#[tokio::test]
+async fn discovery_excludes_an_identity_that_unpaired_the_device() {
+    let (_tmp, addr, _channel) = setup_server().await;
+    let a = Device::new();
+    let d = Device::new();
+    let ga = genesis(&a);
+    let gd = genesis(&d);
+
+    // A registers; A pairs D in (D's claim chain shows the pairing).
+    TestClient::connect_with_identity(addr, a.key.clone(), vec![ga.clone()])
+        .await
+        .unwrap();
+    let pair = pairing(&a, &d, &a, &ga.event_hash(), &gd.event_hash());
+    let chain_ad = vec![ga.clone(), gd.clone(), pair.clone()];
+
+    // A un-pairs D and presents the updated chain; the server stores the un-pair.
+    let unpair_evt = unpair(&a, &d, &pair.event_hash());
+    TestClient::connect_with_identity(
+        addr,
+        a.key.clone(),
+        vec![ga.clone(), gd.clone(), pair.clone(), unpair_evt],
+    )
+    .await
+    .unwrap();
+
+    // D presents its own identity (unknown) and claims the A identity — whose
+    // chain still shows the pairing (D's copy is stale). The server's stored
+    // un-pair excludes it.
+    let (mut raw, first) =
+        RawHandshake::start(addr, PROTOCOL_VERSION, d.key.clone(), vec![gd.clone()])
+            .await
+            .unwrap();
+    assert!(matches!(first, Frame::IdentityUnknown));
+    raw.send(&Frame::DiscoverIdentities {
+        claims: vec![chain_ad],
+    })
+    .await
+    .unwrap();
+    let known = match raw.recv().await.unwrap() {
+        Frame::DiscoveryResult { known } => known,
+        other => panic!("expected DiscoveryResult, got {other:?}"),
+    };
+    assert!(
+        known.is_empty(),
+        "the un-paired identity is excluded, got {known:?}"
+    );
 }

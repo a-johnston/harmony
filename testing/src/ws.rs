@@ -120,9 +120,19 @@ impl TestClient {
         .await
         .context("send identity chain")?;
 
-        // server -> AuthOk, then the folded IdentityState
+        // server -> AuthOk (or IdentityUnknown, answered by registering — the
+        // test client always gives the explicit consent a new identity needs).
         let user_id = match next_frame(&mut stream).await? {
             Frame::AuthOk { user_id, .. } => user_id,
+            Frame::IdentityUnknown => {
+                sink.send(Message::Binary(encode(&Frame::RegisterIdentity).into()))
+                    .await
+                    .context("send register identity")?;
+                match next_frame(&mut stream).await? {
+                    Frame::AuthOk { user_id, .. } => user_id,
+                    other => bail!("expected AuthOk after registration, got {other:?}"),
+                }
+            }
             other => bail!("expected AuthOk, got {other:?}"),
         };
         let (identity_root, identity_authorized) = match next_frame(&mut stream).await? {
@@ -178,6 +188,93 @@ impl TestClient {
             .await
             .context("send frame")?;
         Ok(())
+    }
+}
+
+/// A handshake stopped right after the `IdentityChain`, for driving the
+/// identity negotiation by hand: read `IdentityUnknown`, send claims or
+/// register, re-present a chain, and finish with `AuthOk`.
+pub struct RawHandshake {
+    sink: SplitSink,
+    stream: SplitStream,
+}
+
+impl RawHandshake {
+    /// Connect, read the challenge, send `Auth` and the `IdentityChain`, and
+    /// return the handle plus the first server frame after the chain — normally
+    /// `AuthOk` for a known identity, `IdentityUnknown` for an unknown one.
+    pub async fn start(
+        addr: SocketAddr,
+        version: u32,
+        signing_key: DeviceSigningKey,
+        chain: Vec<IdentityEvent>,
+    ) -> Result<(Self, Frame)> {
+        let (ws, _) = connect_async(format!("ws://{addr}"))
+            .await
+            .context("connect websocket")?;
+        let (mut sink, mut stream) = ws.split();
+
+        // server -> Challenge
+        let nonce = match next_frame(&mut stream).await? {
+            Frame::Challenge { nonce } => nonce,
+            other => bail!("expected Challenge, got {other:?}"),
+        };
+
+        // client -> Auth (signed with the device key)
+        let public_key = public_key_bytes(&signing_key);
+        let signature = sign(&signing_key, &nonce);
+        sink.send(Message::Binary(
+            encode(&Frame::Auth {
+                version,
+                public_key,
+                signature,
+            })
+            .into(),
+        ))
+        .await
+        .context("send auth")?;
+
+        // client -> IdentityChain
+        sink.send(Message::Binary(
+            encode(&Frame::IdentityChain { events: chain }).into(),
+        ))
+        .await
+        .context("send identity chain")?;
+
+        let first = next_frame(&mut stream).await?;
+        Ok((Self { sink, stream }, first))
+    }
+
+    /// Send a frame.
+    pub async fn send(&mut self, frame: &Frame) -> Result<()> {
+        self.sink
+            .send(Message::Binary(encode(frame).into()))
+            .await
+            .context("send frame")?;
+        Ok(())
+    }
+
+    /// Read the next frame, skipping ping/pong/text.
+    pub async fn recv(&mut self) -> Result<Frame> {
+        next_frame(&mut self.stream).await
+    }
+
+    /// Read the pushes that follow an `AuthOk` — `IdentityState`, `SyncSummary`,
+    /// `HandlesReceived` — returning the folded identity `(root, authorized)`.
+    pub async fn finish_pushes(&mut self) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        let (root, authorized) = match self.recv().await? {
+            Frame::IdentityState { root, authorized } => (root, authorized),
+            other => bail!("expected IdentityState, got {other:?}"),
+        };
+        match self.recv().await? {
+            Frame::SyncSummary { .. } => {}
+            other => bail!("expected SyncSummary, got {other:?}"),
+        };
+        match self.recv().await? {
+            Frame::HandlesReceived { .. } => {}
+            other => bail!("expected HandlesReceived, got {other:?}"),
+        };
+        Ok((root, authorized))
     }
 }
 
