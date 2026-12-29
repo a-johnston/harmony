@@ -1,0 +1,11 @@
+# Build artifacts and local state that must not enter the image build context.
+target
+.git
+.worktrees
+.pi
+.playwright-cli
+app/dist
+node_modules
+*.db
+*.db-shm
+*.db-wal
