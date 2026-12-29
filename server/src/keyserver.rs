@@ -62,6 +62,21 @@ pub async fn authenticate_device(
     let (user_id, user_existed) =
         find_or_create_user(&mut tx, public_key, &presented_state, now).await?;
 
+    // The presented chain must not claim a device that already belongs to a
+    // different user. A device pinned to its own user (its key was associated)
+    // but presenting another user's merged chain would otherwise have that
+    // chain folded and stored under its own user, dragging the other user's
+    // devices into it — a cross-user identity hijack. Every device the chain
+    // claims must be unassociated or already the resolved user's. For a
+    // brand-new user no authorized device is associated, so this is a no-op.
+    for device in &presented_state.authorized {
+        if let Some(owner) = lookup_user(&mut tx, device).await? {
+            if owner != user_id {
+                bail!("presented identity chain includes a device owned by a different user");
+            }
+        }
+    }
+
     // Load the stored history and fold the union of stored + presented events so
     // the server's fuller knowledge wins over what a device chooses to present.
     let stored = if user_existed {
