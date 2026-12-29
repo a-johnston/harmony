@@ -1,9 +1,21 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use harmony_protocol::TurnServer;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
+
+    let mut args = std::env::args().skip(1);
+    // `harmony-server backup <dest>` takes an online, consistent snapshot of
+    // the database and exits, so it can run by hand or from cron while the
+    // server keeps serving.
+    if args.next().as_deref() == Some("backup") {
+        let dest = args
+            .next()
+            .context("usage: harmony-server backup <destination>")?;
+        let db_url = std::env::var("HARMONY_DB").unwrap_or_else(|_| "harmony.db".into());
+        return harmony_server::db::backup(&db_url, &dest).await;
+    }
 
     let db_url = std::env::var("HARMONY_DB").unwrap_or_else(|_| "harmony.db".into());
     let addr = std::env::var("HARMONY_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());

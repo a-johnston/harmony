@@ -1106,6 +1106,32 @@ fn row_to_invite(row: &SqliteRow) -> InviteInfo {
     }
 }
 
+/// Take an online, consistent snapshot of the database at `db_url` into the
+/// file `dest`, using SQLite's `VACUUM INTO`. Safe to run while the server is
+/// serving: it reads a consistent snapshot and leaves the source untouched.
+/// The source is opened without running migrations, so taking a backup never
+/// mutates the database it snapshots.
+pub async fn backup(db_url: &str, dest: &str) -> Result<()> {
+    let options = SqliteConnectOptions::from_str(db_url)
+        .with_context(|| format!("invalid SQLite URL: {db_url}"))?
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .with_context(|| format!("open database for backup: {db_url}"))?;
+    // VACUUM INTO takes the file name as a literal rather than a bound
+    // parameter. Doubling any single quotes in the path keeps the statement
+    // well-formed and cannot let the path break out of the string literal, so
+    // the formatted SQL is safe to assert.
+    let escaped = dest.replace('\'', "''");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
+        .execute(&pool)
+        .await
+        .with_context(|| format!("write backup to {dest}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1215,5 +1241,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal", "the database runs in WAL mode");
+    }
+
+    #[tokio::test]
+    async fn a_backup_captures_committed_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", tmp.path().join("t.db").display());
+        let db = Db::connect(&url).await.unwrap();
+        // A row committed right before the snapshot. With a write this small
+        // the WAL is not auto-checkpointed, so this also proves the snapshot
+        // reads WAL-committed state rather than only the main database file.
+        sqlx::query(
+            "INSERT INTO roles (name, position, permissions, created_at) \
+             VALUES ('snapshot-probe', 7, 0, 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let backup_path = tmp.path().join("backup.db");
+        backup(&url, backup_path.to_str().unwrap()).await.unwrap();
+
+        // Open the snapshot on its own and confirm the row came across.
+        let snapshot = Db::connect(backup_path.to_str().unwrap()).await.unwrap();
+        let found: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE name = 'snapshot-probe'")
+                .fetch_one(snapshot.pool())
+                .await
+                .unwrap();
+        assert_eq!(found, 1, "the backup captured the committed row");
     }
 }
