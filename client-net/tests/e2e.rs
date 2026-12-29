@@ -109,11 +109,13 @@ async fn turn_servers_configured_on_the_server_are_pushed_to_clients() -> Result
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let mut state = AppState::new(db.clone(), 256);
-    state.turn_servers.push(harmony_protocol::TurnServer {
-        url: "turn:relay.example.test:3478".into(),
-        username: Some("relayuser".into()),
-        credential: Some("relaypass".into()),
-    });
+    state.turn_provider = Some(std::sync::Arc::new(
+        harmony_server::turn::CoturnProvider::new(
+            "turn:relay.example.test:3478".into(),
+            b"e2e-turn-secret".to_vec(),
+            std::time::Duration::from_secs(3600),
+        ),
+    ));
     tokio::spawn(harmony_server::serve(listener, state));
 
     let device = setup_device(b"a turn config e2e secret");
@@ -141,8 +143,10 @@ async fn turn_servers_configured_on_the_server_are_pushed_to_clients() -> Result
     let servers = servers.expect("the server never pushed its TURN configuration");
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].url, "turn:relay.example.test:3478");
-    assert_eq!(servers[0].username.as_deref(), Some("relayuser"));
-    assert_eq!(servers[0].credential.as_deref(), Some("relaypass"));
+    // The credential is minted per connection, so its exact value varies; what
+    // matters is that the server pushed a username + credential for the url.
+    assert!(servers[0].username.is_some(), "a username was minted");
+    assert!(servers[0].credential.is_some(), "a credential was minted");
 
     Ok(())
 }

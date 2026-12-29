@@ -11,6 +11,7 @@
 pub mod connection;
 pub mod db;
 pub mod keyserver;
+pub mod turn;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,7 @@ use anyhow::Result;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
-use harmony_protocol::{ChannelId, DevicePublicKey, Event, Frame, TurnServer, UserId};
+use harmony_protocol::{ChannelId, DevicePublicKey, Event, Frame, UserId};
 
 /// Capacity of each connection's signaling channel. Signaling is bursty (an SDP
 /// plus a trickle of ICE candidates); the bound is generous and, if ever hit,
@@ -315,9 +316,10 @@ pub struct AppState {
     pub dm_router: DmRouter,
     /// Registry of live voice-channel memberships.
     pub voice: VoiceChannels,
-    /// The deployment's TURN relay servers, pushed to clients on connect so
-    /// hard-NAT peers can relay media. Empty when the deployment has no TURN.
-    pub turn_servers: Vec<TurnServer>,
+    /// The deployment's TURN relay, pushed to clients on connect so hard-NAT
+    /// peers can relay media. `None` when the deployment has no TURN. The
+    /// provider mints short-lived per-session credentials.
+    pub turn_provider: Option<Arc<dyn turn::TurnProvider>>,
 }
 
 impl AppState {
@@ -329,7 +331,7 @@ impl AppState {
             signals: Signals::default(),
             dm_router: DmRouter::default(),
             voice: VoiceChannels::default(),
-            turn_servers: Vec::new(),
+            turn_provider: None,
         }
     }
 }

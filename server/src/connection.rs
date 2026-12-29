@@ -352,13 +352,14 @@ pub async fn handle_socket(socket: Ws, state: AppState) -> Result<()> {
         Vec::new()
     };
     sink.send(bin(&Frame::HandlesReceived { handles })).await?;
-    // The deployment's TURN relay servers, so hard-NAT peers can relay media.
-    // Sent only when configured; otherwise clients stay on STUN.
-    if !state.turn_servers.is_empty() {
-        sink.send(bin(&Frame::TurnServers {
-            servers: state.turn_servers.clone(),
-        }))
-        .await?;
+    // The deployment's TURN relay, so hard-NAT peers can relay media. The
+    // credential is minted per connection (short-lived); sent only when
+    // configured, otherwise clients stay on STUN.
+    if let Some(provider) = &state.turn_provider {
+        let servers = provider.ice_servers();
+        if !servers.is_empty() {
+            sink.send(bin(&Frame::TurnServers { servers })).await?;
+        }
     }
 
     // ---- message loop ----

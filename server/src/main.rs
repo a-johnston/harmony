@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use harmony_protocol::TurnServer;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -23,16 +24,25 @@ async fn main() -> Result<()> {
     let db = harmony_server::db::Db::connect(&db_url).await?;
     let mut state = harmony_server::AppState::new(db, 256);
 
-    // Optional TURN relay for hard-NAT peers. Set HARMONY_TURN_URL (plus
-    // HARMONY_TURN_USER / HARMONY_TURN_PASS for an authenticated relay) and the
-    // server pushes it to every client on connect; without it clients use STUN
-    // only.
-    if let Ok(url) = std::env::var("HARMONY_TURN_URL") {
-        state.turn_servers.push(TurnServer {
+    // Optional TURN relay for hard-NAT peers. coturn runs in its
+    // `use-auth-secret` mode; set HARMONY_TURN_URL plus HARMONY_TURN_SECRET
+    // (the same secret coturn is configured with) and the server mints a
+    // short-lived credential per connection. HARMONY_TURN_TTL overrides the
+    // credential lifetime in seconds (default 24h). Without these, clients
+    // use STUN only.
+    if let (Ok(url), Ok(secret)) = (
+        std::env::var("HARMONY_TURN_URL"),
+        std::env::var("HARMONY_TURN_SECRET"),
+    ) {
+        let ttl_secs: u64 = std::env::var("HARMONY_TURN_TTL")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24 * 60 * 60);
+        state.turn_provider = Some(Arc::new(harmony_server::turn::CoturnProvider::new(
             url,
-            username: std::env::var("HARMONY_TURN_USER").ok(),
-            credential: std::env::var("HARMONY_TURN_PASS").ok(),
-        });
+            secret.into_bytes(),
+            Duration::from_secs(ttl_secs),
+        )));
     }
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
